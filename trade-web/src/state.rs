@@ -8,7 +8,11 @@ use std::{sync::Arc, time::Duration};
 
 use axum::http::HeaderValue;
 
-use crate::{health::ReadinessCheck, i18n::Locale, services::UserService};
+use crate::{
+    health::ReadinessCheck,
+    i18n::Locale,
+    services::{AuthService, MarketQuoteService, OrderService, PositionService, UserService},
+};
 
 #[derive(Debug, Clone)]
 /// HTTP 层运行设置。
@@ -77,6 +81,14 @@ impl AppSettings {
 pub struct AppState {
     /// 用户领域业务服务；HTTP handler 通过该字段调用业务能力。
     pub user_service: UserService,
+    /// 认证与会话业务服务。
+    pub auth_service: AuthService,
+    /// 行情报价业务服务。
+    pub market_service: MarketQuoteService,
+    /// 持仓业务服务。
+    pub position_service: PositionService,
+    /// 委托单业务服务。
+    pub order_service: OrderService,
     /// 数据库等外部依赖的就绪检查器。
     readiness: Arc<dyn ReadinessCheck>,
     /// HTTP 设置对 handler 不直接开放，由路由和中间件在 crate 内读取。
@@ -92,6 +104,10 @@ impl AppState {
     /// 程序化调用方绕过 `Config::from_env` 后使用明显不安全的 Token 启动服务。
     pub fn new(
         user_service: UserService,
+        auth_service: AuthService,
+        market_service: MarketQuoteService,
+        position_service: PositionService,
+        order_service: OrderService,
         readiness: Arc<dyn ReadinessCheck>,
         settings: AppSettings,
     ) -> Self {
@@ -102,6 +118,10 @@ impl AppState {
         );
         Self {
             user_service,
+            auth_service,
+            market_service,
+            position_service,
+            order_service,
             readiness,
             settings,
         }

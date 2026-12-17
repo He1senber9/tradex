@@ -31,7 +31,9 @@ All `/api/v1/users` routes require:
 Authorization: Bearer <API_TOKEN>
 ```
 
-`POST /api/v1/auth/register` is public and accepts `name`, `email`, and
+`POST /api/v1/auth/register
+POST /api/v1/auth/login
+POST /api/v1/auth/logout` is public and accepts `name`, `email`, and
 `password`. Passwords are hashed with Argon2id and stored separately in
 `bus_user_credentials`, linked to `bus_users` by `user_id`. Passwords and hashes
 are never returned by the API. Both tables have independent UUID primary keys;
@@ -55,6 +57,21 @@ POST   /api/v1/users
 GET    /api/v1/users/{id}
 PATCH  /api/v1/users/{id}
 DELETE /api/v1/users/{id}
+GET    /api/v1/market/quotes?page=1&page_size=20
+POST   /api/v1/market/quotes
+GET    /api/v1/market/quotes/{id}
+PATCH  /api/v1/market/quotes/{id}
+DELETE /api/v1/market/quotes/{id}
+GET    /api/v1/positions?page=1&page_size=20[&user_id=<uuid>]
+POST   /api/v1/positions
+GET    /api/v1/positions/{id}
+PATCH  /api/v1/positions/{id}
+DELETE /api/v1/positions/{id}
+GET    /api/v1/orders?page=1&page_size=20[&user_id=<uuid>&status=pending]
+POST   /api/v1/orders
+GET    /api/v1/orders/{id}
+PATCH  /api/v1/orders/{id}
+DELETE /api/v1/orders/{id}
 ```
 
 Register a user:
@@ -73,6 +90,44 @@ curl -X POST http://localhost:3000/api/v1/users \
   -H "Content-Type: application/json" \
   -d '{"name":"Alice","email":"alice@example.com"}'
 ```
+
+Create a market quote (decimal fields are transferred as strings):
+
+```bash
+curl -X POST http://localhost:3000/api/v1/market/quotes \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"symbol":"AAPL","name":"Apple","price":"189.12","change_percent":"1.25"}'
+```
+
+Position responses include `market_price`, `market_value` and `unrealized_pnl`
+when a market quote with the same symbol exists.
+
+Create a position after obtaining a user ID:
+
+```bash
+curl -X POST http://localhost:3000/api/v1/positions \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"<user-uuid>","symbol":"AAPL","quantity":10,"avg_cost":"180.25"}'
+```
+
+Create an order (side is `buy` or `sell`; new orders start as `pending`):
+
+```bash
+curl -X POST http://localhost:3000/api/v1/orders \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"user_id":"<user-uuid>","symbol":"AAPL","side":"buy","quantity":10,"price":"189.12"}'
+```
+
+Only pending orders can transition to `filled` or `cancelled` via
+`PATCH /api/v1/orders/{id}`.
+
+`POST /api/v1/auth/login` accepts `email` and `password` and returns an opaque
+session token valid for 24 hours. Only its SHA-256 hash is stored in
+`bus_user_sessions`. The token can be used like an API token with
+`Authorization: Bearer <token>`; `POST /api/v1/auth/logout` revokes it.
 
 OpenAPI and Swagger UI are public and available at `/openapi.json` and `/docs`.
 Liveness is available at `/health` and `/health/live`; database readiness is

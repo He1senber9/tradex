@@ -13,7 +13,7 @@
 │   ├── migrations/        # 嵌入式 SQLx 数据库迁移
 │   ├── src/
 │   └── tests/
-├── trade-app/             # gpui-kit 桌面客户端（用户管理、行情与仓位占位页）
+├── trade-app/             # gpui-kit 桌面客户端（用户、行情、仓位与委托管理）
 │   └── src/
 │       ├── gateway/       # 访问 trade-web 的 HTTP 网关抽象
 │       └── ui/            # 用户管理面板等视图
@@ -43,9 +43,15 @@ cargo run
 cargo run -p trade-app
 ```
 
-在客户端中填入 `trade-web` 地址（默认 `http://localhost:3000`）和
-`API_TOKEN` 后点击“连接”，即可分页查看、新建和删除用户。桌面客户端当前
-提供“行情展示”和“仓位管理”两个占位页面，将在后续阶段接入。
+在客户端中填入 `trade-web` 地址（默认 `http://localhost:3000`）后，可以直接
+使用 `API_TOKEN` 点击“连接”，也可以使用邮箱密码点击“登录”获取会话令牌；
+两种凭证都会在四个页面间共享同一连接：
+
+- “用户管理”：分页查看、新建、编辑和删除用户。
+- “行情展示”：分页查看、新建、编辑和删除行情报价。
+- “仓位管理”：分页查看、按用户筛选、新建、编辑数量和成本价、删除持仓；
+  若存在同代码行情，自动展示当前价、市值和浮动盈亏。
+- “委托管理”：分页查看委托单、新建委托、标记成交、撤单和删除。
 
 服务默认监听 `http://localhost:3000`：
 
@@ -54,6 +60,16 @@ GET /health          存活检查
 GET /health/live     存活检查
 GET /health/ready    数据库就绪检查
 POST /api/v1/auth/register  用户注册（公开）
+POST /api/v1/auth/login     邮箱密码登录并签发 24 小时会话令牌（公开）
+POST /api/v1/auth/logout    撤销当前会话令牌（Bearer）
+GET/POST /api/v1/users      用户列表与创建（Bearer）
+GET/PATCH/DELETE /api/v1/users/{id}
+GET/POST /api/v1/market/quotes      行情报价列表与创建（Bearer）
+GET/PATCH/DELETE /api/v1/market/quotes/{id}
+GET/POST /api/v1/positions  持仓列表与创建（Bearer）
+GET/PATCH/DELETE /api/v1/positions/{id}
+GET/POST /api/v1/orders     委托单列表与创建（Bearer）
+GET/PATCH/DELETE /api/v1/orders/{id}
 GET /docs            Swagger UI
 GET /openapi.json    生成的 OpenAPI 3.1 契约
 ```

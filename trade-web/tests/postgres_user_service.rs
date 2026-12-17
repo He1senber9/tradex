@@ -5,12 +5,20 @@
 
 use std::sync::Arc;
 
+use rust_decimal::Decimal;
 use sqlx::postgres::PgPoolOptions;
 use trade_web::{
     error::AppError,
-    models::user::RegisterUserRequest,
-    repository::{PgUserRepository, migrate},
-    services::UserService,
+    models::{
+        market::CreateMarketQuoteRequest,
+        order::{CreateOrderRequest, OrderSide, OrderStatus, UpdateOrderRequest},
+        position::CreatePositionRequest,
+        user::RegisterUserRequest,
+    },
+    repository::{
+        PgMarketQuoteRepository, PgOrderRepository, PgPositionRepository, PgUserRepository, migrate,
+    },
+    services::{AuthService, MarketQuoteService, OrderService, PositionService, UserService},
 };
 use uuid::Uuid;
 
@@ -111,7 +119,9 @@ async fn postgres_service_round_trip() {
     assert!(!password_column_exists);
 
     // 保留一个连接池克隆，测试结束后用于硬删除临时数据。
-    let service = UserService::new(Arc::new(PgUserRepository::new(pool.clone())));
+    let user_repository = Arc::new(PgUserRepository::new(pool.clone()));
+    let service = UserService::new(user_repository.clone());
+    let auth_service = AuthService::new(user_repository);
     // 唯一邮箱避免并发测试或历史数据发生唯一索引冲突。
     let email = format!("integration-{}@example.com", Uuid::new_v4());
     let created = service
@@ -142,6 +152,26 @@ async fn postgres_service_round_trip() {
         .expect("created user should be readable");
     assert_eq!(fetched.email, email);
 
+    let login = auth_service
+        .login(trade_web::models::auth::LoginRequest {
+            email: email.clone(),
+            password: "integration-test-password".to_owned(),
+        })
+        .await
+        .expect("login should succeed");
+    assert_eq!(
+        auth_service
+            .authenticate(&login.token)
+            .await
+            .expect("session should authenticate"),
+        created.id
+    );
+    auth_service
+        .logout(&login.token)
+        .await
+        .expect("logout should succeed");
+    assert!(auth_service.authenticate(&login.token).await.is_err());
+
     // API 删除是软删除，因此随后读取应返回领域层 NotFound。
     service
         .delete(created.id)
@@ -152,7 +182,12 @@ async fn postgres_service_round_trip() {
         Err(AppError::UserNotFound)
     ));
 
-    // 没有数据库外键时，由应用显式清理关联凭据和用户，避免遗留测试数据。
+    // 没有数据库外键时，由应用显式清理关联会话、凭据和用户，避免遗留测试数据。
+    sqlx::query("DELETE FROM bus_user_sessions WHERE user_id = $1")
+        .bind(created.id)
+        .execute(&pool)
+        .await
+        .expect("integration sessions should be removed");
     sqlx::query("DELETE FROM bus_user_credentials WHERE user_id = $1")
         .bind(created.id)
         .execute(&pool)
@@ -172,4 +207,144 @@ async fn postgres_service_round_trip() {
             .await
             .expect("credential count should be readable");
     assert_eq!(credential_count, 0);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+/// 验证真实 PostgreSQL 上的行情与持仓 SQL 往返流程。
+async fn postgres_market_and_position_round_trip() {
+    let database_url =
+        std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL must be configured");
+    let pool = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&database_url)
+        .await
+        .expect("test PostgreSQL should be reachable");
+    migrate(&pool).await.expect("migrations should succeed");
+
+    let user_repository = Arc::new(PgUserRepository::new(pool.clone()));
+    let user_service = UserService::new(user_repository.clone());
+    let market_repository = Arc::new(PgMarketQuoteRepository::new(pool.clone()));
+    let market_service = MarketQuoteService::new(market_repository.clone());
+    let position_service = PositionService::new(
+        Arc::new(PgPositionRepository::new(pool.clone())),
+        user_repository.clone(),
+        market_repository,
+    );
+    let order_service = OrderService::new(
+        Arc::new(PgOrderRepository::new(pool.clone())),
+        user_repository,
+    );
+
+    let email = format!("integration-market-{}@example.com", Uuid::new_v4());
+    let user = user_service
+        .register(RegisterUserRequest {
+            name: "Integration Trader".to_owned(),
+            email,
+            password: "integration-test-password".to_owned(),
+        })
+        .await
+        .expect("user should be created");
+
+    let symbol: String = format!("T{}", Uuid::new_v4().simple())
+        .to_ascii_uppercase()
+        .chars()
+        .take(20)
+        .collect();
+    let quote = market_service
+        .create(CreateMarketQuoteRequest {
+            symbol: symbol.clone(),
+            name: "Integration Quote".to_owned(),
+            price: Decimal::new(18912, 2),
+            change_percent: Decimal::new(125, 2),
+        })
+        .await
+        .expect("market quote should be created");
+    assert_eq!(quote.symbol, symbol);
+
+    let position = position_service
+        .create(CreatePositionRequest {
+            user_id: user.id,
+            symbol: symbol.clone(),
+            quantity: 10,
+            avg_cost: Decimal::new(18025, 2),
+        })
+        .await
+        .expect("position should be created");
+    assert_eq!(position.user_id, user.id);
+    assert_eq!(position.avg_cost, Decimal::new(18025, 2));
+    assert_eq!(position.market_price, Some(Decimal::new(18912, 2)));
+    assert_eq!(position.market_value, Some(Decimal::new(189120, 2)));
+
+    market_service
+        .delete(quote.id)
+        .await
+        .expect("market quote should be deleted");
+    assert!(market_service.get(quote.id).await.is_err());
+
+    position_service
+        .delete(position.id)
+        .await
+        .expect("position should be deleted");
+    assert!(position_service.get(position.id).await.is_err());
+
+    let order = order_service
+        .create(CreateOrderRequest {
+            user_id: user.id,
+            symbol,
+            side: OrderSide::Buy,
+            quantity: 5,
+            price: Decimal::new(18912, 2),
+        })
+        .await
+        .expect("order should be created");
+    assert_eq!(order.status, OrderStatus::Pending);
+    let filled = order_service
+        .update_status(
+            order.id,
+            UpdateOrderRequest {
+                status: OrderStatus::Filled,
+            },
+        )
+        .await
+        .expect("order should transition");
+    assert_eq!(filled.status, OrderStatus::Filled);
+    assert!(
+        order_service
+            .update_status(
+                order.id,
+                UpdateOrderRequest {
+                    status: OrderStatus::Cancelled,
+                },
+            )
+            .await
+            .is_err()
+    );
+    order_service
+        .delete(order.id)
+        .await
+        .expect("order should be deleted");
+    assert!(order_service.get(order.id).await.is_err());
+
+    // 清理测试数据，忽略已经软删除的持仓、委托和凭据。
+    sqlx::query("DELETE FROM bus_orders WHERE id = $1")
+        .bind(order.id)
+        .execute(&pool)
+        .await
+        .expect("integration order should be removed");
+    sqlx::query("DELETE FROM bus_positions WHERE id = $1")
+        .bind(position.id)
+        .execute(&pool)
+        .await
+        .expect("integration position should be removed");
+    sqlx::query("DELETE FROM bus_user_credentials WHERE user_id = $1")
+        .bind(user.id)
+        .execute(&pool)
+        .await
+        .expect("integration credentials should be removed");
+    sqlx::query("DELETE FROM bus_users WHERE id = $1")
+        .bind(user.id)
+        .execute(&pool)
+        .await
+        .expect("integration user should be removed");
 }

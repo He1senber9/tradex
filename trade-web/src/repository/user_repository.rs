@@ -12,7 +12,7 @@ use sqlx::{
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::models::user::User;
+use crate::models::{auth::UserSession, user::User};
 
 #[derive(Debug, Error)]
 /// 仓储层向业务层暴露的受控错误集合。
@@ -48,6 +48,46 @@ pub trait UserRepository: Send + Sync {
     ///
     /// 数据库查询失败时返回 [`RepositoryError::Database`]。
     fn find_by_id(&self, id: Uuid) -> BoxFuture<'_, Result<Option<User>, RepositoryError>>;
+
+    /// 按规范化邮箱查询活跃用户及其密码哈希。
+    ///
+    /// # Errors
+    ///
+    /// 数据库查询失败时返回 [`RepositoryError::Database`]。
+    fn find_credentials_by_email(
+        &self,
+        email: String,
+    ) -> BoxFuture<'_, Result<Option<(User, String)>, RepositoryError>>;
+
+    /// 插入一个用户登录会话。
+    ///
+    /// # Errors
+    ///
+    /// 数据库写入失败时返回 [`RepositoryError::Database`]。
+    fn create_session(
+        &self,
+        session: UserSession,
+    ) -> BoxFuture<'_, Result<UserSession, RepositoryError>>;
+
+    /// 根据令牌哈希查询未过期、未撤销会话对应的用户 ID。
+    ///
+    /// # Errors
+    ///
+    /// 数据库查询失败时返回 [`RepositoryError::Database`]。
+    fn find_active_session_user(
+        &self,
+        token_hash: String,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Option<Uuid>, RepositoryError>>;
+
+    /// 撤销指定令牌哈希对应的活跃会话。
+    ///
+    /// 返回 `true` 表示实际撤销了一个会话。
+    ///
+    /// # Errors
+    ///
+    /// 数据库写入失败时返回 [`RepositoryError::Database`]。
+    fn revoke_session(&self, token_hash: String) -> BoxFuture<'_, Result<bool, RepositoryError>>;
 
     /// 插入一个新用户并返回数据库实际保存的记录。
     ///
@@ -159,6 +199,94 @@ impl UserRepository for PgUserRepository {
             .await?;
 
             Ok(row.map(User::from))
+        })
+    }
+
+    fn find_credentials_by_email(
+        &self,
+        email: String,
+    ) -> BoxFuture<'_, Result<Option<(User, String)>, RepositoryError>> {
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, UserCredentialRow>(
+                r#"
+                SELECT u.id, u.name, u.email, u.created_at, u.updated_at, c.password_hash
+                FROM bus_users AS u
+                JOIN bus_user_credentials AS c ON c.user_id = u.id
+                WHERE lower(u.email) = lower($1) AND u.deleted_at IS NULL
+                "#,
+            )
+            .bind(email)
+            .fetch_optional(&self.pool)
+            .await?;
+
+            Ok(row.map(|row| (User::from(row.user), row.password_hash)))
+        })
+    }
+
+    fn create_session(
+        &self,
+        session: UserSession,
+    ) -> BoxFuture<'_, Result<UserSession, RepositoryError>> {
+        Box::pin(async move {
+            sqlx::query(
+                r#"
+                INSERT INTO bus_user_sessions (
+                    id, user_id, token_hash, expires_at, created_at
+                )
+                VALUES ($1, $2, $3, $4, $5)
+                "#,
+            )
+            .bind(session.id)
+            .bind(session.user_id)
+            .bind(&session.token_hash)
+            .bind(session.expires_at)
+            .bind(session.created_at)
+            .execute(&self.pool)
+            .await?;
+
+            Ok(session)
+        })
+    }
+
+    fn find_active_session_user(
+        &self,
+        token_hash: String,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Option<Uuid>, RepositoryError>> {
+        Box::pin(async move {
+            let user_id = sqlx::query_scalar::<_, Uuid>(
+                r#"
+                SELECT s.user_id
+                FROM bus_user_sessions AS s
+                JOIN bus_users AS u ON u.id = s.user_id AND u.deleted_at IS NULL
+                WHERE s.token_hash = $1
+                  AND s.revoked_at IS NULL
+                  AND s.expires_at > $2
+                "#,
+            )
+            .bind(token_hash)
+            .bind(now)
+            .fetch_optional(&self.pool)
+            .await?;
+
+            Ok(user_id)
+        })
+    }
+
+    fn revoke_session(&self, token_hash: String) -> BoxFuture<'_, Result<bool, RepositoryError>> {
+        Box::pin(async move {
+            let result = sqlx::query(
+                r#"
+                UPDATE bus_user_sessions
+                SET revoked_at = NOW()
+                WHERE token_hash = $1 AND revoked_at IS NULL
+                "#,
+            )
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await?;
+
+            Ok(result.rows_affected() == 1)
         })
     }
 
@@ -324,7 +452,22 @@ impl From<UserRow> for User {
     }
 }
 
-fn map_database_error(error: sqlx::Error) -> RepositoryError {
+/// 登录凭据查询的行结构。
+struct UserCredentialRow {
+    user: UserRow,
+    password_hash: String,
+}
+
+impl FromRow<'_, PgRow> for UserCredentialRow {
+    fn from_row(row: &PgRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            user: UserRow::from_row(row)?,
+            password_hash: row.try_get("password_hash")?,
+        })
+    }
+}
+
+pub(crate) fn map_database_error(error: sqlx::Error) -> RepositoryError {
     // PostgreSQL SQLSTATE 23505 表示唯一约束冲突。当前只用于用户邮箱唯一索引。
     if let sqlx::Error::Database(database_error) = &error
         && database_error.code().as_deref() == Some("23505")

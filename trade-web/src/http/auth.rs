@@ -46,16 +46,21 @@ pub async fn require_api_token(
     }
 
     // 环境变量复制时可能带入误输入的空白；比较前仅清理 Token 两端空白。
-    let provided_token = provided_token.trim();
+    let provided_token = provided_token.trim().to_owned();
     if provided_token.is_empty() {
         return Err(invalid_token());
     }
 
-    if !state.accepts_api_token(provided_token) {
-        return Err(invalid_token());
+    // 静态 API Token 保留给服务间调用；用户会话令牌通过数据库校验。
+    if state.accepts_api_token(&provided_token) {
+        return Ok(next.run(request).await);
     }
 
-    Ok(next.run(request).await)
+    match state.auth_service.authenticate(&provided_token).await {
+        Ok(_) => Ok(next.run(request).await),
+        Err(crate::error::AppError::Unauthorized) => Err(invalid_token()),
+        Err(error) => Err(HttpError::new(error, locale)),
+    }
 }
 
 #[cfg(test)]

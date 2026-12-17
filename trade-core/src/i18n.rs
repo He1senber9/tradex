@@ -146,6 +146,56 @@ pub fn translate_error(locale: Locale, error: &AppError) -> Cow<'static, str> {
                 Locale::ZhCn => Cow::Borrowed("用户 ID 必须是合法的 UUID"),
                 Locale::EnUs => Cow::Borrowed("user id must be a valid UUID"),
             },
+            ValidationIssue::MarketQuoteIdInvalid => match locale {
+                Locale::ZhCn => Cow::Borrowed("行情 ID 必须是合法的 UUID"),
+                Locale::EnUs => Cow::Borrowed("market quote id must be a valid UUID"),
+            },
+            ValidationIssue::PositionIdInvalid => match locale {
+                Locale::ZhCn => Cow::Borrowed("持仓 ID 必须是合法的 UUID"),
+                Locale::EnUs => Cow::Borrowed("position id must be a valid UUID"),
+            },
+            ValidationIssue::OrderIdInvalid => match locale {
+                Locale::ZhCn => Cow::Borrowed("委托单 ID 必须是合法的 UUID"),
+                Locale::EnUs => Cow::Borrowed("order id must be a valid UUID"),
+            },
+            ValidationIssue::OrderNotPending => match locale {
+                Locale::ZhCn => Cow::Borrowed("只有待成交委托可以变更状态"),
+                Locale::EnUs => Cow::Borrowed("only pending orders can change status"),
+            },
+            ValidationIssue::SymbolEmpty => match locale {
+                Locale::ZhCn => Cow::Borrowed("交易代码不能为空"),
+                Locale::EnUs => Cow::Borrowed("symbol must not be empty"),
+            },
+            ValidationIssue::SymbolTooLong { max } => match locale {
+                Locale::ZhCn => Cow::Owned(format!("交易代码不能超过 {max} 个字符")),
+                Locale::EnUs => Cow::Owned(format!("symbol must not exceed {max} characters")),
+            },
+            ValidationIssue::SymbolInvalid => match locale {
+                Locale::ZhCn => Cow::Borrowed("交易代码包含不支持的字符"),
+                Locale::EnUs => Cow::Borrowed("symbol contains unsupported characters"),
+            },
+            ValidationIssue::PriceInvalid => match locale {
+                Locale::ZhCn => Cow::Borrowed("价格必须非负且最多保留 4 位小数"),
+                Locale::EnUs => {
+                    Cow::Borrowed("price must be non-negative and have at most 4 fractional digits")
+                }
+            },
+            ValidationIssue::ChangePercentInvalid => match locale {
+                Locale::ZhCn => Cow::Borrowed("涨跌幅必须在 -1000 到 1000 之间且最多保留 4 位小数"),
+                Locale::EnUs => Cow::Borrowed(
+                    "change percent must be between -1000 and 1000 with at most 4 fractional digits",
+                ),
+            },
+            ValidationIssue::QuantityOutOfRange { min, max } => match locale {
+                Locale::ZhCn => Cow::Owned(format!("持仓数量必须在 {min} 到 {max} 之间")),
+                Locale::EnUs => Cow::Owned(format!("quantity must be between {min} and {max}")),
+            },
+            ValidationIssue::AvgCostInvalid => match locale {
+                Locale::ZhCn => Cow::Borrowed("平均成本价必须非负且最多保留 4 位小数"),
+                Locale::EnUs => Cow::Borrowed(
+                    "average cost must be non-negative and have at most 4 fractional digits",
+                ),
+            },
             ValidationIssue::InvalidJson => match locale {
                 Locale::ZhCn => Cow::Borrowed("请求体格式无效"),
                 Locale::EnUs => Cow::Borrowed("invalid JSON request body"),
@@ -156,17 +206,41 @@ pub fn translate_error(locale: Locale, error: &AppError) -> Cow<'static, str> {
             },
         },
         AppError::Unauthorized => match locale {
-            Locale::ZhCn => Cow::Borrowed("缺少或提供了无效的 API Token"),
-            Locale::EnUs => Cow::Borrowed("missing or invalid API token"),
+            Locale::ZhCn => Cow::Borrowed("缺少或提供了无效的访问令牌"),
+            Locale::EnUs => Cow::Borrowed("missing or invalid access token"),
+        },
+        AppError::InvalidCredentials => match locale {
+            Locale::ZhCn => Cow::Borrowed("邮箱或密码错误"),
+            Locale::EnUs => Cow::Borrowed("invalid email or password"),
         },
         AppError::UserNotFound => match locale {
             Locale::ZhCn => Cow::Borrowed("用户不存在"),
             Locale::EnUs => Cow::Borrowed("user not found"),
         },
+        AppError::MarketQuoteNotFound => match locale {
+            Locale::ZhCn => Cow::Borrowed("行情报价不存在"),
+            Locale::EnUs => Cow::Borrowed("market quote not found"),
+        },
+        AppError::PositionNotFound => match locale {
+            Locale::ZhCn => Cow::Borrowed("持仓不存在"),
+            Locale::EnUs => Cow::Borrowed("position not found"),
+        },
+        AppError::OrderNotFound => match locale {
+            Locale::ZhCn => Cow::Borrowed("委托单不存在"),
+            Locale::EnUs => Cow::Borrowed("order not found"),
+        },
         AppError::Conflict(issue) => match issue {
             ConflictIssue::EmailAlreadyExists => match locale {
                 Locale::ZhCn => Cow::Borrowed("邮箱已被使用"),
                 Locale::EnUs => Cow::Borrowed("email is already in use"),
+            },
+            ConflictIssue::MarketSymbolAlreadyExists => match locale {
+                Locale::ZhCn => Cow::Borrowed("交易代码已存在"),
+                Locale::EnUs => Cow::Borrowed("symbol is already in use"),
+            },
+            ConflictIssue::PositionAlreadyExists => match locale {
+                Locale::ZhCn => Cow::Borrowed("该用户已持有相同交易代码的仓位"),
+                Locale::EnUs => Cow::Borrowed("position already exists for this user and symbol"),
             },
         },
         AppError::Internal(_) => match locale {

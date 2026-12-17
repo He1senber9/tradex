@@ -63,15 +63,17 @@ pub struct CreateUserRequest {
     pub email: String,
 }
 
-#[derive(Debug, Default, Deserialize, ToSchema)]
+#[derive(Debug, Default, Deserialize, Serialize, ToSchema)]
 #[serde(default, deny_unknown_fields)]
 /// 局部更新用户接口的请求体。
 ///
 /// 所有字段都是可选的，但业务层要求至少提供一个字段。未提供的字段保持原值。
 pub struct UpdateUserRequest {
     /// 新用户名；`None` 表示不修改。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// 新邮箱；`None` 表示不修改。
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
 }
 

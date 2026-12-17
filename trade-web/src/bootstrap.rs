@@ -13,8 +13,11 @@ use tracing_subscriber::EnvFilter;
 use crate::{
     config::Config,
     health::PgReadinessCheck,
-    repository::{PgUserRepository, migrate},
-    services::UserService,
+    repository::{
+        MarketQuoteRepository, OrderRepository, PgMarketQuoteRepository, PgOrderRepository,
+        PgPositionRepository, PgUserRepository, PositionRepository, UserRepository, migrate,
+    },
+    services::{AuthService, MarketQuoteService, OrderService, PositionService, UserService},
     state::{AppSettings, AppState},
 };
 
@@ -63,10 +66,34 @@ pub async fn initialize_database(config: &Config) -> anyhow::Result<PgPool> {
 /// 该函数把 PostgreSQL 仓储、用户服务和数据库就绪检查器绑定到 [`AppState`]，
 /// 使 API 与未来 Worker 可以复用相同的依赖装配逻辑。
 pub fn postgres_state(pool: PgPool, settings: AppSettings) -> AppState {
-    let repository = std::sync::Arc::new(PgUserRepository::new(pool.clone()));
-    let service = UserService::new(repository);
+    let user_repository: std::sync::Arc<dyn UserRepository> =
+        std::sync::Arc::new(PgUserRepository::new(pool.clone()));
+    let market_repository: std::sync::Arc<dyn MarketQuoteRepository> =
+        std::sync::Arc::new(PgMarketQuoteRepository::new(pool.clone()));
+    let position_repository: std::sync::Arc<dyn PositionRepository> =
+        std::sync::Arc::new(PgPositionRepository::new(pool.clone()));
+    let order_repository: std::sync::Arc<dyn OrderRepository> =
+        std::sync::Arc::new(PgOrderRepository::new(pool.clone()));
+
+    let user_service = UserService::new(user_repository.clone());
+    let auth_service = AuthService::new(user_repository.clone());
+    let market_service = MarketQuoteService::new(market_repository.clone());
+    let position_service = PositionService::new(
+        position_repository,
+        user_repository.clone(),
+        market_repository,
+    );
+    let order_service = OrderService::new(order_repository, user_repository);
     let readiness = std::sync::Arc::new(PgReadinessCheck::new(pool));
-    AppState::new(service, readiness, settings)
+    AppState::new(
+        user_service,
+        auth_service,
+        market_service,
+        position_service,
+        order_service,
+        readiness,
+        settings,
+    )
 }
 
 /// 等待 `Ctrl+C`、`SIGINT` 或 `SIGTERM` 后触发进程优雅退出。

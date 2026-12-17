@@ -10,7 +10,15 @@ pub use http::HttpGateway;
 use thiserror::Error;
 use uuid::Uuid;
 
-use trade_core::models::user::{CreateUserRequest, UserPage, UserResponse};
+use trade_core::models::{
+    auth::{LoginRequest, LoginResponse},
+    market::{
+        CreateMarketQuoteRequest, MarketQuotePage, MarketQuoteResponse, UpdateMarketQuoteRequest,
+    },
+    order::{CreateOrderRequest, OrderPage, OrderResponse, OrderStatus, UpdateOrderRequest},
+    position::{CreatePositionRequest, PositionPage, PositionResponse, UpdatePositionRequest},
+    user::{CreateUserRequest, UpdateUserRequest, UserPage, UserResponse},
+};
 
 #[derive(Debug, Error)]
 /// 网关层向应用层暴露的受控错误集合。
@@ -49,10 +57,154 @@ pub trait Gateway: Send + Sync {
     /// 认证失败、字段校验失败、邮箱冲突或网络失败时返回 [`GatewayError`]。
     fn create_user(&self, request: CreateUserRequest) -> Result<UserResponse, GatewayError>;
 
+    /// 局部更新指定用户。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、字段校验失败、邮箱冲突、用户不存在或网络失败时返回
+    /// [`GatewayError`]。
+    fn update_user(
+        &self,
+        id: Uuid,
+        request: UpdateUserRequest,
+    ) -> Result<UserResponse, GatewayError>;
+
     /// 软删除指定用户。
     ///
     /// # Errors
     ///
     /// 认证失败、用户不存在或网络失败时返回 [`GatewayError`]。
     fn delete_user(&self, id: Uuid) -> Result<(), GatewayError>;
+
+    /// 分页查询行情报价。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、服务端业务错误或网络失败时返回 [`GatewayError`]。
+    fn list_market_quotes(
+        &self,
+        page: u32,
+        page_size: u32,
+    ) -> Result<MarketQuotePage, GatewayError>;
+
+    /// 创建行情报价。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、字段校验失败、交易代码冲突或网络失败时返回 [`GatewayError`]。
+    fn create_market_quote(
+        &self,
+        request: CreateMarketQuoteRequest,
+    ) -> Result<MarketQuoteResponse, GatewayError>;
+
+    /// 局部更新行情报价。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、字段校验失败、报价不存在或网络失败时返回 [`GatewayError`]。
+    fn update_market_quote(
+        &self,
+        id: Uuid,
+        request: UpdateMarketQuoteRequest,
+    ) -> Result<MarketQuoteResponse, GatewayError>;
+
+    /// 删除行情报价。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、报价不存在或网络失败时返回 [`GatewayError`]。
+    fn delete_market_quote(&self, id: Uuid) -> Result<(), GatewayError>;
+
+    /// 分页查询持仓，可按用户过滤。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、服务端业务错误或网络失败时返回 [`GatewayError`]。
+    fn list_positions(
+        &self,
+        page: u32,
+        page_size: u32,
+        user_id: Option<Uuid>,
+    ) -> Result<PositionPage, GatewayError>;
+
+    /// 创建持仓。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、所属用户不存在、字段校验失败、持仓重复或网络失败时返回
+    /// [`GatewayError`]。
+    fn create_position(
+        &self,
+        request: CreatePositionRequest,
+    ) -> Result<PositionResponse, GatewayError>;
+
+    /// 局部更新持仓。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、字段校验失败、持仓不存在或网络失败时返回 [`GatewayError`]。
+    fn update_position(
+        &self,
+        id: Uuid,
+        request: UpdatePositionRequest,
+    ) -> Result<PositionResponse, GatewayError>;
+
+    /// 删除持仓。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、持仓不存在或网络失败时返回 [`GatewayError`]。
+    fn delete_position(&self, id: Uuid) -> Result<(), GatewayError>;
+
+    /// 分页查询委托单，可按用户和状态过滤。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、服务端业务错误或网络失败时返回 [`GatewayError`]。
+    fn list_orders(
+        &self,
+        page: u32,
+        page_size: u32,
+        user_id: Option<Uuid>,
+        status: Option<OrderStatus>,
+    ) -> Result<OrderPage, GatewayError>;
+
+    /// 创建委托单。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、所属用户不存在、字段校验失败或网络失败时返回 [`GatewayError`]。
+    fn create_order(&self, request: CreateOrderRequest) -> Result<OrderResponse, GatewayError>;
+
+    /// 更新委托状态。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、状态变更非法、委托单不存在或网络失败时返回 [`GatewayError`]。
+    fn update_order(
+        &self,
+        id: Uuid,
+        request: UpdateOrderRequest,
+    ) -> Result<OrderResponse, GatewayError>;
+
+    /// 删除委托单。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、委托单不存在或网络失败时返回 [`GatewayError`]。
+    fn delete_order(&self, id: Uuid) -> Result<(), GatewayError>;
+
+    /// 使用邮箱密码登录并获取会话令牌。
+    ///
+    /// # Errors
+    ///
+    /// 邮箱或密码错误、服务端业务错误或网络失败时返回 [`GatewayError`]。
+    fn login(&self, request: LoginRequest) -> Result<LoginResponse, GatewayError>;
+
+    /// 撤销当前会话令牌。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败或网络失败时返回 [`GatewayError`]。
+    fn logout(&self) -> Result<(), GatewayError>;
 }

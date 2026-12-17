@@ -71,8 +71,23 @@ impl IntoResponse for HttpError {
                 (StatusCode::UNPROCESSABLE_ENTITY, "VALIDATION_ERROR", *field)
             }
             AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED", None),
+            AppError::InvalidCredentials => (StatusCode::UNAUTHORIZED, "INVALID_CREDENTIALS", None),
             AppError::UserNotFound => (StatusCode::NOT_FOUND, "USER_NOT_FOUND", None),
-            AppError::Conflict(_) => (StatusCode::CONFLICT, "USER_CONFLICT", None),
+            AppError::MarketQuoteNotFound => {
+                (StatusCode::NOT_FOUND, "MARKET_QUOTE_NOT_FOUND", None)
+            }
+            AppError::PositionNotFound => (StatusCode::NOT_FOUND, "POSITION_NOT_FOUND", None),
+            AppError::OrderNotFound => (StatusCode::NOT_FOUND, "ORDER_NOT_FOUND", None),
+            AppError::Conflict(issue) => {
+                let code = match issue {
+                    crate::error::ConflictIssue::EmailAlreadyExists => "USER_CONFLICT",
+                    crate::error::ConflictIssue::MarketSymbolAlreadyExists => {
+                        "MARKET_QUOTE_CONFLICT"
+                    }
+                    crate::error::ConflictIssue::PositionAlreadyExists => "POSITION_CONFLICT",
+                };
+                (StatusCode::CONFLICT, code, None)
+            }
             AppError::Internal(error) => {
                 // 完整错误链只进入受控日志；响应固定使用脱敏文案。
                 tracing::error!(error = ?error, "request failed due to an internal error");

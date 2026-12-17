@@ -13,7 +13,7 @@ use axum::{
     body::{Body, to_bytes},
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -21,9 +21,17 @@ use trade_web::{
     app,
     health::ReadinessCheck,
     i18n::Locale,
-    models::user::User,
-    repository::{RepositoryError, UserRepository},
-    services::UserService,
+    models::{
+        auth::UserSession,
+        market::MarketQuote,
+        order::{Order, OrderStatus},
+        position::Position,
+        user::User,
+    },
+    repository::{
+        MarketQuoteRepository, OrderRepository, PositionRepository, RepositoryError, UserRepository,
+    },
+    services::{AuthService, MarketQuoteService, OrderService, PositionService, UserService},
     state::{AppSettings, AppState},
 };
 use uuid::Uuid;
@@ -52,6 +60,8 @@ impl ReadinessCheck for NotReadyCheck {
     }
 }
 
+type InMemorySession = (Uuid, DateTime<Utc>, bool);
+
 #[derive(Clone, Default)]
 /// 线程安全的内存用户仓储，用于隔离测试环境。
 struct InMemoryUserRepository {
@@ -59,6 +69,8 @@ struct InMemoryUserRepository {
     users: Arc<Mutex<HashMap<Uuid, User>>>,
     /// 保存注册用户密码哈希，验证仓储契约不会丢失凭据。
     password_hashes: Arc<Mutex<HashMap<Uuid, String>>>,
+    /// 令牌哈希到 `(用户 ID, 过期时间, 是否撤销)` 的内存会话表。
+    sessions: Arc<Mutex<HashMap<String, InMemorySession>>>,
 }
 
 impl UserRepository for InMemoryUserRepository {
@@ -97,6 +109,86 @@ impl UserRepository for InMemoryUserRepository {
                 .expect("user repository lock poisoned")
                 .get(&id)
                 .cloned())
+        })
+    }
+
+    fn find_credentials_by_email(
+        &self,
+        email: String,
+    ) -> BoxFuture<'_, Result<Option<(User, String)>, RepositoryError>> {
+        let users = self.users.clone();
+        let password_hashes = self.password_hashes.clone();
+        Box::pin(async move {
+            let user = users
+                .lock()
+                .expect("user repository lock poisoned")
+                .values()
+                .find(|user| user.email == email)
+                .cloned();
+            let Some(user) = user else {
+                return Ok(None);
+            };
+            let hash = password_hashes
+                .lock()
+                .expect("password hash lock poisoned")
+                .get(&user.id)
+                .cloned();
+            Ok(hash.map(|hash| (user, hash)))
+        })
+    }
+
+    fn create_session(
+        &self,
+        session: UserSession,
+    ) -> BoxFuture<'_, Result<UserSession, RepositoryError>> {
+        let sessions = self.sessions.clone();
+        Box::pin(async move {
+            sessions.lock().expect("session lock poisoned").insert(
+                session.token_hash.clone(),
+                (session.user_id, session.expires_at, false),
+            );
+            Ok(session)
+        })
+    }
+
+    fn find_active_session_user(
+        &self,
+        token_hash: String,
+        now: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Option<Uuid>, RepositoryError>> {
+        let sessions = self.sessions.clone();
+        let users = self.users.clone();
+        Box::pin(async move {
+            let entry = sessions
+                .lock()
+                .expect("session lock poisoned")
+                .get(&token_hash)
+                .copied();
+            let Some((user_id, expires_at, revoked)) = entry else {
+                return Ok(None);
+            };
+            if revoked || expires_at <= now {
+                return Ok(None);
+            }
+            let exists = users
+                .lock()
+                .expect("user repository lock poisoned")
+                .contains_key(&user_id);
+            Ok(exists.then_some(user_id))
+        })
+    }
+
+    fn revoke_session(&self, token_hash: String) -> BoxFuture<'_, Result<bool, RepositoryError>> {
+        let sessions = self.sessions.clone();
+        Box::pin(async move {
+            let mut guard = sessions.lock().expect("session lock poisoned");
+            match guard.get_mut(&token_hash) {
+                Some((_, _, revoked)) if !*revoked => {
+                    *revoked = true;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
         })
     }
 
@@ -183,6 +275,133 @@ impl UserRepository for InMemoryUserRepository {
     }
 }
 
+#[derive(Clone, Default)]
+/// 用户 API 测试不访问行情仓储，提供最小空实现。
+struct EmptyMarketRepository;
+
+impl MarketQuoteRepository for EmptyMarketRepository {
+    fn list(
+        &self,
+        _limit: i64,
+        _offset: i64,
+    ) -> BoxFuture<'_, Result<(Vec<MarketQuote>, i64), RepositoryError>> {
+        Box::pin(async { Ok((Vec::new(), 0)) })
+    }
+
+    fn find_by_id(&self, _id: Uuid) -> BoxFuture<'_, Result<Option<MarketQuote>, RepositoryError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn find_by_symbols(
+        &self,
+        _symbols: &[String],
+    ) -> BoxFuture<'_, Result<Vec<MarketQuote>, RepositoryError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn create(&self, _quote: MarketQuote) -> BoxFuture<'_, Result<MarketQuote, RepositoryError>> {
+        Box::pin(async { Err(RepositoryError::Conflict) })
+    }
+
+    fn update(
+        &self,
+        _id: Uuid,
+        _name: Option<String>,
+        _price: Option<rust_decimal::Decimal>,
+        _change_percent: Option<rust_decimal::Decimal>,
+    ) -> BoxFuture<'_, Result<Option<MarketQuote>, RepositoryError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn delete(&self, _id: Uuid) -> BoxFuture<'_, Result<bool, RepositoryError>> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+#[derive(Clone, Default)]
+/// 用户 API 测试不访问持仓仓储，提供最小空实现。
+struct EmptyPositionRepository;
+
+impl PositionRepository for EmptyPositionRepository {
+    fn list(
+        &self,
+        _limit: i64,
+        _offset: i64,
+        _user_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<(Vec<Position>, i64), RepositoryError>> {
+        Box::pin(async { Ok((Vec::new(), 0)) })
+    }
+
+    fn find_by_id(&self, _id: Uuid) -> BoxFuture<'_, Result<Option<Position>, RepositoryError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn create(&self, _position: Position) -> BoxFuture<'_, Result<Position, RepositoryError>> {
+        Box::pin(async { Err(RepositoryError::Conflict) })
+    }
+
+    fn update(
+        &self,
+        _id: Uuid,
+        _quantity: Option<i64>,
+        _avg_cost: Option<rust_decimal::Decimal>,
+    ) -> BoxFuture<'_, Result<Option<Position>, RepositoryError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn delete(&self, _id: Uuid) -> BoxFuture<'_, Result<bool, RepositoryError>> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+#[derive(Clone, Default)]
+/// 用户 API 测试不访问委托单仓储，提供最小空实现。
+struct EmptyOrderRepository;
+
+impl OrderRepository for EmptyOrderRepository {
+    fn list(
+        &self,
+        _limit: i64,
+        _offset: i64,
+        _user_id: Option<Uuid>,
+        _status: Option<String>,
+    ) -> BoxFuture<'_, Result<(Vec<Order>, i64), RepositoryError>> {
+        Box::pin(async { Ok((Vec::new(), 0)) })
+    }
+
+    fn find_by_id(&self, _id: Uuid) -> BoxFuture<'_, Result<Option<Order>, RepositoryError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn create(&self, _order: Order) -> BoxFuture<'_, Result<Order, RepositoryError>> {
+        Box::pin(async { Err(RepositoryError::Conflict) })
+    }
+
+    fn update_status(
+        &self,
+        _id: Uuid,
+        _status: OrderStatus,
+    ) -> BoxFuture<'_, Result<Option<Order>, RepositoryError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn delete(&self, _id: Uuid) -> BoxFuture<'_, Result<bool, RepositoryError>> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+/// 组装测试所需的最小行情、持仓与委托服务。
+fn stub_services(
+    users: Arc<dyn UserRepository>,
+) -> (MarketQuoteService, PositionService, OrderService) {
+    let markets: Arc<dyn MarketQuoteRepository> = Arc::new(EmptyMarketRepository);
+    (
+        MarketQuoteService::new(markets.clone()),
+        PositionService::new(Arc::new(EmptyPositionRepository), users.clone(), markets),
+        OrderService::new(Arc::new(EmptyOrderRepository), users),
+    )
+}
+
 /// 为每个测试创建独立的内存仓储和完整应用路由。
 fn test_app() -> Router {
     test_app_with_settings(AppSettings::new(API_TOKEN))
@@ -190,8 +409,19 @@ fn test_app() -> Router {
 
 /// 使用指定 HTTP 设置构建测试应用。
 fn test_app_with_settings(settings: AppSettings) -> Router {
-    let service = UserService::new(Arc::new(InMemoryUserRepository::default()));
-    app(AppState::new(service, Arc::new(ReadyCheck), settings))
+    let repository: Arc<dyn UserRepository> = Arc::new(InMemoryUserRepository::default());
+    let service = UserService::new(repository.clone());
+    let auth_service = AuthService::new(repository.clone());
+    let (market_service, position_service, order_service) = stub_services(repository);
+    app(AppState::new(
+        service,
+        auth_service,
+        market_service,
+        position_service,
+        order_service,
+        Arc::new(ReadyCheck),
+        settings,
+    ))
 }
 
 /// 发送测试请求并把响应统一解析为 JSON。
@@ -482,7 +712,7 @@ async fn localizes_errors_by_accept_language() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    assert_eq!(body["message"], "missing or invalid API token");
+    assert_eq!(body["message"], "missing or invalid access token");
 
     let (status, _) = create_user(&app, "Alice", "alice@example.com").await;
     assert_eq!(status, StatusCode::CREATED);
@@ -658,9 +888,16 @@ async fn propagates_request_id_and_accepts_rotated_token() {
 #[tokio::test]
 /// 验证数据库不可用时 readiness 返回 503，而存活探针仍保持健康。
 async fn reports_database_readiness_failure() {
-    let service = UserService::new(Arc::new(InMemoryUserRepository::default()));
+    let repository: Arc<dyn UserRepository> = Arc::new(InMemoryUserRepository::default());
+    let service = UserService::new(repository.clone());
+    let auth_service = AuthService::new(repository.clone());
+    let (market_service, position_service, order_service) = stub_services(repository);
     let app = app(AppState::new(
         service,
+        auth_service,
+        market_service,
+        position_service,
+        order_service,
         Arc::new(NotReadyCheck),
         AppSettings::new(API_TOKEN),
     ));
@@ -672,4 +909,61 @@ async fn reports_database_readiness_failure() {
     let (status, liveness) = call(&app, Method::GET, "/health/live", None, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(liveness["status"], "ok");
+}
+
+#[tokio::test]
+async fn logs_in_with_password_and_revokes_session_token() {
+    let app = test_app();
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/register",
+        None,
+        Some(json!({
+            "name": "Alice",
+            "email": "alice@example.com",
+            "password": "correct horse battery staple"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, login) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({
+            "email": " Alice@Example.com ",
+            "password": "correct horse battery staple"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(login["user"]["email"], "alice@example.com");
+    let token = login["token"].as_str().expect("token should be returned");
+    assert_eq!(token.len(), 64);
+
+    let (status, _) = call(&app, Method::GET, "/api/v1/users", Some(token), None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, invalid) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({
+            "email": "alice@example.com",
+            "password": "wrong-password"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(invalid["code"], "INVALID_CREDENTIALS");
+
+    let (status, _) = call(&app, Method::POST, "/api/v1/auth/logout", Some(token), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _) = call(&app, Method::GET, "/api/v1/users", Some(token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

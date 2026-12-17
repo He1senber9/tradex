@@ -17,15 +17,34 @@ use crate::{
     http::{
         error::ErrorBody,
         handlers::{
-            auth_handler::__path_register_user,
+            auth_handler::{__path_login, __path_logout, __path_register_user},
+            market_handler::{
+                __path_create_market_quote, __path_delete_market_quote, __path_get_market_quote,
+                __path_list_market_quotes, __path_update_market_quote,
+            },
+            order_handler::{
+                __path_create_order, __path_delete_order, __path_get_order, __path_list_orders,
+                __path_update_order,
+            },
+            position_handler::{
+                __path_create_position, __path_delete_position, __path_get_position,
+                __path_list_positions, __path_update_position,
+            },
             user_handler::{
                 __path_create_user, __path_delete_user, __path_get_user_by_id, __path_list_users,
                 __path_update_user,
             },
         },
     },
-    models::user::{
-        CreateUserRequest, RegisterUserRequest, UpdateUserRequest, UserPage, UserResponse,
+    models::{
+        auth::{LoginRequest, LoginResponse},
+        market::{
+            CreateMarketQuoteRequest, MarketQuotePage, MarketQuoteResponse,
+            UpdateMarketQuoteRequest,
+        },
+        order::{CreateOrderRequest, OrderPage, OrderResponse, UpdateOrderRequest},
+        position::{CreatePositionRequest, PositionPage, PositionResponse, UpdatePositionRequest},
+        user::{CreateUserRequest, RegisterUserRequest, UpdateUserRequest, UserPage, UserResponse},
     },
 };
 
@@ -41,18 +60,49 @@ use crate::{
     ),
     paths(
         register_user,
+        login,
+        logout,
         list_users,
         create_user,
         get_user_by_id,
         update_user,
-        delete_user
+        delete_user,
+        list_market_quotes,
+        create_market_quote,
+        get_market_quote,
+        update_market_quote,
+        delete_market_quote,
+        list_positions,
+        create_position,
+        get_position,
+        update_position,
+        delete_position,
+        list_orders,
+        create_order,
+        get_order,
+        update_order,
+        delete_order
     ),
     components(schemas(
         RegisterUserRequest,
+        LoginRequest,
+        LoginResponse,
         CreateUserRequest,
         UpdateUserRequest,
         UserResponse,
         UserPage,
+        CreateMarketQuoteRequest,
+        UpdateMarketQuoteRequest,
+        MarketQuoteResponse,
+        MarketQuotePage,
+        CreatePositionRequest,
+        UpdatePositionRequest,
+        PositionResponse,
+        PositionPage,
+        CreateOrderRequest,
+        UpdateOrderRequest,
+        OrderResponse,
+        OrderPage,
         ErrorBody
     )),
     modifiers(&SecurityAddon)

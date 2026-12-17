@@ -62,6 +62,58 @@ pub enum ValidationIssue {
     /// 用户 ID 无法解析为 UUID。
     UserIdInvalid,
 
+    #[error("market quote id must be a valid UUID")]
+    /// 行情报价 ID 无法解析为 UUID。
+    MarketQuoteIdInvalid,
+
+    #[error("position id must be a valid UUID")]
+    /// 持仓 ID 无法解析为 UUID。
+    PositionIdInvalid,
+
+    #[error("order id must be a valid UUID")]
+    /// 委托单 ID 无法解析为 UUID。
+    OrderIdInvalid,
+
+    #[error("only pending orders can change status")]
+    /// 非待成交委托不允许变更状态。
+    OrderNotPending,
+
+    #[error("symbol must not be empty")]
+    /// 交易代码为空。
+    SymbolEmpty,
+
+    #[error("symbol must not exceed {max} characters")]
+    /// 交易代码超过最大字符数。
+    SymbolTooLong {
+        /// 允许的最大字符数。
+        max: usize,
+    },
+
+    #[error("symbol contains unsupported characters")]
+    /// 交易代码包含不允许的字符。
+    SymbolInvalid,
+
+    #[error("price must be non-negative and have at most 4 fractional digits")]
+    /// 价格格式或范围无效。
+    PriceInvalid,
+
+    #[error("change percent must be between -1000 and 1000 with at most 4 fractional digits")]
+    /// 涨跌幅超出允许范围或小数位过多。
+    ChangePercentInvalid,
+
+    #[error("quantity must be between {min} and {max}")]
+    /// 持仓数量不在允许范围内。
+    QuantityOutOfRange {
+        /// 允许的最小数量。
+        min: i64,
+        /// 允许的最大数量。
+        max: i64,
+    },
+
+    #[error("average cost must be non-negative and have at most 4 fractional digits")]
+    /// 平均成本价格式或范围无效。
+    AvgCostInvalid,
+
     #[error("request body is invalid")]
     /// JSON 请求体无法解析或不符合 DTO 结构。
     InvalidJson,
@@ -77,6 +129,14 @@ pub enum ConflictIssue {
     #[error("email already exists")]
     /// 活跃用户邮箱已经存在。
     EmailAlreadyExists,
+
+    #[error("market symbol already exists")]
+    /// 行情交易代码已经存在。
+    MarketSymbolAlreadyExists,
+
+    #[error("position already exists for this user and symbol")]
+    /// 同一用户下同一交易代码的活跃持仓已经存在。
+    PositionAlreadyExists,
 }
 
 #[derive(Debug, Error)]
@@ -95,9 +155,25 @@ pub enum AppError {
     /// 缺少或提供了错误的认证凭证，对外映射为 `401`。
     Unauthorized,
 
+    #[error("invalid email or password")]
+    /// 登录邮箱或密码不匹配，对外映射为 `401`。
+    InvalidCredentials,
+
     #[error("user not found")]
     /// 目标用户不存在或已经被软删除，对外映射为 `404`。
     UserNotFound,
+
+    #[error("market quote not found")]
+    /// 目标行情报价不存在，对外映射为 `404`。
+    MarketQuoteNotFound,
+
+    #[error("position not found")]
+    /// 目标持仓不存在或已经被软删除，对外映射为 `404`。
+    PositionNotFound,
+
+    #[error("order not found")]
+    /// 目标委托单不存在或已经被软删除，对外映射为 `404`。
+    OrderNotFound,
 
     #[error("conflict: {0}")]
     /// 请求与现有资源冲突，例如邮箱重复，对外映射为 `409`。
