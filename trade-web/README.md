@@ -1,0 +1,91 @@
+# Trade Web
+
+`trade-web` exposes a versioned user resource API. The public entry point is
+`trade_web::app()`, while HTTP adaptation, business rules, and PostgreSQL access
+are separated into handlers, services, and repositories.
+
+The root workspace README contains architecture, CI and container deployment
+instructions.
+
+## Run locally
+
+```bash
+cp trade-web/.env.example trade-web/.env
+docker compose up -d postgres
+cargo run -p trade-web
+```
+
+Generate a secure API token before starting:
+
+```bash
+openssl rand -hex 32
+```
+
+Set the generated value as `API_TOKEN` in `trade-web/.env`.
+
+## API
+
+All `/api/v1/users` routes require:
+
+```http
+Authorization: Bearer <API_TOKEN>
+```
+
+`POST /api/v1/auth/register` is public and accepts `name`, `email`, and
+`password`. Passwords are hashed with Argon2id and stored separately in
+`bus_user_credentials`, linked to `bus_users` by `user_id`. Passwords and hashes
+are never returned by the API. Both tables have independent UUID primary keys;
+there is no database foreign key, and registration maintains both rows in one
+transaction. Production deployments should add rate limiting and email
+verification before exposing registration directly to the public internet.
+
+Error messages are localized using `Accept-Language` (`zh-CN` and `en-US`). The
+response includes `Content-Language` and `Vary: Accept-Language`; stable error
+codes do not change with language. Set `DEFAULT_LOCALE` to choose the fallback
+language when no supported language matches.
+
+The shared API token is intended for trusted service-to-service access. Replace it
+with user identity and role-based authorization before exposing the API directly
+to untrusted end users.
+
+```text
+POST   /api/v1/auth/register
+GET    /api/v1/users?page=1&page_size=20
+POST   /api/v1/users
+GET    /api/v1/users/{id}
+PATCH  /api/v1/users/{id}
+DELETE /api/v1/users/{id}
+```
+
+Register a user:
+
+```bash
+curl -X POST http://localhost:3000/api/v1/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Alice","email":"alice@example.com","password":"correct horse battery staple"}'
+```
+
+Create a user:
+
+```bash
+curl -X POST http://localhost:3000/api/v1/users \
+  -H "Authorization: Bearer $API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Alice","email":"alice@example.com"}'
+```
+
+OpenAPI and Swagger UI are public and available at `/openapi.json` and `/docs`.
+Liveness is available at `/health` and `/health/live`; database readiness is
+available at `/health/ready`.
+
+## Quality checks
+
+```bash
+cargo fmt -p trade-web -- --check
+cargo clippy -p trade-web --all-targets -- -D warnings
+cargo test -p trade-web
+
+# Optional PostgreSQL integration test against a disposable database.
+TEST_DATABASE_URL=postgres://tradex:tradex_local_password@127.0.0.1:5432/tradex \
+  cargo test -p trade-web --test postgres_user_service -- --ignored
+```

@@ -1,0 +1,74 @@
+name: tradex-dev
+
+services:
+  trade-web:
+    build:
+      context: .
+      dockerfile: trade-web/Dockerfile
+    restart: unless-stopped
+    environment:
+      BIND_ADDRESS: 0.0.0.0:3000
+      DATABASE_URL: postgres://${POSTGRES_USER:-tradex}:${POSTGRES_PASSWORD:-tradex_local_password}@postgres:5432/${POSTGRES_DB:-tradex}
+      # 单独启动数据库时允许为空；同时启动 trade-web 前必须设置真实 Token。
+      API_TOKEN: ${API_TOKEN:-}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      DEFAULT_LOCALE: ${DEFAULT_LOCALE:-zh-CN}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${TRADE_WEB_PORT:-3000}:3000"
+
+  mysql:
+    image: ${MYSQL_IMAGE:-mysql:8.4}
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-tradex_local_root}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-tradex}
+      MYSQL_USER: ${MYSQL_USER:-tradex}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-tradex_local_password}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+    ports:
+      - "127.0.0.1:${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - mysqladmin ping -h 127.0.0.1 -uroot -p"$${MYSQL_ROOT_PASSWORD}" --silent
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    stop_grace_period: 1m
+
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:17}
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      POSTGRES_DB: ${POSTGRES_DB:-tradex}
+      POSTGRES_USER: ${POSTGRES_USER:-tradex}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tradex_local_password}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      # The parent directory also remains compatible with PostgreSQL 18's PGDATA layout.
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    stop_grace_period: 1m
+
+volumes:
+  mysql_data:
+  postgres_data:
