@@ -1,0 +1,16 @@
+[package]
+name = "trade-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+trade-core = { path = "../trade-core" }
+gpui-kit = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+thiserror.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

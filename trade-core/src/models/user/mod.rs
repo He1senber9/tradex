@@ -53,7 +53,7 @@ impl fmt::Debug for RegisterUserRequest {
     }
 }
 
-#[derive(Debug, Deserialize, ToSchema)]
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 /// 创建用户接口的请求体。
 pub struct CreateUserRequest {
@@ -75,7 +75,7 @@ pub struct UpdateUserRequest {
     pub email: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
 /// 返回给 API 调用方的用户数据。
 pub struct UserResponse {
     /// 用户唯一标识。
@@ -102,7 +102,7 @@ impl From<&User> for UserResponse {
     }
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
 /// 用户列表分页响应。
 pub struct UserPage {
     /// 当前页中的用户。

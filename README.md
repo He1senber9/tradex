@@ -1,6 +1,7 @@
 # Tradex
 
-`tradex` 是一个 Rust workspace，目前包含面向外部调用的 `trade-web` 用户服务。
+`tradex` 是一个 Rust workspace，目前包含面向外部调用的 `trade-web` 用户服务
+和基于 `gpui-kit` 的桌面客户端 `trade-app`。
 
 ## 项目结构
 
@@ -12,6 +13,10 @@
 │   ├── migrations/        # 嵌入式 SQLx 数据库迁移
 │   ├── src/
 │   └── tests/
+├── trade-app/             # gpui-kit 桌面客户端（用户管理、行情与仓位占位页）
+│   └── src/
+│       ├── gateway/       # 访问 trade-web 的 HTTP 网关抽象
+│       └── ui/            # 用户管理面板等视图
 ├── .github/workflows/     # CI 质量门禁和真实数据库测试
 ├── compose.yaml           # 本地 PostgreSQL、MySQL 和 trade-web
 └── Cargo.toml             # 纯 virtual workspace
@@ -31,6 +36,16 @@ cp trade-web/.env.example .env
 docker compose up -d postgres
 cargo run
 ```
+
+运行桌面客户端：
+
+```bash
+cargo run -p trade-app
+```
+
+在客户端中填入 `trade-web` 地址（默认 `http://localhost:3000`）和
+`API_TOKEN` 后点击“连接”，即可分页查看、新建和删除用户。桌面客户端当前
+提供“行情展示”和“仓位管理”两个占位页面，将在后续阶段接入。
 
 服务默认监听 `http://localhost:3000`：
 
