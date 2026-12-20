@@ -292,6 +292,10 @@ pub fn translate_error(locale: Locale, error: &AppError) -> Cow<'static, str> {
                     Cow::Borrowed("exchange api credentials are invalid or lack permission")
                 }
             },
+            ValidationIssue::ExchangeProxyUrlInvalid => match locale {
+                Locale::ZhCn => Cow::Borrowed("代理地址必须是合法的 http:// 或 https:// 地址"),
+                Locale::EnUs => Cow::Borrowed("exchange proxy url must be an http(s) url"),
+            },
             ValidationIssue::BacktestTimeRangeInvalid => match locale {
                 Locale::ZhCn => Cow::Borrowed("回测时间范围无效"),
                 Locale::EnUs => Cow::Borrowed("backtest time range is invalid"),

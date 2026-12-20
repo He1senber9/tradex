@@ -7,9 +7,11 @@
 mod binance;
 mod binance_account;
 mod latency;
+mod market_stream;
 mod okx_account;
 mod okx_market;
 mod profit_history;
+mod proxy;
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -25,9 +27,10 @@ use crate::{
     models::{
         binance::{BinanceAccountPositionsRequest, BinancePosition, BinancePositionList},
         exchange_account::{
-            ExchangeAccountOverview, ExchangeAccountOverviewRequest, ExchangeAccountProvider,
-            ExchangeEgressIp, ExchangeProfitDailyPoint, ExchangeProfitEvent, ExchangeProfitHistory,
-            ExchangeProfitHistoryRequest, ExchangeProfitRange,
+            ExchangeAccountKind, ExchangeAccountOverview, ExchangeAccountOverviewRequest,
+            ExchangeAccountProvider, ExchangeEgressIp, ExchangeProfitDailyPoint,
+            ExchangeProfitEvent, ExchangeProfitHistory, ExchangeProfitHistoryRequest,
+            ExchangeProfitRange, ExchangeProxySetting, UpdateExchangeProxySettingRequest,
         },
         market::{
             ExchangeKline, ExchangeKlineQuery, ExchangeKlineSeries, ExchangeLatencyList,
@@ -35,7 +38,10 @@ use crate::{
             ExchangeTickerQuery, KlineInterval,
         },
     },
-    repository::profit_history_repository::ProfitHistoryStore,
+    repository::{
+        exchange_proxy_repository::ExchangeProxyRepository,
+        profit_history_repository::ProfitHistoryStore,
+    },
 };
 
 use latency::EmptyExchangeLatencyProbe;
@@ -43,7 +49,10 @@ use latency::EmptyExchangeLatencyProbe;
 use binance::BinanceMarketSource;
 use binance_account::BinanceAccountSource;
 pub use latency::{ExchangeLatencyProbe, HttpExchangeLatencyProbe};
+use market_stream::BinanceSpotStream;
 use okx_market::OkxMarketSource;
+pub(crate) use proxy::{DEFAULT_EXCHANGE_PROXY_URL, ExchangeProxyState};
+use proxy::{ExchangeHttpClient, validate_proxy_url};
 
 /// 计入 OpenAPI 响应的交易所标识。
 pub(super) const BINANCE_EXCHANGE: &str = "binance";
@@ -74,19 +83,6 @@ fn events_to_tuples(
         .into_iter()
         .map(|event| (event.timestamp, event.amount))
         .collect()
-}
-
-fn build_exchange_client(
-    timeout: Duration,
-    proxy_url: Option<&str>,
-) -> anyhow::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().timeout(timeout);
-    if let Some(proxy_url) = proxy_url
-        && !proxy_url.trim().is_empty()
-    {
-        builder = builder.proxy(reqwest::Proxy::all(proxy_url.trim())?);
-    }
-    Ok(builder.build()?)
 }
 
 /// 交易所行情数据源抽象，便于测试注入固定响应。
@@ -238,6 +234,7 @@ pub trait ExchangeAccountSource: Send + Sync {
     fn profit_events(
         &self,
         _exchange: ExchangeAccountProvider,
+        _account_kind: Option<ExchangeAccountKind>,
         _api_key: String,
         _api_secret: String,
         _passphrase: String,
@@ -329,6 +326,49 @@ impl ProfitHistoryStore for NoopProfitHistoryStore {
     }
 }
 
+/// 创建币安行情服务所需的配置与依赖。
+pub(crate) struct BinanceExchangeOptions {
+    /// 币安现货公开行情基址。
+    pub(crate) base_url: String,
+    /// 币安合约公开行情基址。
+    pub(crate) futures_base_url: String,
+    /// 币安现货私有接口基址。
+    pub(crate) account_base_url: String,
+    /// 币安现货公开行情 WebSocket 基址。
+    pub(crate) stream_url: String,
+    /// 运行时代理开关状态。
+    pub(crate) proxy: Arc<ExchangeProxyState>,
+    /// 代理配置持久化仓储。
+    pub(crate) proxy_repository: Arc<dyn ExchangeProxyRepository>,
+}
+
+/// 未配置持久化时的代理配置占位仓储。
+struct NoopExchangeProxyRepository;
+
+impl ExchangeProxyRepository for NoopExchangeProxyRepository {
+    fn load(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<ExchangeProxySetting>, crate::repository::RepositoryError>>
+    {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn save(
+        &self,
+        enabled: bool,
+        proxy_url: String,
+        updated_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<ExchangeProxySetting, crate::repository::RepositoryError>> {
+        Box::pin(async move {
+            Ok(ExchangeProxySetting {
+                enabled,
+                proxy_url,
+                updated_at,
+            })
+        })
+    }
+}
+
 #[derive(Clone)]
 /// 交易所行情服务。
 pub struct ExchangeService {
@@ -336,7 +376,10 @@ pub struct ExchangeService {
     latency: Arc<dyn ExchangeLatencyProbe>,
     account: Arc<dyn ExchangeAccountSource>,
     profit_store: Arc<dyn ProfitHistoryStore>,
+    proxy_store: Arc<dyn ExchangeProxyRepository>,
+    proxy_state: Arc<ExchangeProxyState>,
     sync_locks: ProfitSyncLocks,
+    binance_stream: Option<Arc<BinanceSpotStream>>,
 }
 
 impl ExchangeService {
@@ -368,8 +411,20 @@ impl ExchangeService {
             latency,
             account,
             profit_store: Arc::new(NoopProfitHistoryStore),
+            proxy_store: Arc::new(NoopExchangeProxyRepository),
+            proxy_state: Arc::new(ExchangeProxyState::new(
+                false,
+                DEFAULT_EXCHANGE_PROXY_URL.to_owned(),
+            )),
             sync_locks: Arc::new(StdMutex::new(HashMap::new())),
+            binance_stream: None,
         }
+    }
+
+    /// 注入币安现货公开行情流；未注入时全部回退 REST。
+    fn with_binance_stream(mut self, stream: Arc<BinanceSpotStream>) -> Self {
+        self.binance_stream = Some(stream);
+        self
     }
 
     fn account_sync_lock(
@@ -401,14 +456,12 @@ impl ExchangeService {
     /// # Errors
     ///
     /// HTTP 客户端无法构造时返回错误。
-    pub fn binance(
-        base_url: &str,
-        futures_base_url: &str,
-        proxy_url: Option<&str>,
-    ) -> anyhow::Result<Self> {
-        let client = build_exchange_client(EXCHANGE_TIMEOUT, proxy_url)?;
-        let latency_client = build_exchange_client(Duration::from_secs(3), proxy_url)?;
-        let account_client = build_exchange_client(Duration::from_secs(8), proxy_url)?;
+    pub(crate) fn binance(options: BinanceExchangeOptions) -> anyhow::Result<Self> {
+        let client = ExchangeHttpClient::new(EXCHANGE_TIMEOUT, options.proxy.clone())?;
+        let latency_client =
+            ExchangeHttpClient::new(Duration::from_secs(3), options.proxy.clone())?;
+        let account_client =
+            ExchangeHttpClient::new(Duration::from_secs(8), options.proxy.clone())?;
         let okx_base_url = std::env::var("MARKET_OKX_BASE_URL")
             .ok()
             .filter(|value| !value.trim().is_empty())
@@ -416,10 +469,19 @@ impl ExchangeService {
             .trim()
             .trim_end_matches('/')
             .to_owned();
-        let futures_base_url_trimmed = futures_base_url.trim().trim_end_matches('/').to_owned();
+        let futures_base_url_trimmed = options
+            .futures_base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
+        let account_base_url_trimmed = options
+            .account_base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_owned();
         let market_source: Arc<dyn ExchangeMarketSource> = Arc::new(CompositeMarketSource {
             binance: Arc::new(BinanceMarketSource::new(
-                base_url.trim().trim_end_matches('/').to_owned(),
+                options.base_url.trim().trim_end_matches('/').to_owned(),
                 client.clone(),
             )),
             futures: Arc::new(BinanceMarketSource::futures(
@@ -428,15 +490,60 @@ impl ExchangeService {
             )),
             okx: Arc::new(OkxMarketSource::new(okx_base_url.clone(), client)),
         });
-        Ok(Self::with_sources(
+        let mut service = Self::with_sources(
             market_source,
             Arc::new(HttpExchangeLatencyProbe::new(latency_client)),
             Arc::new(BinanceAccountSource::new(
                 futures_base_url_trimmed,
+                account_base_url_trimmed,
                 okx_base_url,
                 account_client,
             )),
-        ))
+        )
+        .with_binance_stream(Arc::new(BinanceSpotStream::spawn(
+            &options.stream_url,
+            options.proxy.clone(),
+        )));
+        service.proxy_state = options.proxy;
+        service.proxy_store = options.proxy_repository;
+        Ok(service)
+    }
+
+    /// 读取当前交易所请求代理配置。
+    ///
+    /// # Errors
+    ///
+    /// 读取持久化配置失败时返回内部错误。
+    pub async fn exchange_proxy_setting(&self) -> Result<ExchangeProxySetting, AppError> {
+        if let Some(stored) = self.proxy_store.load().await.map_err(AppError::internal)? {
+            self.proxy_state
+                .set(stored.enabled, stored.proxy_url.clone());
+            return Ok(stored);
+        }
+        Ok(ExchangeProxySetting {
+            enabled: self.proxy_state.enabled(),
+            proxy_url: self.proxy_state.url(),
+            updated_at: Utc::now(),
+        })
+    }
+
+    /// 更新交易所请求代理配置并立即生效。
+    ///
+    /// # Errors
+    ///
+    /// 代理地址非法时返回字段校验错误；持久化失败时返回内部错误。
+    pub async fn update_exchange_proxy_setting(
+        &self,
+        request: UpdateExchangeProxySettingRequest,
+    ) -> Result<ExchangeProxySetting, AppError> {
+        let proxy_url = validate_proxy_url(&request.proxy_url)?;
+        let saved = self
+            .proxy_store
+            .save(request.enabled, proxy_url, Utc::now())
+            .await
+            .map_err(AppError::internal)?;
+        self.proxy_state.set(saved.enabled, saved.proxy_url.clone());
+        Ok(saved)
     }
 
     /// 规范化交易代码后查询实时行情。
@@ -447,6 +554,15 @@ impl ExchangeService {
     /// 无法解析时返回 [`AppError::ExchangeUnavailable`]。
     pub async fn ticker(&self, query: ExchangeTickerQuery) -> Result<ExchangeTicker, AppError> {
         let symbol = super::market_service::normalize_symbol(&query.symbol)?;
+        if query.exchange == ExchangeMarket::Binance
+            && !self.proxy_state.enabled()
+            && let Some(stream) = &self.binance_stream
+        {
+            if let Some(ticker) = stream.ticker(&symbol) {
+                return Ok(ticker);
+            }
+            stream.subscribe_ticker(&symbol);
+        }
         self.source.ticker(query.exchange, symbol).await
     }
 
@@ -466,6 +582,33 @@ impl ExchangeService {
                     max: MAX_KLINE_LIMIT,
                 },
             ));
+        }
+        if query.exchange == ExchangeMarket::Binance
+            && !self.proxy_state.enabled()
+            && let Some(stream) = &self.binance_stream
+        {
+            if let Some(items) = stream.klines(&symbol, query.interval, query.limit) {
+                return Ok(ExchangeKlineSeries {
+                    exchange: query.exchange.as_str().to_owned(),
+                    symbol,
+                    interval: query.interval,
+                    items,
+                    updated_at: Utc::now(),
+                });
+            }
+            let items = self
+                .source
+                .klines(query.exchange, symbol.clone(), query.interval, query.limit)
+                .await?;
+            stream.subscribe_kline(&symbol, query.interval);
+            stream.seed_klines(&symbol, query.interval, &items);
+            return Ok(ExchangeKlineSeries {
+                exchange: query.exchange.as_str().to_owned(),
+                symbol,
+                interval: query.interval,
+                items,
+                updated_at: Utc::now(),
+            });
         }
         let items = self
             .source
@@ -577,6 +720,7 @@ impl ExchangeService {
         self.account
             .account_overview(ExchangeAccountOverviewRequest {
                 exchange: request.exchange,
+                account_kind: request.account_kind,
                 api_key,
                 api_secret,
                 passphrase,
@@ -660,6 +804,7 @@ impl ExchangeService {
         }
         let exchange_key = request.exchange.as_str().to_owned();
         let range = request.range;
+        let account_kind = request.account_kind;
         let now = Utc::now();
 
         if let Some(account_id) = request.account_id {
@@ -751,6 +896,7 @@ impl ExchangeService {
                 .account
                 .profit_events(
                     request.exchange,
+                    account_kind,
                     api_key,
                     api_secret,
                     passphrase,
@@ -874,6 +1020,7 @@ impl ExchangeService {
         let fetch_request = ExchangeProfitHistoryRequest {
             account_id: None,
             exchange: request.exchange,
+            account_kind,
             api_key,
             api_secret,
             passphrase,
@@ -898,6 +1045,15 @@ impl ExchangeService {
                 "limit",
                 ValidationIssue::OrderBookLimitInvalid,
             ));
+        }
+        if query.exchange == ExchangeMarket::Binance
+            && !self.proxy_state.enabled()
+            && let Some(stream) = &self.binance_stream
+        {
+            if let Some(book) = stream.depth(&symbol, query.limit) {
+                return Ok(book);
+            }
+            stream.subscribe_depth(&symbol);
         }
         self.source.depth(query.exchange, symbol, query.limit).await
     }

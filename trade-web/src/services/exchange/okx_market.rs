@@ -4,7 +4,6 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use reqwest::Client;
 use rust_decimal::Decimal;
 use serde_json::Value;
 
@@ -16,7 +15,7 @@ use crate::{
     },
 };
 
-use super::{ExchangeMarketSource, OKX_EXCHANGE};
+use super::{ExchangeMarketSource, OKX_EXCHANGE, proxy::ExchangeHttpClient};
 
 const OKX_TICKER_PATH: &str = "/api/v5/market/ticker";
 const OKX_CANDLES_PATH: &str = "/api/v5/market/candles";
@@ -24,17 +23,18 @@ const OKX_BOOKS_PATH: &str = "/api/v5/market/books";
 
 pub(super) struct OkxMarketSource {
     base_url: String,
-    client: Client,
+    client: ExchangeHttpClient,
 }
 
 impl OkxMarketSource {
-    pub(super) fn new(base_url: String, client: Client) -> Self {
+    pub(super) fn new(base_url: String, client: ExchangeHttpClient) -> Self {
         Self { base_url, client }
     }
 
     async fn get_data(&self, path: &str, query: &[(&str, String)]) -> Result<Value, AppError> {
         let response = self
             .client
+            .client()
             .get(format!("{}{path}", self.base_url))
             .query(query)
             .send()

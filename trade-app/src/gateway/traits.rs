@@ -11,7 +11,8 @@ use trade_core::models::{
     binance::{BinanceAccountPositionsRequest, BinancePositionList},
     exchange_account::{
         ExchangeAccountOverview, ExchangeAccountOverviewRequest, ExchangeEgressIp,
-        ExchangeProfitHistory, ExchangeProfitHistoryRequest,
+        ExchangeProfitHistory, ExchangeProfitHistoryRequest, ExchangeProxySetting,
+        UpdateExchangeProxySettingRequest,
     },
     market::{
         CreateMarketQuoteRequest, ExchangeKlineSeries, ExchangeLatencyList, ExchangeMarket,
@@ -237,6 +238,16 @@ pub trait ExchangeAccountGateway: Send + Sync {
         &self,
         request: ExchangeProfitHistoryRequest,
     ) -> Result<ExchangeProfitHistory, GatewayError>;
+
+    /// 更新交易所请求代理配置并立即生效。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、代理地址非法、服务端错误或网络失败时返回 [`GatewayError`]。
+    fn update_exchange_proxy_setting(
+        &self,
+        request: UpdateExchangeProxySettingRequest,
+    ) -> Result<ExchangeProxySetting, GatewayError>;
 }
 
 /// 策略配置管理能力。

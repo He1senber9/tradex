@@ -1,6 +1,6 @@
 //! 账户管理中的交易所子账户列表与登录弹窗。
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use chrono::{DateTime, Utc};
 use gpui_kit::component::ActiveTheme as _;
@@ -13,13 +13,14 @@ use rust_decimal::prelude::ToPrimitive as _;
 use uuid::Uuid;
 
 use trade_core::models::exchange_account::{
-    ExchangeAccountOverviewRequest, ExchangeAccountProvider, ExchangeProfitHistoryRequest,
-    ExchangeProfitRange,
+    ExchangeAccountKind, ExchangeAccountOverviewRequest, ExchangeAccountProvider,
+    ExchangeProfitHistoryRequest, ExchangeProfitRange, UpdateExchangeProxySettingRequest,
 };
 
 use crate::account_store::{self, ExchangeProvider, SavedExchangeAccount};
 use crate::app::TradeApp;
 use crate::gateway::MarketGateway;
+use crate::proxy_store;
 
 impl TradeApp {
     /// 刷新服务端访问交易所当前使用的出口 IP。
@@ -60,6 +61,82 @@ impl TradeApp {
         .detach();
     }
 
+    /// 切换交易所请求代理开关并立即保存生效。
+    pub(crate) fn toggle_exchange_proxy(&mut self, cx: &mut Context<Self>) {
+        let previous = self.exchange_proxy_enabled;
+        self.exchange_proxy_enabled = !previous;
+        self.save_exchange_proxy_setting_with_revert(Some(previous), cx);
+    }
+
+    /// 保存输入框中的代理地址与当前开关状态。
+    pub(crate) fn save_exchange_proxy_setting(&mut self, cx: &mut Context<Self>) {
+        self.save_exchange_proxy_setting_with_revert(None, cx);
+    }
+
+    /// 连接成功后把本地代理配置同步到服务端。
+    pub(crate) fn sync_exchange_proxy_setting(&mut self, cx: &mut Context<Self>) {
+        self.save_exchange_proxy_setting_with_revert(None, cx);
+    }
+
+    fn save_exchange_proxy_setting_with_revert(
+        &mut self,
+        revert_enabled: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        let proxy_url = self.exchange_proxy_url.read(cx).value().trim().to_owned();
+        let enabled = self.exchange_proxy_enabled;
+        let local = proxy_store::SavedProxySetting {
+            enabled,
+            proxy_url: proxy_url.clone(),
+        };
+        if let Err(error) = proxy_store::save(&local) {
+            if let Some(previous) = revert_enabled {
+                self.exchange_proxy_enabled = previous;
+            }
+            self.exchange_proxy_error = Some(format!("保存本地代理配置失败：{error}"));
+            cx.notify();
+            return;
+        }
+        let Some(gateway) = self.session.gateway() else {
+            self.exchange_proxy_error = Some("请先连接服务后再保存代理配置".to_owned());
+            cx.notify();
+            return;
+        };
+        self.exchange_proxy_saving = true;
+        self.exchange_proxy_error = None;
+        cx.notify();
+        let request = UpdateExchangeProxySettingRequest { enabled, proxy_url };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { gateway.update_exchange_proxy_setting(request) })
+                .await;
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |app, cx| {
+                    app.exchange_proxy_saving = false;
+                    match result {
+                        Ok(setting) => {
+                            app.exchange_proxy_enabled = setting.enabled;
+                            app.exchange_proxy_error = None;
+                            if let Some(gateway) = app.session.gateway() {
+                                let market_gateway: Arc<dyn MarketGateway> = gateway;
+                                app.refresh_egress_ip(market_gateway, cx);
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(previous) = revert_enabled {
+                                app.exchange_proxy_enabled = previous;
+                            }
+                            app.exchange_proxy_error = Some(error.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// 打开指定交易所的子账户登录弹窗。
     pub(crate) fn open_exchange_dialog(
         &mut self,
@@ -69,6 +146,7 @@ impl TradeApp {
     ) {
         self.session.close_login_dialog();
         self.exchange_dialog = Some(provider);
+        self.exchange_account_kind = ExchangeAccountKind::Spot;
         self.exchange_dialog_error = None;
         for input in [
             &self.exchange_account_name,
@@ -133,6 +211,7 @@ impl TradeApp {
         self.exchange_accounts.push(SavedExchangeAccount {
             id: new_id,
             provider,
+            account_kind: self.exchange_account_kind,
             account_name,
             api_key,
             api_secret,
@@ -223,6 +302,7 @@ impl TradeApp {
                 ExchangeProvider::Binance => ExchangeAccountProvider::Binance,
                 ExchangeProvider::Okx => ExchangeAccountProvider::Okx,
             },
+            account_kind: resolved_account_kind(account.provider, account.account_kind),
             api_key: account.api_key,
             api_secret: account.api_secret,
             passphrase: account.passphrase,
@@ -261,8 +341,9 @@ impl TradeApp {
             return div().into_any_element();
         };
         let title = format!(
-            "{} · {}",
+            "{}{} · {}",
             account.provider.account_type_label(),
+            display_account_kind(account.provider, account.account_kind),
             account.account_name
         );
         let mut card = v_flex()
@@ -419,6 +500,7 @@ impl TradeApp {
                 ExchangeProvider::Binance => ExchangeAccountProvider::Binance,
                 ExchangeProvider::Okx => ExchangeAccountProvider::Okx,
             },
+            account_kind: resolved_account_kind(account.provider, account.account_kind),
             api_key: account.api_key,
             api_secret: account.api_secret,
             passphrase: account.passphrase,
@@ -485,6 +567,7 @@ impl TradeApp {
                 ExchangeProvider::Binance => ExchangeAccountProvider::Binance,
                 ExchangeProvider::Okx => ExchangeAccountProvider::Okx,
             },
+            account_kind: resolved_account_kind(account.provider, account.account_kind),
             api_key: account.api_key,
             api_secret: account.api_secret,
             passphrase: account.passphrase,
@@ -837,7 +920,44 @@ impl TradeApp {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child("填写子账户 API 凭证后加入账户列表。"),
-            )
+            );
+        if provider == ExchangeProvider::Binance {
+            let kind_button = |kind: ExchangeAccountKind,
+                               label: &'static str,
+                               cx: &mut Context<Self>| {
+                let mut button = Button::new(format!("exchange-account-kind-{}", kind.as_str()))
+                    .small()
+                    .label(label);
+                button = if self.exchange_account_kind == kind {
+                    button.primary()
+                } else {
+                    button.ghost()
+                };
+                button.on_click(
+                    cx.listener(move |this, _: &ClickEvent, _: &mut Window, cx| {
+                        this.exchange_account_kind = kind;
+                        cx.notify();
+                    }),
+                )
+            };
+            card = card.child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("账户类型"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(kind_button(ExchangeAccountKind::Spot, "现货", cx))
+                            .child(kind_button(ExchangeAccountKind::Futures, "合约", cx)),
+                    ),
+            );
+        }
+        card = card
             .child(
                 v_flex()
                     .gap_1()
@@ -954,7 +1074,7 @@ impl TradeApp {
             "未登录"
         };
         let mut rows: Vec<AnyElement> = vec![account_row(
-            "平台账户",
+            "平台账户".to_owned(),
             platform_name,
             "—".to_owned(),
             platform_status.to_owned(),
@@ -964,9 +1084,14 @@ impl TradeApp {
         for account in &self.exchange_accounts {
             let id = account.id;
             let selected = self.selected_exchange_account == Some(id);
+            let account_type = format!(
+                "{}{}",
+                account.provider.account_type_label(),
+                display_account_kind(account.provider, account.account_kind)
+            );
             let row = exchange_account_row(
                 id,
-                account.provider.account_type_label(),
+                account_type,
                 account.account_name.clone(),
                 mask_api_key(&account.api_key),
                 if selected { "已选中" } else { "已保存" }.to_owned(),
@@ -1072,7 +1197,7 @@ impl TradeApp {
 }
 
 fn account_row(
-    account_type: &'static str,
+    account_type: String,
     name: String,
     api_key: String,
     status: String,
@@ -1094,6 +1219,23 @@ fn account_row(
         .into_any_element()
 }
 
+fn resolved_account_kind(
+    provider: ExchangeProvider,
+    account_kind: ExchangeAccountKind,
+) -> Option<ExchangeAccountKind> {
+    match provider {
+        ExchangeProvider::Binance => Some(account_kind),
+        ExchangeProvider::Okx => None,
+    }
+}
+
+fn display_account_kind(provider: ExchangeProvider, account_kind: ExchangeAccountKind) -> String {
+    match provider {
+        ExchangeProvider::Binance => format!("（{}）", account_kind.label()),
+        ExchangeProvider::Okx => String::new(),
+    }
+}
+
 fn mask_api_key(api_key: &str) -> String {
     let chars: Vec<char> = api_key.chars().collect();
     if chars.len() <= 8 {
@@ -1106,7 +1248,7 @@ fn mask_api_key(api_key: &str) -> String {
 
 fn exchange_account_row(
     id: Uuid,
-    account_type: &'static str,
+    account_type: String,
     name: String,
     api_key: String,
     status: String,

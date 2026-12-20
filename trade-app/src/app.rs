@@ -18,12 +18,13 @@ use std::{
 
 use rust_decimal::Decimal;
 use trade_core::models::exchange_account::{
-    ExchangeAccountOverview, ExchangeProfitHistory, ExchangeProfitRange,
+    ExchangeAccountKind, ExchangeAccountOverview, ExchangeProfitHistory, ExchangeProfitRange,
 };
 use uuid::Uuid;
 
 use crate::account_store::{self, ExchangeProvider, SavedExchangeAccount};
 use crate::gateway::public_market_gateway;
+use crate::proxy_store;
 use crate::session::AccountSession;
 use crate::session_store;
 use crate::ui::market::MarketPanel;
@@ -115,11 +116,20 @@ pub struct TradeApp {
     pub(crate) account_tab: AccountTab,
     pub(crate) exchange_accounts: Vec<SavedExchangeAccount>,
     pub(crate) exchange_dialog: Option<ExchangeProvider>,
+    pub(crate) exchange_account_kind: ExchangeAccountKind,
     pub(crate) exchange_account_name: Entity<InputState>,
     pub(crate) exchange_api_key: Entity<InputState>,
     pub(crate) exchange_api_secret: Entity<InputState>,
     pub(crate) exchange_passphrase: Entity<InputState>,
     pub(crate) exchange_dialog_error: Option<String>,
+    /// 交易所请求代理地址输入框；默认预填本地代理地址。
+    pub(crate) exchange_proxy_url: Entity<InputState>,
+    /// 交易所请求代理开关；默认关闭。
+    pub(crate) exchange_proxy_enabled: bool,
+    /// 代理配置保存失败的提示。
+    pub(crate) exchange_proxy_error: Option<String>,
+    /// 代理配置是否正在保存。
+    pub(crate) exchange_proxy_saving: bool,
     pub(crate) selected_exchange_account: Option<Uuid>,
     pub(crate) exchange_overviews: HashMap<Uuid, ExchangeAccountOverview>,
     pub(crate) exchange_overview_errors: HashMap<Uuid, String>,
@@ -168,6 +178,10 @@ impl TradeApp {
             state
         });
         let exchange_accounts = account_store::load();
+        let saved_proxy = proxy_store::load();
+        let exchange_proxy_url =
+            cx.new(|cx| InputState::new(window, cx).default_value(saved_proxy.proxy_url.as_str()));
+        let exchange_proxy_enabled = saved_proxy.enabled;
         let market = cx.new(|cx| MarketPanel::new(window, cx));
         let futures_market = cx.new(|cx| MarketPanel::new_binance_futures(window, cx));
         let us_stock_token_market = cx.new(|cx| MarketPanel::new_okx_stock_token(window, cx));
@@ -204,11 +218,16 @@ impl TradeApp {
             account_tab: AccountTab::Management,
             exchange_accounts,
             exchange_dialog: None,
+            exchange_account_kind: ExchangeAccountKind::Spot,
             exchange_account_name,
             exchange_api_key,
             exchange_api_secret,
             exchange_passphrase,
             exchange_dialog_error: None,
+            exchange_proxy_url,
+            exchange_proxy_enabled,
+            exchange_proxy_error: None,
+            exchange_proxy_saving: false,
             selected_exchange_account: None,
             exchange_overviews: HashMap::new(),
             exchange_overview_errors: HashMap::new(),

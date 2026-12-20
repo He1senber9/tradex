@@ -32,6 +32,11 @@ pub fn router() -> Router<AppState> {
             "/market/exchange/subaccounts/profit-history",
             post(market_handler::get_exchange_subaccount_profit_history),
         )
+        .route(
+            "/market/exchange/proxy-setting",
+            get(market_handler::get_exchange_proxy_setting)
+                .put(market_handler::update_exchange_proxy_setting),
+        )
 }
 
 /// 构建公开的交易所只读路由树。

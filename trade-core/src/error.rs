@@ -206,6 +206,10 @@ pub enum ValidationIssue {
     /// 交易所 API 凭证无效或无权限。
     ExchangeCredentialsInvalid,
 
+    #[error("exchange proxy url must be an http(s) url")]
+    /// 交易所请求代理地址不是合法 HTTP(S) 地址。
+    ExchangeProxyUrlInvalid,
+
     #[error("backtest time range is invalid")]
     /// 回测开始时间或结束时间不合法。
     BacktestTimeRangeInvalid,

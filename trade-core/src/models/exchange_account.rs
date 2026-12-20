@@ -29,12 +29,44 @@ impl ExchangeAccountProvider {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+/// 币安账户类型；OKX 统一账户忽略该字段。
+pub enum ExchangeAccountKind {
+    /// 现货账户。
+    #[default]
+    Spot,
+    /// USDⓈ-M 合约账户。
+    Futures,
+}
+
+impl ExchangeAccountKind {
+    /// 返回账户类型小写标识。
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Spot => "spot",
+            Self::Futures => "futures",
+        }
+    }
+
+    /// 返回中文展示名称。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Spot => "现货",
+            Self::Futures => "合约",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 /// 查询交易所子账户手续费率与收益数据的请求体。
 pub struct ExchangeAccountOverviewRequest {
     /// 交易所类型。
     pub exchange: ExchangeAccountProvider,
+    /// 币安账户类型；缺省时自动探测（合约有余额用合约，否则用现货）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_kind: Option<ExchangeAccountKind>,
     /// API Key，仅用于本次请求签名。
     pub api_key: String,
     /// API Secret，仅用于本次请求签名。
@@ -49,6 +81,9 @@ pub struct ExchangeAccountOverviewRequest {
 pub struct ExchangeAccountOverview {
     /// 交易所标识。
     pub exchange: String,
+    /// 实际查询的账户类型；OKX 统一账户或无法区分时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_kind: Option<ExchangeAccountKind>,
     /// Maker 手续费率（小数形式，例如 0.0002 表示 0.02%）。
     pub maker_fee_rate: Decimal,
     /// Taker 手续费率（小数形式，例如 0.0005 表示 0.05%）。
@@ -61,6 +96,27 @@ pub struct ExchangeAccountOverview {
     pub unrealized_pnl: Decimal,
     /// 数据生成时间，统一使用 UTC。
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
+/// 交易所请求代理配置。
+pub struct ExchangeProxySetting {
+    /// 是否启用代理；关闭时所有交易所请求均直连，不走任何代理。
+    pub enabled: bool,
+    /// 代理地址，例如 `http://127.0.0.1:7897`。
+    pub proxy_url: String,
+    /// 最近更新时间，统一使用 UTC。
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+/// 更新交易所请求代理配置的请求体。
+pub struct UpdateExchangeProxySettingRequest {
+    /// 是否启用代理。
+    pub enabled: bool,
+    /// 代理地址，必须以 `http://` 或 `https://` 开头。
+    pub proxy_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
@@ -108,6 +164,9 @@ pub struct ExchangeProfitHistoryRequest {
     pub account_id: Option<Uuid>,
     /// 交易所类型。
     pub exchange: ExchangeAccountProvider,
+    /// 币安账户类型；缺省时自动探测（合约有收益流水用合约，否则用现货）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_kind: Option<ExchangeAccountKind>,
     /// API Key，仅用于本次请求签名。
     pub api_key: String,
     /// API Secret，仅用于本次请求签名。

@@ -9,6 +9,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use trade_core::models::exchange_account::ExchangeAccountKind;
 use uuid::Uuid;
 
 /// 支持的交易所子账户类型。
@@ -47,6 +48,9 @@ impl ExchangeProvider {
 pub(crate) struct SavedExchangeAccount {
     pub(crate) id: Uuid,
     pub(crate) provider: ExchangeProvider,
+    /// 币安账户类型（现货 / 合约）；OKX 统一账户忽略。
+    #[serde(default)]
+    pub(crate) account_kind: ExchangeAccountKind,
     pub(crate) account_name: String,
     pub(crate) api_key: String,
     pub(crate) api_secret: String,
@@ -154,6 +158,7 @@ fn save_to(path: &Path, accounts: &[SavedExchangeAccount]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{ExchangeProvider, SavedExchangeAccount, load_from, save_to};
+    use trade_core::models::exchange_account::ExchangeAccountKind;
     use uuid::Uuid;
 
     #[test]
@@ -167,6 +172,7 @@ mod tests {
         let accounts = vec![SavedExchangeAccount {
             id: Uuid::new_v4(),
             provider: ExchangeProvider::Binance,
+            account_kind: ExchangeAccountKind::Futures,
             account_name: "测试子账户".to_owned(),
             api_key: "key".to_owned(),
             api_secret: "secret".to_owned(),
@@ -175,5 +181,13 @@ mod tests {
         save_to(&path, &accounts).expect("save accounts");
         assert_eq!(load_from(&path).expect("load accounts"), accounts);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn legacy_account_without_kind_defaults_to_spot() {
+        let legacy = r#"[{"id":"35c19f31-c492-45f2-9f78-63c75cd31a08","provider":"binance","account_name":"bn_vann_001","api_key":"key","api_secret":"secret"}]"#;
+        let accounts: Vec<SavedExchangeAccount> =
+            serde_json::from_str(legacy).expect("legacy accounts parse");
+        assert_eq!(accounts[0].account_kind, ExchangeAccountKind::Spot);
     }
 }

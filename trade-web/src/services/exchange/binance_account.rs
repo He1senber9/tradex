@@ -7,7 +7,6 @@ use std::str::FromStr;
 
 use chrono::{TimeZone as _, Utc};
 use futures::future::BoxFuture;
-use reqwest::Client;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
@@ -18,17 +17,31 @@ use crate::{
     models::{
         binance::{BinancePosition, BinancePositionSide},
         exchange_account::{
-            ExchangeAccountOverview, ExchangeAccountOverviewRequest, ExchangeAccountProvider,
-            ExchangeEgressIp, ExchangeProfitEvent, ExchangeProfitHistory,
+            ExchangeAccountKind, ExchangeAccountOverview, ExchangeAccountOverviewRequest,
+            ExchangeAccountProvider, ExchangeEgressIp, ExchangeProfitEvent, ExchangeProfitHistory,
             ExchangeProfitHistoryRequest,
         },
     },
 };
 
-use super::ExchangeAccountSource;
+use super::{ExchangeAccountSource, proxy::ExchangeHttpClient};
 
 /// 币安 USDⓈ-M 合约账户仓位接口路径。
 const BINANCE_POSITION_RISK_PATH: &str = "/fapi/v2/positionRisk";
+/// 币安 USDⓈ-M 合约账户资产接口路径。
+const BINANCE_FUTURES_ACCOUNT_PATH: &str = "/fapi/v2/account";
+/// 币安 USDⓈ-M 合约手续费率接口路径。
+const BINANCE_FUTURES_COMMISSION_RATE_PATH: &str = "/fapi/v1/commissionRate";
+/// 币安 USDⓈ-M 合约收益流水接口路径。
+const BINANCE_FUTURES_INCOME_PATH: &str = "/fapi/v1/income";
+/// 币安现货账户资产接口路径。
+const BINANCE_SPOT_ACCOUNT_PATH: &str = "/api/v3/account";
+/// 币安现货最新价格接口路径，用于把各币种余额折算为 USDT。
+const BINANCE_SPOT_TICKER_PRICE_PATH: &str = "/api/v3/ticker/price";
+/// 币安无 USDT 交易对时按 1:1 折算的稳定币。
+const SPOT_STABLE_ASSETS: &[&str] = &[
+    "USDT", "USDC", "BUSD", "FDUSD", "TUSD", "DAI", "USDP", "USDD",
+];
 /// 签名请求接收窗口，减少本地与交易所时钟轻微偏差导致的拒绝。
 const RECV_WINDOW_MS: u64 = 5_000;
 /// 仓位数量、价格和名义价值保留的小数位数。
@@ -36,15 +49,22 @@ const POSITION_SCALE: u32 = 8;
 
 /// 币安账户接口的最小实现。
 pub(super) struct BinanceAccountSource {
-    base_url: String,
+    futures_base_url: String,
+    spot_base_url: String,
     okx_base_url: String,
-    client: Client,
+    client: ExchangeHttpClient,
 }
 
 impl BinanceAccountSource {
-    pub(super) fn new(base_url: String, okx_base_url: String, client: Client) -> Self {
+    pub(super) fn new(
+        futures_base_url: String,
+        spot_base_url: String,
+        okx_base_url: String,
+        client: ExchangeHttpClient,
+    ) -> Self {
         Self {
-            base_url,
+            futures_base_url,
+            spot_base_url,
             okx_base_url,
             client,
         }
@@ -52,6 +72,7 @@ impl BinanceAccountSource {
 
     async fn signed_get_value(
         &self,
+        base_url: &str,
         path: &str,
         params: &str,
         api_key: &str,
@@ -64,9 +85,10 @@ impl BinanceAccountSource {
             format!("{params}&recvWindow={RECV_WINDOW_MS}&timestamp={timestamp}")
         };
         let signature = sign_query(api_secret, &query);
-        let url = format!("{}{path}?{query}&signature={signature}", self.base_url);
+        let url = format!("{base_url}{path}?{query}&signature={signature}");
         let response = self
             .client
+            .client()
             .get(&url)
             .header("X-MBX-APIKEY", api_key)
             .send()
@@ -96,10 +118,11 @@ impl ExchangeAccountSource for BinanceAccountSource {
             let signature = sign_query(&api_secret, &query);
             let url = format!(
                 "{}{BINANCE_POSITION_RISK_PATH}?{query}&signature={signature}",
-                self.base_url
+                self.futures_base_url
             );
             let response = self
                 .client
+                .client()
                 .get(&url)
                 .header("X-MBX-APIKEY", api_key)
                 .send()
@@ -134,8 +157,9 @@ impl ExchangeAccountSource for BinanceAccountSource {
     fn egress_ip(&self) -> BoxFuture<'_, Result<ExchangeEgressIp, AppError>> {
         Box::pin(async move {
             let mut last_error = None;
+            let client = self.client.client();
             for url in ["https://api.ipify.org", "https://ifconfig.me/ip"] {
-                match self.client.get(url).send().await {
+                match client.get(url).send().await {
                     Ok(response) if response.status().is_success() => match response.text().await {
                         Ok(text) => {
                             let ip = text.trim();
@@ -165,6 +189,7 @@ impl ExchangeAccountSource for BinanceAccountSource {
     fn profit_events(
         &self,
         exchange: ExchangeAccountProvider,
+        account_kind: Option<ExchangeAccountKind>,
         api_key: String,
         api_secret: String,
         passphrase: String,
@@ -174,6 +199,13 @@ impl ExchangeAccountSource for BinanceAccountSource {
         Box::pin(async move {
             match exchange {
                 ExchangeAccountProvider::Binance => {
+                    let kind = self
+                        .resolve_kind(account_kind, &api_key, &api_secret)
+                        .await?;
+                    if kind == ExchangeAccountKind::Spot {
+                        // 现货成交不计入合约流水，收益历史后续接入现货接口后再补充。
+                        return Ok(Vec::new());
+                    }
                     let start_ms = start.timestamp_millis();
                     let end_ms = end.timestamp_millis();
                     let mut events = Vec::new();
@@ -181,7 +213,13 @@ impl ExchangeAccountSource for BinanceAccountSource {
                         let params =
                             format!("startTime={start_ms}&endTime={end_ms}&limit=1000&page={page}");
                         let payload = self
-                            .signed_get_value("/fapi/v1/income", &params, &api_key, &api_secret)
+                            .signed_get_value(
+                                &self.futures_base_url,
+                                "/fapi/v1/income",
+                                &params,
+                                &api_key,
+                                &api_secret,
+                            )
                             .await?;
                         let rows = payload.as_array().ok_or_else(|| {
                             AppError::ExchangeUnavailable(anyhow::anyhow!(
@@ -246,8 +284,9 @@ impl ExchangeAccountSource for BinanceAccountSource {
                     Ok(events)
                 }
                 ExchangeAccountProvider::Okx => {
+                    let client = self.client.client();
                     super::okx_account::fetch_profit_events(
-                        &self.client,
+                        &client,
                         &self.okx_base_url,
                         &api_key,
                         &api_secret,
@@ -270,6 +309,18 @@ impl ExchangeAccountSource for BinanceAccountSource {
                 ExchangeAccountProvider::Binance => {
                     let now = Utc::now();
                     let buckets = super::profit_history::profit_buckets(request.range, now);
+                    let kind = self
+                        .resolve_kind(request.account_kind, &request.api_key, &request.api_secret)
+                        .await?;
+                    if kind == ExchangeAccountKind::Spot {
+                        // 现货成交不计入合约流水，先返回空收益曲线。
+                        return Ok(super::profit_history::build_profit_history(
+                            "binance",
+                            request.range,
+                            &buckets,
+                            Vec::new(),
+                        ));
+                    }
                     let start_ms = buckets[0].0.timestamp_millis();
                     let end_ms = now.timestamp_millis();
                     let mut events = Vec::new();
@@ -278,7 +329,8 @@ impl ExchangeAccountSource for BinanceAccountSource {
                             format!("startTime={start_ms}&endTime={end_ms}&limit=1000&page={page}");
                         let payload = self
                             .signed_get_value(
-                                "/fapi/v1/income",
+                                &self.futures_base_url,
+                                BINANCE_FUTURES_INCOME_PATH,
                                 &params,
                                 &request.api_key,
                                 &request.api_secret,
@@ -332,8 +384,9 @@ impl ExchangeAccountSource for BinanceAccountSource {
                     ))
                 }
                 ExchangeAccountProvider::Okx => {
+                    let client = self.client.client();
                     super::okx_account::fetch_profit_history(
-                        &self.client,
+                        &client,
                         &self.okx_base_url,
                         &request.api_key,
                         &request.api_secret,
@@ -353,42 +406,17 @@ impl ExchangeAccountSource for BinanceAccountSource {
         Box::pin(async move {
             match request.exchange {
                 ExchangeAccountProvider::Binance => {
-                    let account = self
-                        .signed_get_value(
-                            "/fapi/v2/account",
-                            "",
-                            &request.api_key,
-                            &request.api_secret,
-                        )
-                        .await?;
-                    let fee = self
-                        .signed_get_value(
-                            "/fapi/v1/commissionRate",
-                            "symbol=BTCUSDT",
-                            &request.api_key,
-                            &request.api_secret,
-                        )
-                        .await?;
-                    let wallet = parse_overview_decimal(&account, "totalWalletBalance")?;
-                    let unrealized_pnl = parse_overview_decimal(&account, "totalUnrealizedProfit")?;
-                    let total_equity = optional_overview_decimal(&account, "totalMarginBalance")?
-                        .unwrap_or(wallet + unrealized_pnl);
-                    let available_balance = parse_overview_decimal(&account, "availableBalance")?;
-                    let maker_fee_rate = parse_overview_decimal(&fee, "makerCommissionRate")?;
-                    let taker_fee_rate = parse_overview_decimal(&fee, "takerCommissionRate")?;
-                    Ok(ExchangeAccountOverview {
-                        exchange: "binance".to_owned(),
-                        maker_fee_rate,
-                        taker_fee_rate,
-                        total_equity,
-                        available_balance,
-                        unrealized_pnl,
-                        updated_at: Utc::now(),
-                    })
+                    self.binance_overview(
+                        request.account_kind,
+                        &request.api_key,
+                        &request.api_secret,
+                    )
+                    .await
                 }
                 ExchangeAccountProvider::Okx => {
+                    let client = self.client.client();
                     super::okx_account::fetch_overview(
-                        &self.client,
+                        &client,
                         &self.okx_base_url,
                         &request.api_key,
                         &request.api_secret,
@@ -399,6 +427,194 @@ impl ExchangeAccountSource for BinanceAccountSource {
             }
         })
     }
+}
+
+impl BinanceAccountSource {
+    /// 按请求的账户类型查询币安概览；未指定时自动探测。
+    async fn binance_overview(
+        &self,
+        account_kind: Option<ExchangeAccountKind>,
+        api_key: &str,
+        api_secret: &str,
+    ) -> Result<ExchangeAccountOverview, AppError> {
+        match account_kind {
+            Some(ExchangeAccountKind::Spot) => self.spot_overview(api_key, api_secret).await,
+            Some(ExchangeAccountKind::Futures) => self.futures_overview(api_key, api_secret).await,
+            None => match self.futures_overview(api_key, api_secret).await {
+                Ok(overview) if !overview.total_equity.is_zero() => Ok(overview),
+                Ok(_) => self.spot_overview(api_key, api_secret).await,
+                Err(futures_error) => match self.spot_overview(api_key, api_secret).await {
+                    Ok(overview) => Ok(overview),
+                    Err(_) => Err(futures_error),
+                },
+            },
+        }
+    }
+
+    /// 自动探测账户类型：合约有余额用合约，否则用现货。
+    async fn resolve_kind(
+        &self,
+        account_kind: Option<ExchangeAccountKind>,
+        api_key: &str,
+        api_secret: &str,
+    ) -> Result<ExchangeAccountKind, AppError> {
+        if let Some(kind) = account_kind {
+            return Ok(kind);
+        }
+        let overview = self.binance_overview(None, api_key, api_secret).await?;
+        Ok(overview
+            .account_kind
+            .unwrap_or(ExchangeAccountKind::Futures))
+    }
+
+    /// 查询币安 USDⓈ-M 合约账户概览。
+    async fn futures_overview(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+    ) -> Result<ExchangeAccountOverview, AppError> {
+        let account = self
+            .signed_get_value(
+                &self.futures_base_url,
+                BINANCE_FUTURES_ACCOUNT_PATH,
+                "",
+                api_key,
+                api_secret,
+            )
+            .await?;
+        let fee = self
+            .signed_get_value(
+                &self.futures_base_url,
+                BINANCE_FUTURES_COMMISSION_RATE_PATH,
+                "symbol=BTCUSDT",
+                api_key,
+                api_secret,
+            )
+            .await?;
+        let wallet = parse_overview_decimal(&account, "totalWalletBalance")?;
+        let unrealized_pnl = parse_overview_decimal(&account, "totalUnrealizedProfit")?;
+        let total_equity = optional_overview_decimal(&account, "totalMarginBalance")?
+            .unwrap_or(wallet + unrealized_pnl);
+        let available_balance = parse_overview_decimal(&account, "availableBalance")?;
+        let maker_fee_rate = parse_overview_decimal(&fee, "makerCommissionRate")?;
+        let taker_fee_rate = parse_overview_decimal(&fee, "takerCommissionRate")?;
+        Ok(ExchangeAccountOverview {
+            exchange: "binance".to_owned(),
+            account_kind: Some(ExchangeAccountKind::Futures),
+            maker_fee_rate,
+            taker_fee_rate,
+            total_equity,
+            available_balance,
+            unrealized_pnl,
+            updated_at: Utc::now(),
+        })
+    }
+
+    /// 查询币安现货账户概览，各币种余额按 USDT 价格折算。
+    async fn spot_overview(
+        &self,
+        api_key: &str,
+        api_secret: &str,
+    ) -> Result<ExchangeAccountOverview, AppError> {
+        let account = self
+            .signed_get_value(
+                &self.spot_base_url,
+                BINANCE_SPOT_ACCOUNT_PATH,
+                "",
+                api_key,
+                api_secret,
+            )
+            .await?;
+        let balances = account
+            .get("balances")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut total_equity = Decimal::ZERO;
+        let mut available_balance = Decimal::ZERO;
+        for balance in &balances {
+            let asset = balance
+                .get("asset")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_uppercase();
+            if asset.is_empty() {
+                continue;
+            }
+            let free = optional_overview_decimal(balance, "free")?.unwrap_or(Decimal::ZERO);
+            let locked = optional_overview_decimal(balance, "locked")?.unwrap_or(Decimal::ZERO);
+            if free.is_zero() && locked.is_zero() {
+                continue;
+            }
+            let Some(price) = self.spot_price_usdt(&asset).await? else {
+                tracing::warn!(asset = %asset, "skip binance spot asset without USDT price");
+                continue;
+            };
+            total_equity += (free + locked) * price;
+            available_balance += free * price;
+        }
+        let (maker_fee_rate, taker_fee_rate) = spot_fee_rates(&account)?;
+        Ok(ExchangeAccountOverview {
+            exchange: "binance".to_owned(),
+            account_kind: Some(ExchangeAccountKind::Spot),
+            maker_fee_rate,
+            taker_fee_rate,
+            total_equity,
+            available_balance,
+            // 现货持仓没有未实现盈亏概念。
+            unrealized_pnl: Decimal::ZERO,
+            updated_at: Utc::now(),
+        })
+    }
+
+    /// 查询币种对 USDT 的现货价格；无交易对时稳定币按 1 折算。
+    async fn spot_price_usdt(&self, asset: &str) -> Result<Option<Decimal>, AppError> {
+        if asset == "USDT" {
+            return Ok(Some(Decimal::ONE));
+        }
+        let symbol = format!("{asset}USDT");
+        let url = format!(
+            "{}{BINANCE_SPOT_TICKER_PRICE_PATH}?symbol={symbol}",
+            self.spot_base_url
+        );
+        let response = self
+            .client
+            .client()
+            .get(&url)
+            .send()
+            .await
+            .map_err(|error| AppError::ExchangeUnavailable(error.into()))?;
+        if response.status().is_success() {
+            let payload = response
+                .json::<Value>()
+                .await
+                .map_err(|error| AppError::ExchangeUnavailable(error.into()))?;
+            if let Some(price) = optional_overview_decimal(&payload, "price")? {
+                return Ok(Some(price));
+            }
+        }
+        if SPOT_STABLE_ASSETS.contains(&asset) {
+            return Ok(Some(Decimal::ONE));
+        }
+        Ok(None)
+    }
+}
+
+/// 解析币安现货手续费率；优先使用 commissionRates，否则按 BPS 换算。
+fn spot_fee_rates(account: &Value) -> Result<(Decimal, Decimal), AppError> {
+    if let Some(rates) = account.get("commissionRates")
+        && let Some(maker) = optional_overview_decimal(rates, "maker")?
+        && let Some(taker) = optional_overview_decimal(rates, "taker")?
+    {
+        return Ok((maker, taker));
+    }
+    let bps = Decimal::from(10_000);
+    let maker =
+        optional_overview_decimal(account, "makerCommission")?.unwrap_or(Decimal::ZERO) / bps;
+    let taker =
+        optional_overview_decimal(account, "takerCommission")?.unwrap_or(Decimal::ZERO) / bps;
+    Ok((maker, taker))
 }
 
 /// 币安 `positionRisk` 响应中本服务使用的字段。
@@ -599,7 +815,7 @@ mod tests {
     use crate::error::{AppError, ValidationIssue};
 
     use super::super::BINANCE_EXCHANGE;
-    use super::{hex_encode, hmac_sha256, map_account_error, parse_position_risk};
+    use super::{hex_encode, hmac_sha256, map_account_error, parse_position_risk, spot_fee_rates};
 
     #[test]
     fn hmac_matches_rfc4231_test_vector() {
@@ -680,5 +896,22 @@ mod tests {
         let error = map_account_error(500, "upstream error");
         assert!(matches!(error, AppError::ExchangeUnavailable(_)));
         assert_eq!(BINANCE_EXCHANGE, "binance");
+    }
+
+    #[test]
+    fn parses_spot_fee_rates_from_commission_rates_and_bps_fallback() {
+        let account = json!({
+            "commissionRates": { "maker": "0.00100000", "taker": "0.00100000" },
+            "makerCommission": 10,
+            "takerCommission": 10
+        });
+        let (maker, taker) = spot_fee_rates(&account).expect("commissionRates parses");
+        assert_eq!(maker.to_string(), "0.00100000");
+        assert_eq!(taker.to_string(), "0.00100000");
+
+        let legacy = json!({ "makerCommission": 10, "takerCommission": 15 });
+        let (maker, taker) = spot_fee_rates(&legacy).expect("bps fallback parses");
+        assert_eq!(maker.normalize().to_string(), "0.001");
+        assert_eq!(taker.normalize().to_string(), "0.0015");
     }
 }

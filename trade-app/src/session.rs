@@ -318,6 +318,7 @@ impl TradeApp {
         let strategy_template_gateway: Arc<dyn StrategyTemplateGateway> = gateway.clone();
         self.set_network_gateway(Some(market_gateway.clone()), cx);
         self.refresh_egress_ip(egress_gateway, cx);
+        self.sync_exchange_proxy_setting(cx);
         self.refresh_all_exchange_overviews(cx);
         self.refresh_all_profit_histories(cx);
         self.market.update(cx, |panel, cx| {

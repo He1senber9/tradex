@@ -2,7 +2,7 @@
 
 use trade_core::models::exchange_account::{
     ExchangeAccountOverview, ExchangeAccountOverviewRequest, ExchangeProfitHistory,
-    ExchangeProfitHistoryRequest,
+    ExchangeProfitHistoryRequest, ExchangeProxySetting, UpdateExchangeProxySettingRequest,
 };
 
 use crate::gateway::{ExchangeAccountGateway, GatewayError};
@@ -29,6 +29,18 @@ impl ExchangeAccountGateway for HttpGateway {
         self.send_json(
             reqwest::Method::POST,
             "/market/exchange/subaccounts/profit-history",
+            &request,
+            200,
+        )
+    }
+
+    fn update_exchange_proxy_setting(
+        &self,
+        request: UpdateExchangeProxySettingRequest,
+    ) -> Result<ExchangeProxySetting, GatewayError> {
+        self.send_json(
+            reqwest::Method::PUT,
+            "/market/exchange/proxy-setting",
             &request,
             200,
         )

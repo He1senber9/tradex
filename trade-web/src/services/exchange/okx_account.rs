@@ -66,6 +66,8 @@ pub(super) async fn fetch_overview(
 
     Ok(ExchangeAccountOverview {
         exchange: "okx".to_owned(),
+        // OKX 统一账户同时包含现货与衍生品资产，不区分现货 / 合约。
+        account_kind: None,
         maker_fee_rate,
         taker_fee_rate,
         total_equity,

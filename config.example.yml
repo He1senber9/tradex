@@ -50,7 +50,15 @@ market:
   # 币安 USDⓈ-M 合约账户接口基址，用于仓位管理页查询账户仓位；
   # 可用 MARKET_BINANCE_FUTURES_BASE_URL 覆盖。
   binance_futures_base_url: "https://fapi.binance.com"
+  # 币安现货账户私有接口基址，用于查询现货账户资产；
+  # 公开行情镜像域名不支持私有签名接口，默认走主域名，
+  # 可用 MARKET_BINANCE_ACCOUNT_BASE_URL 覆盖。
+  binance_account_base_url: "https://api.binance.com"
+  # 币安现货公开行情 WebSocket 基址（直连，不经代理），
+  # 可用 MARKET_BINANCE_STREAM_URL 覆盖。
+  binance_stream_url: "wss://data-stream.binance.vision/stream"
 
-# 可选：外部交易所请求代理（币安合约 / OKX 私有接口等）。
+# 可选：交易所请求代理的初始默认值（默认关闭，可在桌面端账户页开关）。
+# 代理开关默认关闭；关闭时所有交易所请求一律直连，不走任何代理。
 # market:
 #   proxy_url: "http://127.0.0.1:7897"

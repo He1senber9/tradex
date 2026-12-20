@@ -22,6 +22,8 @@ pub(super) const MACD_DIF_COLOR: u32 = 0xF0B90B;
 pub(super) const MACD_DEA_COLOR: u32 = 0xB15DFF;
 /// RSI 曲线颜色。
 pub(super) const RSI_COLOR: u32 = 0x4FA8FF;
+/// 分时均价线颜色。
+pub(super) const INTRADAY_AVERAGE_COLOR: u32 = 0xF0B90B;
 /// RSI 超买 / 超卖参考线。
 pub(super) const RSI_OVERBOUGHT: f32 = 70.0;
 pub(super) const RSI_OVERSOLD: f32 = 30.0;
@@ -74,6 +76,24 @@ impl CandlePlot {
         let offset = (relative / CANDLE_SLOT_WIDTH).floor() as usize;
         Some(total - visible + offset.min(visible - 1))
     }
+
+    /// 按等宽时间轴把窗口横坐标映射为分时图数据点索引；右侧留白不触发悬停。
+    pub(super) fn hover_index_even(&self, window_x: f32, total: usize) -> Option<usize> {
+        let plot_width = kline_plot_width(self.width);
+        if plot_width <= 0.0 || total == 0 {
+            return None;
+        }
+        let relative = window_x - self.left;
+        if relative < 0.0 || relative > plot_width {
+            return None;
+        }
+        let index = if total == 1 {
+            0.0
+        } else {
+            relative / plot_width * (total - 1) as f32
+        };
+        Some((index.round() as usize).min(total - 1))
+    }
 }
 
 /// 根据周期格式化 K 线横轴时间标签。
@@ -124,6 +144,7 @@ pub(super) fn paint_candles(
     palette: CandlePalette,
     hover_index: Option<usize>,
     window: &mut Window,
+    cx: &mut App,
 ) {
     if items.is_empty() {
         return;
@@ -219,6 +240,49 @@ pub(super) fn paint_candles(
         ));
     }
 
+    // 标注可见区间内的最高价与最低价：细参考线 + 极值点小三角 + 右侧价格轴标签。
+    let (high_index, low_index) = visible_extreme_indices(
+        visible.iter().map(|kline| kline_price(kline.high)),
+        visible.iter().map(|kline| kline_price(kline.low)),
+    );
+    let (high_y, low_y) = (
+        high_index.map(|index| y_of(kline_price(visible[index].high))),
+        low_index.map(|index| y_of(kline_price(visible[index].low))),
+    );
+    let (high_tag_y, low_tag_y) = tag_positions_for(bounds, high_y, low_y);
+    if let Some(index) = high_index {
+        let x = start_left + (index as f32 + 0.5) * slot;
+        let y = y_of(kline_price(visible[index].high));
+        paint_extreme_marker(
+            bounds,
+            plot_width,
+            x,
+            y,
+            high_tag_y,
+            true,
+            format!("高 {}", visible[index].high.normalize()),
+            palette.bullish,
+            window,
+            cx,
+        );
+    }
+    if let Some(index) = low_index {
+        let x = start_left + (index as f32 + 0.5) * slot;
+        let y = y_of(kline_price(visible[index].low));
+        paint_extreme_marker(
+            bounds,
+            plot_width,
+            x,
+            y,
+            low_tag_y,
+            false,
+            format!("低 {}", visible[index].low.normalize()),
+            palette.bearish,
+            window,
+            cx,
+        );
+    }
+
     // 悬停十字线与长桥行情一致：竖线定位蜡烛，横线定位收盘价。
     if let Some(hover_index) = hover_index
         && hover_index >= items.len() - visible_count
@@ -242,6 +306,514 @@ pub(super) fn paint_candles(
             palette.crosshair,
         ));
     }
+}
+
+/// 分时图中的单个数据点。
+#[derive(Clone, Copy, Default)]
+pub(super) struct IntradayPoint {
+    /// 该分钟收盘价。
+    pub(super) close: f32,
+    /// 该分钟最高价。
+    pub(super) high: f32,
+    /// 该分钟最低价。
+    pub(super) low: f32,
+    /// 从区间起点累计的成交量加权均价。
+    pub(super) average: f32,
+    /// 该分钟成交量。
+    pub(super) volume: f32,
+    /// 该分钟是否上涨（收盘 >= 开盘）。
+    pub(super) bullish: bool,
+}
+
+/// 从分钟 K 线构造分时图数据：收盘价、累计均价线与成交量。
+pub(super) fn build_intraday_points(items: &[ExchangeKline]) -> Vec<IntradayPoint> {
+    let mut cumulative_turnover = 0.0_f64;
+    let mut cumulative_volume = 0.0_f64;
+    items
+        .iter()
+        .map(|kline| {
+            let close = kline_price(kline.close).max(0.0);
+            let high = kline_price(kline.high).max(0.0);
+            let low = kline_price(kline.low).max(0.0);
+            let volume = kline_price(kline.volume).max(0.0);
+            cumulative_turnover += f64::from(close) * f64::from(volume);
+            cumulative_volume += f64::from(volume);
+            let average = if cumulative_volume > 0.0 {
+                (cumulative_turnover / cumulative_volume) as f32
+            } else {
+                close
+            };
+            IntradayPoint {
+                close,
+                high,
+                low,
+                average,
+                volume,
+                bullish: kline.close >= kline.open,
+            }
+        })
+        .collect()
+}
+
+/// 绘制分时图：价格线、均价线与基准参考线。
+pub(super) fn paint_intraday(
+    bounds: &Bounds<Pixels>,
+    points: &[IntradayPoint],
+    baseline: Option<f32>,
+    palette: CandlePalette,
+    hover_index: Option<usize>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if points.is_empty() {
+        return;
+    }
+    let left = bounds.origin.x.as_f32();
+    let top = bounds.origin.y.as_f32();
+    let width = bounds.size.width.as_f32();
+    let height = bounds.size.height.as_f32();
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    // 与 K 线图保持一致：右侧预留留白，绘图区只占左侧部分宽度。
+    let plot_width = kline_plot_width(width);
+
+    let (mut min_price, mut max_price) =
+        points.iter().fold((f32::MAX, f32::MIN), |(lo, hi), point| {
+            (
+                lo.min(point.close).min(point.average),
+                hi.max(point.close).max(point.average),
+            )
+        });
+    if let Some(baseline) = baseline
+        && baseline.is_finite()
+    {
+        min_price = min_price.min(baseline);
+        max_price = max_price.max(baseline);
+    }
+    if !min_price.is_finite() || !max_price.is_finite() {
+        return;
+    }
+    let range = (max_price - min_price).max(1e-6);
+    let pad = height * 0.06;
+    let plot_height = (height - pad * 2.0).max(1.0);
+    let y_of = |price: f32| top + pad + (max_price - price) / range * plot_height;
+    let x_of = |index: usize| {
+        if points.len() <= 1 {
+            left + plot_width / 2.0
+        } else {
+            left + index as f32 / (points.len() - 1) as f32 * plot_width
+        }
+    };
+
+    paint_horizontal_grid(left, top, width, height, 4, palette.grid, window);
+    for division in 1..4 {
+        let x = left + plot_width * division as f32 / 4.0;
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(px(x - 0.5), px(top)),
+                size: size(px(1.0), px(height)),
+            },
+            palette.grid,
+        ));
+    }
+    if let Some(baseline) = baseline
+        && baseline.is_finite()
+    {
+        let y = y_of(baseline);
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(px(left), px(y - 0.5)),
+                size: size(px(plot_width), px(1.0)),
+            },
+            palette.crosshair,
+        ));
+    }
+
+    let rising =
+        baseline.is_none_or(|baseline| points.last().is_some_and(|point| point.close >= baseline));
+    let price_color = if rising {
+        palette.bullish
+    } else {
+        palette.bearish
+    };
+    let average_color: Hsla = rgb(INTRADAY_AVERAGE_COLOR).into();
+
+    paint_polyline(
+        points.iter().map(|point| point.average),
+        &x_of,
+        &y_of,
+        average_color,
+        window,
+    );
+    paint_polyline(
+        points.iter().map(|point| point.close),
+        &x_of,
+        &y_of,
+        price_color,
+        window,
+    );
+
+    // 最新价参考线与闪烁光点，让分时图在实时刷新时有明显的动态反馈。
+    if let Some(last) = points.last() {
+        let last_x = x_of(points.len() - 1);
+        let last_y = y_of(last.close);
+        let mut latest_line = price_color;
+        latest_line.a = 0.45;
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(px(left), px(last_y - 0.5)),
+                size: size(px(plot_width), px(1.0)),
+            },
+            latest_line,
+        ));
+        let phase = (Utc::now().timestamp_millis().rem_euclid(1200)) as f32 / 1200.0;
+        let radius = 3.0 + 5.0 * phase;
+        let mut halo = price_color;
+        halo.a = (1.0 - phase) * 0.45;
+        paint_diamond(last_x, last_y, radius, halo, window);
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(px(last_x - 2.0), px(last_y - 2.0)),
+                size: size(px(4.0), px(4.0)),
+            },
+            price_color,
+        ));
+    }
+
+    // 标注当前可见区间内的最高价与最低价：细参考线 + 极值点小三角 + 右侧价格轴标签。
+    let (high_index, low_index) = visible_extreme_indices(
+        points.iter().map(|data| data.high),
+        points.iter().map(|data| data.low),
+    );
+    let (high_y, low_y) = (
+        high_index.map(|index| y_of(points[index].high)),
+        low_index.map(|index| y_of(points[index].low)),
+    );
+    let (high_tag_y, low_tag_y) = tag_positions_for(bounds, high_y, low_y);
+    if let Some(index) = high_index {
+        let x = x_of(index);
+        let y = y_of(points[index].high);
+        paint_extreme_marker(
+            bounds,
+            plot_width,
+            x,
+            y,
+            high_tag_y,
+            true,
+            format!("高 {}", format_chart_price(points[index].high)),
+            palette.bullish,
+            window,
+            cx,
+        );
+    }
+    if let Some(index) = low_index {
+        let x = x_of(index);
+        let y = y_of(points[index].low);
+        paint_extreme_marker(
+            bounds,
+            plot_width,
+            x,
+            y,
+            low_tag_y,
+            false,
+            format!("低 {}", format_chart_price(points[index].low)),
+            palette.bearish,
+            window,
+            cx,
+        );
+    }
+
+    if let Some(index) = hover_index
+        && index < points.len()
+    {
+        let x = x_of(index);
+        let y = y_of(points[index].close);
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(px(x - 0.5), px(top)),
+                size: size(px(1.0), px(height)),
+            },
+            palette.crosshair,
+        ));
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(px(left), px(y - 0.5)),
+                size: size(px(plot_width), px(1.0)),
+            },
+            palette.crosshair,
+        ));
+    }
+}
+
+/// 绘制一个菱形光晕，用于最新价光点的脉冲动画。
+fn paint_diamond(center_x: f32, center_y: f32, radius: f32, color: Hsla, window: &mut Window) {
+    let mut builder = PathBuilder::fill();
+    builder.move_to(point(px(center_x), px(center_y - radius)));
+    builder.line_to(point(px(center_x + radius), px(center_y)));
+    builder.line_to(point(px(center_x), px(center_y + radius)));
+    builder.line_to(point(px(center_x - radius), px(center_y)));
+    builder.close();
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// 绘制分时成交量柱状图。
+pub(super) fn paint_intraday_volume(
+    bounds: &Bounds<Pixels>,
+    points: &[IntradayPoint],
+    palette: CandlePalette,
+    hover_index: Option<usize>,
+    window: &mut Window,
+) {
+    if points.is_empty() {
+        return;
+    }
+    let left = bounds.origin.x.as_f32();
+    let top = bounds.origin.y.as_f32();
+    let width = bounds.size.width.as_f32();
+    let height = bounds.size.height.as_f32();
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let plot_width = kline_plot_width(width);
+    let max_volume = points
+        .iter()
+        .map(|point| point.volume)
+        .fold(0.0_f32, f32::max);
+    if max_volume <= 0.0 {
+        return;
+    }
+    paint_horizontal_grid(left, top, width, height, 2, palette.grid, window);
+    let step = if points.len() > 1 {
+        plot_width / (points.len() - 1) as f32
+    } else {
+        plot_width
+    };
+    let bar_width = (step * 0.6).max(1.0);
+    for (index, data) in points.iter().enumerate() {
+        let center = if points.len() <= 1 {
+            left + plot_width / 2.0
+        } else {
+            left + index as f32 / (points.len() - 1) as f32 * plot_width
+        };
+        let x = (center - bar_width / 2.0).clamp(left, left + plot_width - bar_width);
+        let bar_height =
+            (data.volume / max_volume * (height - 2.0)).max(f32::from(data.volume > 0.0));
+        let color = if data.bullish {
+            palette.bullish
+        } else {
+            palette.bearish
+        };
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(px(x), px(top + height - bar_height)),
+                size: size(px(bar_width), px(bar_height)),
+            },
+            color,
+        ));
+    }
+    if let Some(index) = hover_index
+        && index < points.len()
+    {
+        let x = if points.len() <= 1 {
+            left + plot_width / 2.0
+        } else {
+            left + index as f32 / (points.len() - 1) as f32 * plot_width
+        };
+        window.paint_quad(fill(
+            Bounds {
+                origin: point(px(x - 0.5), px(top)),
+                size: size(px(1.0), px(height)),
+            },
+            palette.crosshair,
+        ));
+    }
+}
+
+fn paint_polyline(
+    values: impl Iterator<Item = f32>,
+    x_of: &impl Fn(usize) -> f32,
+    y_of: &impl Fn(f32) -> f32,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let mut builder = PathBuilder::stroke(px(1.4));
+    let mut count = 0_usize;
+    for (index, value) in values.enumerate() {
+        if !value.is_finite() {
+            continue;
+        }
+        let point = point(px(x_of(index)), px(y_of(value)));
+        if count == 0 {
+            builder.move_to(point);
+        } else {
+            builder.line_to(point);
+        }
+        count += 1;
+    }
+    if count >= 2
+        && let Ok(path) = builder.build()
+    {
+        window.paint_path(path, color);
+    }
+}
+
+/// 返回序列中最高价与最低价所在的下标；空序列返回 `(None, None)`。
+fn visible_extreme_indices(
+    highs: impl Iterator<Item = f32>,
+    lows: impl Iterator<Item = f32>,
+) -> (Option<usize>, Option<usize>) {
+    let highs: Vec<f32> = highs.collect();
+    let lows: Vec<f32> = lows.collect();
+    if highs.is_empty() || lows.is_empty() {
+        return (None, None);
+    }
+    let mut high_index = 0_usize;
+    let mut high_value = f32::MIN;
+    for (index, value) in highs.iter().copied().enumerate() {
+        if value > high_value {
+            high_value = value;
+            high_index = index;
+        }
+    }
+    let mut low_index = 0_usize;
+    let mut low_value = f32::MAX;
+    for (index, value) in lows.iter().copied().enumerate() {
+        if value < low_value {
+            low_value = value;
+            low_index = index;
+        }
+    }
+    (Some(high_index), Some(low_index))
+}
+
+fn format_chart_price(value: f32) -> String {
+    let text = format!("{value:.4}");
+    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-" {
+        "0".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 右侧价格轴极值标签高度。
+const EXTREME_TAG_HEIGHT: f32 = 14.0;
+
+/// 计算最高价、最低价标签在右侧价格轴上的纵坐标，过近时上下错开。
+fn tag_positions_for(
+    bounds: &Bounds<Pixels>,
+    high_y: Option<f32>,
+    low_y: Option<f32>,
+) -> (f32, f32) {
+    let top = bounds.origin.y.as_f32();
+    let bottom = top + bounds.size.height.as_f32();
+    let max_y = (bottom - EXTREME_TAG_HEIGHT).max(top);
+    let (Some(high_y), Some(low_y)) = (high_y, low_y) else {
+        return (top, top);
+    };
+    let mut high = (high_y - EXTREME_TAG_HEIGHT / 2.0).clamp(top, max_y);
+    let mut low = (low_y - EXTREME_TAG_HEIGHT / 2.0).clamp(top, max_y);
+    let gap = EXTREME_TAG_HEIGHT + 2.0;
+    if (low - high).abs() < gap {
+        let center = (high + low) / 2.0;
+        high = center - gap / 2.0;
+        low = center + gap / 2.0;
+        if high < top {
+            high = top;
+            low = (top + gap).min(max_y);
+        }
+        if low > max_y {
+            low = max_y;
+            high = (max_y - gap).max(top);
+        }
+    }
+    (high, low)
+}
+
+/// 绘制成熟交易所风格的极值标记：
+/// 绘图区细参考线 + 极值位置小三角指示 + 右侧价格轴上的实心价格标签。
+#[allow(clippy::too_many_arguments)]
+fn paint_extreme_marker(
+    bounds: &Bounds<Pixels>,
+    plot_width: f32,
+    point_x: f32,
+    price_y: f32,
+    tag_y: f32,
+    is_high: bool,
+    text: String,
+    color: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let left = bounds.origin.x.as_f32();
+    let width = bounds.size.width.as_f32();
+    let right = left + width;
+
+    let mut line_color = color;
+    line_color.a = 0.30;
+    window.paint_quad(fill(
+        Bounds {
+            origin: point(px(left), px(price_y - 0.5)),
+            size: size(px(plot_width), px(1.0)),
+        },
+        line_color,
+    ));
+
+    // 指向极值点的小三角：最高价朝下、最低价朝上。
+    let mut builder = PathBuilder::fill();
+    if is_high {
+        builder.move_to(point(px(point_x), px(price_y - 1.0)));
+        builder.line_to(point(px(point_x - 3.0), px(price_y - 5.5)));
+        builder.line_to(point(px(point_x + 3.0), px(price_y - 5.5)));
+    } else {
+        builder.move_to(point(px(point_x), px(price_y + 1.0)));
+        builder.line_to(point(px(point_x - 3.0), px(price_y + 5.5)));
+        builder.line_to(point(px(point_x + 3.0), px(price_y + 5.5)));
+    }
+    builder.close();
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
+    }
+
+    // 右侧留白区的价格轴标签。
+    let tag_x = left + plot_width + 2.0;
+    let tag_width = right - tag_x - 2.0;
+    if tag_width < 12.0 {
+        return;
+    }
+    window.paint_quad(fill(
+        Bounds {
+            origin: point(px(tag_x), px(tag_y)),
+            size: size(px(tag_width), px(EXTREME_TAG_HEIGHT)),
+        },
+        color,
+    ));
+    let label: SharedString = text.into();
+    let font_size = px(9.);
+    let run = TextRun {
+        len: label.len(),
+        font: Font::default(),
+        color: rgb(0xFFFFFF).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window
+        .text_system()
+        .shape_line(label, font_size, &[run], None);
+    let text_width = line.width().as_f32();
+    let text_x = tag_x + ((tag_width - text_width) / 2.0).max(2.0);
+    let _ = line.paint(
+        point(px(text_x), px(tag_y + 1.5)),
+        px(11.0),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
 }
 
 /// 绘制成交量柱状图，柱宽与上方 K 线槽位保持一致。
@@ -644,10 +1216,12 @@ fn paint_pane_crosshair(
 #[cfg(test)]
 mod tests {
     use super::{
-        CANDLE_SLOT_WIDTH, CandlePlot, kline_axis_label, kline_tick_margin, visible_kline_count,
+        CANDLE_SLOT_WIDTH, CandlePlot, build_intraday_points, kline_axis_label, kline_tick_margin,
+        visible_extreme_indices, visible_kline_count,
     };
     use chrono::DateTime;
-    use trade_core::models::market::KlineInterval;
+    use rust_decimal::Decimal;
+    use trade_core::models::market::{ExchangeKline, KlineInterval};
 
     #[test]
     fn formats_kline_axis_labels_by_interval() {
@@ -699,5 +1273,71 @@ mod tests {
         assert_eq!(kline_tick_margin(KlineInterval::OneHour, 60), 15);
         // 数据很少时至少每根都保留标签。
         assert_eq!(kline_tick_margin(KlineInterval::OneMinute, 2), 1);
+    }
+
+    #[test]
+    fn maps_mouse_x_evenly_for_intraday_chart() {
+        // 绘图区宽度固定为 200，右侧 1/8 为留白。
+        let plot = CandlePlot {
+            left: 100.0,
+            width: 200.0 / (1.0 - super::KLINE_RIGHT_GUTTER_RATIO),
+        };
+        assert_eq!(plot.hover_index_even(100.0, 5), Some(0));
+        assert_eq!(plot.hover_index_even(200.0, 5), Some(2));
+        assert_eq!(plot.hover_index_even(300.0, 5), Some(4));
+        assert_eq!(plot.hover_index_even(99.0, 5), None);
+        // 右侧留白区域不触发悬停。
+        assert_eq!(plot.hover_index_even(301.0, 5), None);
+        assert_eq!(plot.hover_index_even(150.0, 0), None);
+        assert_eq!(plot.hover_index_even(150.0, 1), Some(0));
+    }
+
+    #[test]
+    fn finds_visible_high_and_low_indices() {
+        let (high, low) = visible_extreme_indices(
+            [1.0_f32, 3.0, 2.0].into_iter(),
+            [0.5_f32, 1.0, 0.2].into_iter(),
+        );
+        assert_eq!(high, Some(1));
+        assert_eq!(low, Some(2));
+        assert_eq!(
+            visible_extreme_indices(std::iter::empty(), std::iter::empty()),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn builds_intraday_points_with_cumulative_average() {
+        let time = DateTime::from_timestamp(1_766_044_800, 0).expect("sample timestamp is valid");
+        let make = |open: &str, close: &str, volume: &str| ExchangeKline {
+            open_time: time,
+            open: open.parse().unwrap(),
+            high: close.parse().unwrap(),
+            low: open.parse().unwrap(),
+            close: close.parse().unwrap(),
+            volume: volume.parse().unwrap(),
+        };
+        let items = vec![
+            make("10", "10", "1"),
+            make("10", "12", "3"),
+            ExchangeKline {
+                open_time: time,
+                open: Decimal::from(12),
+                high: Decimal::from(12),
+                low: Decimal::from(11),
+                close: Decimal::from(11),
+                volume: Decimal::from(4),
+            },
+        ];
+        let points = build_intraday_points(&items);
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[0].close, 10.0);
+        assert_eq!(points[0].average, 10.0);
+        // (10*1 + 12*3) / (1 + 3) = 11.5
+        assert_eq!(points[1].average, 11.5);
+        // (10*1 + 12*3 + 11*4) / (1 + 3 + 4) = 11.25
+        assert_eq!(points[2].average, 11.25);
+        assert!(points[0].bullish);
+        assert!(!points[2].bullish);
     }
 }

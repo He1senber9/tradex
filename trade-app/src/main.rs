@@ -5,6 +5,7 @@
 mod account_store;
 mod app;
 mod gateway;
+mod proxy_store;
 mod session;
 mod session_store;
 mod single_instance;

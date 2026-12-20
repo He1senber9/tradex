@@ -10,6 +10,8 @@ use futures::future::{BoxFuture, join_all};
 
 use crate::models::market::{ExchangeLatency, ExchangeLatencyList};
 
+use super::proxy::ExchangeHttpClient;
+
 /// 交易所延迟探测数据源抽象。
 pub trait ExchangeLatencyProbe: Send + Sync {
     /// 并发探测全部交易所并返回结果列表。
@@ -53,12 +55,12 @@ const ENDPOINTS: &[ProbeEndpoint] = &[
 
 /// 基于 HTTP 请求的交易所延迟探测器。
 pub struct HttpExchangeLatencyProbe {
-    client: reqwest::Client,
+    client: ExchangeHttpClient,
 }
 
 impl HttpExchangeLatencyProbe {
     /// 使用给定阻塞客户端创建探测器。
-    pub fn new(client: reqwest::Client) -> Self {
+    pub fn new(client: ExchangeHttpClient) -> Self {
         Self { client }
     }
 }
@@ -68,7 +70,7 @@ impl ExchangeLatencyProbe for HttpExchangeLatencyProbe {
         Box::pin(async move {
             let requests = ENDPOINTS.iter().map(|endpoint| async move {
                 let started = Instant::now();
-                let reachable = match self.client.get(endpoint.url).send().await {
+                let reachable = match self.client.client().get(endpoint.url).send().await {
                     Ok(response) => response.status().is_success(),
                     Err(_) => false,
                 };

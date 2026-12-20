@@ -16,7 +16,7 @@ use crate::{
     },
 };
 
-use super::{BINANCE_EXCHANGE, ExchangeMarketSource};
+use super::{BINANCE_EXCHANGE, ExchangeMarketSource, proxy::ExchangeHttpClient};
 
 /// 币安现货 K 线接口路径。
 const BINANCE_KLINES_PATH: &str = "/api/v3/klines";
@@ -37,12 +37,12 @@ pub(super) enum BinanceMarketKind {
 /// 币安公开行情接口的最小实现。
 pub(super) struct BinanceMarketSource {
     base_url: String,
-    client: reqwest::Client,
+    client: ExchangeHttpClient,
     kind: BinanceMarketKind,
 }
 
 impl BinanceMarketSource {
-    pub(super) fn new(base_url: String, client: reqwest::Client) -> Self {
+    pub(super) fn new(base_url: String, client: ExchangeHttpClient) -> Self {
         Self {
             base_url,
             client,
@@ -50,7 +50,7 @@ impl BinanceMarketSource {
         }
     }
 
-    pub(super) fn futures(base_url: String, client: reqwest::Client) -> Self {
+    pub(super) fn futures(base_url: String, client: ExchangeHttpClient) -> Self {
         Self {
             base_url,
             client,
@@ -240,6 +240,7 @@ impl BinanceMarketSource {
     async fn get_json(&self, url: &str, query: &[(&str, String)]) -> Result<Value, AppError> {
         let response = self
             .client
+            .client()
             .get(url)
             .query(query)
             .send()

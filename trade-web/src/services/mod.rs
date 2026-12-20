@@ -16,6 +16,7 @@ mod user_service;
 
 pub use auth_service::AuthService;
 pub use backtest_service::BacktestService;
+pub(crate) use exchange::{BinanceExchangeOptions, DEFAULT_EXCHANGE_PROXY_URL, ExchangeProxyState};
 pub use exchange::{
     ExchangeAccountSource, ExchangeLatencyProbe, ExchangeMarketSource, ExchangeService,
 };

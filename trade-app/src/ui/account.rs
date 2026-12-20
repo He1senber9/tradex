@@ -197,6 +197,7 @@ impl TradeApp {
                     .child(info_row("连接方式", mode.to_owned(), cx))
                     .child(info_row("连接状态", self.session.status().to_owned(), cx)),
             )
+            .child(self.exchange_proxy_config_card(cx))
             .child(self.exchange_account_list(cx))
             .child(
                 h_flex()
@@ -231,6 +232,86 @@ impl TradeApp {
                             }),
                     ),
             )
+    }
+}
+
+impl TradeApp {
+    /// 交易所请求代理配置卡片：代理地址输入、开关与保存。
+    pub(crate) fn exchange_proxy_config_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let enabled = self.exchange_proxy_enabled;
+        let muted = cx.theme().muted_foreground;
+        let mut toggle = Button::new("toggle-exchange-proxy")
+            .small()
+            .label(if enabled {
+                "开关：已开启"
+            } else {
+                "开关：已关闭"
+            });
+        toggle = if enabled {
+            toggle.primary()
+        } else {
+            toggle.ghost()
+        };
+        let mut card = v_flex()
+            .w_full()
+            .gap_2()
+            .p_4()
+            .border_1()
+            .rounded_md()
+            .border_color(cx.theme().border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .child(div().text_lg().child("代理配置"))
+                    .child(toggle.on_click(cx.listener(
+                        |this, _: &ClickEvent, _: &mut Window, cx| {
+                            this.toggle_exchange_proxy(cx);
+                        },
+                    ))),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("默认关闭：关闭时所有外部网络请求一律直连，不走任何代理；开启后行情、账户、延迟探测、出口 IP 与 WebSocket 行情流等所有外部请求统一走下方代理地址。"),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.exchange_proxy_url).small().aria_label("代理地址")),
+                    )
+                    .child(
+                        Button::new("save-exchange-proxy")
+                            .small()
+                            .label(if self.exchange_proxy_saving {
+                                "保存中…"
+                            } else {
+                                "保存"
+                            })
+                            .on_click(cx.listener(
+                                |this, _: &ClickEvent, _: &mut Window, cx| {
+                                    this.save_exchange_proxy_setting(cx);
+                                },
+                            )),
+                    ),
+            );
+        if let Some(error) = &self.exchange_proxy_error {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().danger)
+                    .child(error.clone()),
+            );
+        }
+        card
     }
 }
 

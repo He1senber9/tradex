@@ -1,7 +1,7 @@
 //! 行情报价面板。
 //!
 //! 顶部展示币安交易所的实时行情（默认 `BTC-USDT`，每 5 秒自动刷新）以及
-//! `BTC-USDT` 的 1 分钟、5 分钟和 1 小时 K 线图，下方展示分页行情列表，支持
+//! `BTC-USDT` 的分时图与 1 分钟、5 分钟和 1 小时 K 线图，下方展示分页行情列表，支持
 //! 新建、编辑和删除报价。所有网络调用均通过 [`Context::spawn`] 在后台执行器
 //! 中运行。
 
@@ -30,8 +30,9 @@ use crate::ui::PanelStatus;
 use crate::ui::table::{paginated_table, pagination_controls};
 use chart::{
     CANDLE_SLOT_WIDTH, CandlePalette, CandlePlot, KLINE_RIGHT_GUTTER_RATIO, MACD_DEA_COLOR,
-    MACD_DIF_COLOR, RSI_COLOR, kline_axis_label, kline_plot_width, kline_tick_margin,
-    paint_candles, paint_macd, paint_rsi, paint_volume,
+    MACD_DIF_COLOR, RSI_COLOR, build_intraday_points, kline_axis_label, kline_plot_width,
+    kline_price, kline_tick_margin, paint_candles, paint_intraday, paint_intraday_volume,
+    paint_macd, paint_rsi, paint_volume,
 };
 use indicators::{MacdSeries, RsiSeries};
 use table::MarketRows;
@@ -40,7 +41,9 @@ const PAGE_SIZE: u32 = 10;
 /// 行情页默认展示的交易所交易对。
 const TICKER_SYMBOL: &str = "BTC-USDT";
 /// 实时行情自动刷新间隔，避免过于频繁地消耗外部行情源配额。
-const TICKER_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const TICKER_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+/// 分时图最新价光点动画帧间隔。
+const INTRADAY_PULSE_INTERVAL: Duration = Duration::from_millis(400);
 /// 行情页默认展示的 K 线周期。
 const KLINE_INTERVALS: [KlineInterval; 3] = [
     KlineInterval::OneMinute,
@@ -84,6 +87,29 @@ struct KlineState {
     interval: KlineInterval,
     series: Option<ExchangeKlineSeries>,
     error: Option<String>,
+}
+
+/// 图表顶部的视图标签：分时图或某个 K 线周期。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChartTab {
+    Intraday,
+    Kline(KlineInterval),
+}
+
+impl ChartTab {
+    fn interval(self) -> KlineInterval {
+        match self {
+            Self::Intraday => KlineInterval::OneMinute,
+            Self::Kline(interval) => interval,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Intraday => "分时",
+            Self::Kline(interval) => interval.label(),
+        }
+    }
 }
 
 impl KlineState {
@@ -160,8 +186,8 @@ pub struct MarketPanel {
     ticker_error: Option<String>,
     /// 各周期 K 线状态，顺序与 [`KLINE_INTERVALS`] 一致。
     klines: Vec<KlineState>,
-    /// 当前图表展示的周期，默认 1 分钟。
-    selected_interval: KlineInterval,
+    /// 当前图表视图，默认分时。
+    chart_tab: ChartTab,
     /// 最新一帧画布布局，用于把鼠标位置映射为 K 线索引。
     chart_plot: Rc<Cell<CandlePlot>>,
     /// 当前鼠标悬停的 K 线索引（相对当前周期序列）。
@@ -262,7 +288,7 @@ impl MarketPanel {
             ticker: None,
             ticker_error: None,
             klines: KLINE_INTERVALS.into_iter().map(KlineState::new).collect(),
-            selected_interval: KlineInterval::default(),
+            chart_tab: ChartTab::Intraday,
             chart_plot: Rc::new(Cell::new(CandlePlot::default())),
             hovered_kline: None,
             order_book: None,
@@ -315,6 +341,7 @@ impl MarketPanel {
         if self.exchange_gateway.is_some() {
             self.start_ticker_refresh(generation, cx);
             self.start_order_book_refresh(generation, cx);
+            self.start_intraday_pulse(generation, cx);
         }
         cx.notify();
     }
@@ -328,6 +355,30 @@ impl MarketPanel {
         self.display_symbol = option.display;
         let gateway = self.exchange_gateway.clone();
         self.set_exchange_gateway(gateway, cx);
+    }
+
+    /// 分时图显示期间持续触发重绘，驱动最新价光点的脉冲动画。
+    fn start_intraday_pulse(&mut self, generation: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(INTRADAY_PULSE_INTERVAL)
+                    .await;
+                let updated = this.update(cx, |panel, cx| {
+                    if panel.ticker_generation != generation {
+                        return false;
+                    }
+                    if panel.chart_tab == ChartTab::Intraday {
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(updated, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// 持续拉取交易所实时行情与默认周期 K 线，直到面板断开连接或被释放。
@@ -509,17 +560,22 @@ impl MarketPanel {
 
     /// 渲染 `BTC-USDT` 的 K 线图（类似长桥行情：单张大图 + 周期切换）。
     fn kline_chart(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_interval = self.chart_tab.interval();
         let state = self
             .klines
             .iter()
-            .find(|state| state.interval == self.selected_interval);
+            .find(|state| state.interval == active_interval);
 
         let mut tabs = h_flex().gap_1().items_center();
-        for (index, interval) in KLINE_INTERVALS.into_iter().enumerate() {
-            let selected = interval == self.selected_interval;
-            let mut button = Button::new(("kline-interval", index))
-                .small()
-                .label(interval.label());
+        let tab_options = [
+            ChartTab::Intraday,
+            ChartTab::Kline(KlineInterval::OneMinute),
+            ChartTab::Kline(KlineInterval::FiveMinutes),
+            ChartTab::Kline(KlineInterval::OneHour),
+        ];
+        for (index, tab) in tab_options.into_iter().enumerate() {
+            let selected = tab == self.chart_tab;
+            let mut button = Button::new(("kline-tab", index)).small().label(tab.label());
             button = if selected {
                 button.primary()
             } else {
@@ -527,7 +583,7 @@ impl MarketPanel {
             };
             tabs = tabs.child(button.on_click(cx.listener(
                 move |panel, _: &ClickEvent, _: &mut Window, cx| {
-                    panel.selected_interval = interval;
+                    panel.chart_tab = tab;
                     panel.hovered_kline = None;
                     cx.notify();
                 },
@@ -567,8 +623,50 @@ impl MarketPanel {
                 .child(tabs),
         );
         if let Some(series) = state.and_then(|state| state.series.as_ref()) {
-            let stats =
-                if let Some(kline) = self.hovered_kline.and_then(|index| series.items.get(index)) {
+            if self.chart_tab == ChartTab::Intraday && !series.items.is_empty() {
+                let points = build_intraday_points(&series.items);
+                let selected_index = self
+                    .hovered_kline
+                    .filter(|index| *index < series.items.len())
+                    .unwrap_or(series.items.len() - 1);
+                let kline = &series.items[selected_index];
+                let point = points[selected_index];
+                let baseline = kline_price(series.items[0].open);
+                let pct = if baseline > 0.0 {
+                    (point.close - baseline) / baseline * 100.0
+                } else {
+                    0.0
+                };
+                let change_color = if pct >= 0.0 {
+                    cx.theme().chart_bullish
+                } else {
+                    cx.theme().chart_bearish
+                };
+                let row = h_flex()
+                    .w_full()
+                    .gap_3()
+                    .items_center()
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(kline.open_time.format("%m-%d %H:%M").to_string()),
+                    )
+                    .child(kline_stat("价", format!("{:.4}", point.close), cx))
+                    .child(kline_stat("均", format!("{:.4}", point.average), cx))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(div().text_color(cx.theme().muted_foreground).child("涨跌"))
+                            .child(div().text_color(change_color).child(format!("{pct:+.2}%"))),
+                    )
+                    .child(kline_stat("量", compact_number(kline.volume), cx));
+                header = header.child(row);
+            } else {
+                let stats = if let Some(kline) =
+                    self.hovered_kline.and_then(|index| series.items.get(index))
+                {
                     Some((
                         Some(format!("{}", kline.open_time.format("%m-%d %H:%M"))),
                         kline,
@@ -576,284 +674,453 @@ impl MarketPanel {
                 } else {
                     series.items.last().map(|kline| (None, kline))
                 };
-            if let Some((time_label, kline)) = stats {
-                let mut row = h_flex().w_full().gap_3().items_center().text_xs();
-                if let Some(time_label) = time_label {
-                    row = row.child(
-                        div()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(time_label),
-                    );
+                if let Some((time_label, kline)) = stats {
+                    let mut row = h_flex().w_full().gap_3().items_center().text_xs();
+                    if let Some(time_label) = time_label {
+                        row = row.child(
+                            div()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(time_label),
+                        );
+                    }
+                    row = row
+                        .child(kline_stat("开", kline.open.to_string(), cx))
+                        .child(kline_stat("高", kline.high.to_string(), cx))
+                        .child(kline_stat("低", kline.low.to_string(), cx))
+                        .child(kline_stat("收", kline.close.to_string(), cx))
+                        .child(kline_stat("量", compact_number(kline.volume), cx));
+                    header = header.child(row);
                 }
-                row = row
-                    .child(kline_stat("开", kline.open.to_string(), cx))
-                    .child(kline_stat("高", kline.high.to_string(), cx))
-                    .child(kline_stat("低", kline.low.to_string(), cx))
-                    .child(kline_stat("收", kline.close.to_string(), cx))
-                    .child(kline_stat("量", compact_number(kline.volume), cx));
-                header = header.child(row);
             }
         }
 
         let body = match state.map(|state| (&state.series, &state.error)) {
             Some((Some(series), _)) if !series.items.is_empty() => {
-                let interval = self.selected_interval;
-                let bullish = cx.theme().chart_bullish;
-                let bearish = cx.theme().chart_bearish;
-                let mut grid = cx.theme().muted_foreground;
-                grid.a = 0.22;
-                let mut crosshair = cx.theme().muted_foreground;
-                crosshair.a = 0.45;
-                let axis_color = cx.theme().muted_foreground;
-                let palette = CandlePalette {
-                    bullish,
-                    bearish,
-                    grid,
-                    crosshair,
-                    dif: rgb(MACD_DIF_COLOR).into(),
-                    dea: rgb(MACD_DEA_COLOR).into(),
-                    rsi: rgb(RSI_COLOR).into(),
-                };
-                let hover_index = self.hovered_kline;
-                let plot_slot = self.chart_plot.clone();
+                if self.chart_tab == ChartTab::Intraday {
+                    let points = Rc::new(build_intraday_points(&series.items));
+                    let baseline = series.items.first().map(|kline| kline_price(kline.open));
+                    let hover_index = self.hovered_kline.filter(|index| *index < points.len());
+                    let volume_label = compact_number(
+                        series.items[hover_index.unwrap_or(series.items.len() - 1)].volume,
+                    );
+                    let price_points = points.clone();
+                    let volume_points = points;
+                    let plot_slot = self.chart_plot.clone();
+                    let mut grid = cx.theme().muted_foreground;
+                    grid.a = 0.22;
+                    let mut crosshair = cx.theme().muted_foreground;
+                    crosshair.a = 0.45;
+                    let axis_color = cx.theme().muted_foreground;
+                    let border = cx.theme().border;
+                    let palette = CandlePalette {
+                        bullish: cx.theme().chart_bullish,
+                        bearish: cx.theme().chart_bearish,
+                        grid,
+                        crosshair,
+                        dif: rgb(MACD_DIF_COLOR).into(),
+                        dea: rgb(MACD_DEA_COLOR).into(),
+                        rsi: rgb(RSI_COLOR).into(),
+                    };
 
-                let macd = MacdSeries::from_klines(&series.items);
-                let rsi = RsiSeries::from_klines(&series.items);
-                let selected_index = hover_index
-                    .filter(|index| *index < series.items.len())
-                    .unwrap_or(series.items.len() - 1);
-                let volume_text = series.items[selected_index].volume.to_string();
-                let (dif_text, dea_text, hist_text, histogram) = if selected_index < macd.len() {
-                    (
-                        format!("{:.4}", macd.dif[selected_index]),
-                        format!("{:.4}", macd.dea[selected_index]),
-                        format!("{:.4}", macd.histogram[selected_index]),
-                        macd.histogram[selected_index],
-                    )
-                } else {
-                    (
-                        "0.0000".to_owned(),
-                        "0.0000".to_owned(),
-                        "0.0000".to_owned(),
-                        0.0,
-                    )
-                };
-                let histogram_color = if histogram >= 0.0 { bullish } else { bearish };
-                let rsi_text = if selected_index < rsi.len() {
-                    format!("{:.2}", rsi.values[selected_index])
-                } else {
-                    "50.00".to_owned()
-                };
-
-                // 用窗口宽度估算 K 线卡片内的绘图宽度，仅用于决定时间轴要渲染
-                // 多少个固定宽度单元格；画布内仍按真实 bounds 计算。
-                let viewport_width = window.viewport_size().width.as_f32();
-                let estimated_canvas_width = (viewport_width - 570.0).max(CANDLE_SLOT_WIDTH);
-                let estimated_plot_width = kline_plot_width(estimated_canvas_width);
-                let visible_hint = ((estimated_plot_width / CANDLE_SLOT_WIDTH).floor() as usize)
-                    .clamp(1, series.items.len());
-                let render_cells = (visible_hint + 2).min(series.items.len());
-                let start = series.items.len() - render_cells;
-                let margin = kline_tick_margin(interval, visible_hint);
-
-                // 时间轴与固定宽度蜡烛一一对应，靠右对齐并裁掉左侧超出部分。
-                let mut axis_row = h_flex()
-                    .w_full()
-                    .justify_end()
-                    .overflow_hidden()
-                    .items_center()
-                    .text_xs()
-                    .text_color(axis_color);
-                for (offset, kline) in series.items[start..].iter().enumerate() {
-                    let index = start + offset;
-                    let mut cell = div()
-                        .w(px(CANDLE_SLOT_WIDTH))
-                        .flex_none()
-                        .flex()
-                        .justify_center();
-                    if (series.items.len() - 1 - index) % margin == 0 {
-                        cell = cell.child(kline_axis_label(interval, kline.open_time));
+                    // 分时图横轴按等宽时间轴展示 5 个时间标签，并与 K 线一样在
+                    // 右侧保留相同比例的留白。
+                    let label_count = series.items.len().min(5);
+                    let mut labels = h_flex()
+                        .w(relative(1.0 - KLINE_RIGHT_GUTTER_RATIO))
+                        .justify_between()
+                        .items_center();
+                    for slot in 0..label_count {
+                        let index = if label_count <= 1 {
+                            0
+                        } else {
+                            slot * (series.items.len() - 1) / (label_count - 1)
+                        };
+                        labels = labels.child(
+                            div().child(series.items[index].open_time.format("%H:%M").to_string()),
+                        );
                     }
-                    axis_row = axis_row.child(cell);
+                    let axis_row = h_flex()
+                        .w_full()
+                        .items_center()
+                        .text_xs()
+                        .text_color(axis_color)
+                        .child(labels)
+                        .child(
+                            div()
+                                .w(relative(KLINE_RIGHT_GUTTER_RATIO))
+                                .flex_none()
+                                .child(""),
+                        );
+
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .gap_1()
+                        .on_mouse_move(cx.listener(|panel, event: &MouseMoveEvent, _window, cx| {
+                            let total = panel
+                                .klines
+                                .iter()
+                                .find(|state| state.interval == panel.chart_tab.interval())
+                                .and_then(|state| state.series.as_ref())
+                                .map_or(0, |series| series.items.len());
+                            let index = panel
+                                .chart_plot
+                                .get()
+                                .hover_index_even(event.position.x.as_f32(), total);
+                            if panel.hovered_kline != index {
+                                panel.hovered_kline = index;
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_exit(cx.listener(|panel, _: &MouseExitEvent, _window, cx| {
+                            if panel.hovered_kline.take().is_some() {
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .gap_0()
+                                .child(
+                                    div().flex_1().min_h_0().w_full().child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                plot_slot.set(CandlePlot::from_bounds(&bounds));
+                                            },
+                                            move |bounds, (), window, cx| {
+                                                paint_intraday(
+                                                    &bounds,
+                                                    price_points.as_slice(),
+                                                    baseline,
+                                                    palette,
+                                                    hover_index,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        )
+                                        .size_full(),
+                                    ),
+                                )
+                                .child(axis_row),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_0()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(border)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .text_color(axis_color)
+                                        .child("成交量")
+                                        .child(volume_label),
+                                )
+                                .child(
+                                    div().h(px(54.)).w_full().child(
+                                        canvas(
+                                            |_, _, _| (),
+                                            move |bounds, (), window, _| {
+                                                paint_intraday_volume(
+                                                    &bounds,
+                                                    volume_points.as_slice(),
+                                                    palette,
+                                                    hover_index,
+                                                    window,
+                                                );
+                                            },
+                                        )
+                                        .size_full(),
+                                    ),
+                                ),
+                        )
+                        .into_any_element()
+                } else {
+                    let interval = active_interval;
+                    let bullish = cx.theme().chart_bullish;
+                    let bearish = cx.theme().chart_bearish;
+                    let mut grid = cx.theme().muted_foreground;
+                    grid.a = 0.22;
+                    let mut crosshair = cx.theme().muted_foreground;
+                    crosshair.a = 0.45;
+                    let axis_color = cx.theme().muted_foreground;
+                    let border = cx.theme().border;
+                    let palette = CandlePalette {
+                        bullish,
+                        bearish,
+                        grid,
+                        crosshair,
+                        dif: rgb(MACD_DIF_COLOR).into(),
+                        dea: rgb(MACD_DEA_COLOR).into(),
+                        rsi: rgb(RSI_COLOR).into(),
+                    };
+                    let hover_index = self.hovered_kline;
+                    let plot_slot = self.chart_plot.clone();
+
+                    let macd = MacdSeries::from_klines(&series.items);
+                    let rsi = RsiSeries::from_klines(&series.items);
+                    let selected_index = hover_index
+                        .filter(|index| *index < series.items.len())
+                        .unwrap_or(series.items.len() - 1);
+                    let volume_text = series.items[selected_index].volume.to_string();
+                    let (dif_text, dea_text, hist_text, histogram) = if selected_index < macd.len()
+                    {
+                        (
+                            format!("{:.4}", macd.dif[selected_index]),
+                            format!("{:.4}", macd.dea[selected_index]),
+                            format!("{:.4}", macd.histogram[selected_index]),
+                            macd.histogram[selected_index],
+                        )
+                    } else {
+                        (
+                            "0.0000".to_owned(),
+                            "0.0000".to_owned(),
+                            "0.0000".to_owned(),
+                            0.0,
+                        )
+                    };
+                    let histogram_color = if histogram >= 0.0 { bullish } else { bearish };
+                    let rsi_text = if selected_index < rsi.len() {
+                        format!("{:.2}", rsi.values[selected_index])
+                    } else {
+                        "50.00".to_owned()
+                    };
+
+                    // 用窗口宽度估算 K 线卡片内的绘图宽度，仅用于决定时间轴要渲染
+                    // 多少个固定宽度单元格；画布内仍按真实 bounds 计算。
+                    let viewport_width = window.viewport_size().width.as_f32();
+                    let estimated_canvas_width = (viewport_width - 570.0).max(CANDLE_SLOT_WIDTH);
+                    let estimated_plot_width = kline_plot_width(estimated_canvas_width);
+                    let visible_hint = ((estimated_plot_width / CANDLE_SLOT_WIDTH).floor()
+                        as usize)
+                        .clamp(1, series.items.len());
+                    let render_cells = (visible_hint + 2).min(series.items.len());
+                    let start = series.items.len() - render_cells;
+                    let margin = kline_tick_margin(interval, visible_hint);
+
+                    // 时间轴与固定宽度蜡烛一一对应，靠右对齐并裁掉左侧超出部分。
+                    let mut axis_row = h_flex()
+                        .w_full()
+                        .justify_end()
+                        .overflow_hidden()
+                        .items_center()
+                        .text_xs()
+                        .text_color(axis_color);
+                    for (offset, kline) in series.items[start..].iter().enumerate() {
+                        let index = start + offset;
+                        let mut cell = div()
+                            .w(px(CANDLE_SLOT_WIDTH))
+                            .flex_none()
+                            .flex()
+                            .justify_center();
+                        if (series.items.len() - 1 - index) % margin == 0 {
+                            cell = cell.child(kline_axis_label(interval, kline.open_time));
+                        }
+                        axis_row = axis_row.child(cell);
+                    }
+                    // 与画布右侧留白保持一致，时间轴不贴着卡片右边缘。
+                    axis_row = axis_row.child(
+                        div()
+                            .w(relative(KLINE_RIGHT_GUTTER_RATIO))
+                            .flex_none()
+                            .child(""),
+                    );
+
+                    let chart_items = Rc::new(series.items.clone());
+                    let macd_series = Rc::new(macd);
+                    let rsi_series = Rc::new(rsi);
+                    let main_items = chart_items.clone();
+                    let volume_items = chart_items.clone();
+                    let macd_items = macd_series;
+                    let rsi_items = rsi_series;
+
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .gap_1()
+                        .on_mouse_move(cx.listener(|panel, event: &MouseMoveEvent, _window, cx| {
+                            let total = panel
+                                .klines
+                                .iter()
+                                .find(|state| state.interval == panel.chart_tab.interval())
+                                .and_then(|state| state.series.as_ref())
+                                .map_or(0, |series| series.items.len());
+                            let index = panel
+                                .chart_plot
+                                .get()
+                                .hover_index(event.position.x.as_f32(), total);
+                            if panel.hovered_kline != index {
+                                panel.hovered_kline = index;
+                                cx.notify();
+                            }
+                        }))
+                        .on_mouse_exit(cx.listener(|panel, _: &MouseExitEvent, _window, cx| {
+                            if panel.hovered_kline.take().is_some() {
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .gap_0()
+                                .child(
+                                    div().flex_1().min_h_0().w_full().child(
+                                        canvas(
+                                            move |bounds, _, _| {
+                                                plot_slot.set(CandlePlot::from_bounds(&bounds));
+                                            },
+                                            move |bounds, (), window, cx| {
+                                                paint_candles(
+                                                    &bounds,
+                                                    main_items.as_slice(),
+                                                    interval,
+                                                    palette,
+                                                    hover_index,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        )
+                                        .size_full(),
+                                    ),
+                                )
+                                .child(axis_row),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_0()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(border)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_xs()
+                                        .text_color(axis_color)
+                                        .child("成交量")
+                                        .child(volume_text),
+                                )
+                                .child(
+                                    div().h(px(54.)).w_full().child(
+                                        canvas(
+                                            |_, _, _| (),
+                                            move |bounds, (), window, _| {
+                                                paint_volume(
+                                                    &bounds,
+                                                    volume_items.as_slice(),
+                                                    interval,
+                                                    palette,
+                                                    hover_index,
+                                                    window,
+                                                );
+                                            },
+                                        )
+                                        .size_full(),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_0()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(border)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_2()
+                                        .text_xs()
+                                        .child(div().text_color(axis_color).child("MACD(12,26,9)"))
+                                        .child(
+                                            div()
+                                                .text_color(palette.dif)
+                                                .child(format!("DIF {dif_text}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(palette.dea)
+                                                .child(format!("DEA {dea_text}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(histogram_color)
+                                                .child(format!("MACD {hist_text}")),
+                                        ),
+                                )
+                                .child(
+                                    div().h(px(78.)).w_full().child(
+                                        canvas(
+                                            |_, _, _| (),
+                                            move |bounds, (), window, _| {
+                                                paint_macd(
+                                                    &bounds,
+                                                    macd_items.as_ref(),
+                                                    interval,
+                                                    palette,
+                                                    hover_index,
+                                                    window,
+                                                );
+                                            },
+                                        )
+                                        .size_full(),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_0()
+                                .pt_2()
+                                .border_t_1()
+                                .border_color(border)
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .items_center()
+                                        .gap_2()
+                                        .text_xs()
+                                        .child(div().text_color(axis_color).child("RSI(14)"))
+                                        .child(
+                                            div()
+                                                .text_color(palette.rsi)
+                                                .child(format!("RSI {rsi_text}")),
+                                        ),
+                                )
+                                .child(
+                                    div().h(px(78.)).w_full().child(
+                                        canvas(
+                                            |_, _, _| (),
+                                            move |bounds, (), window, _| {
+                                                paint_rsi(
+                                                    &bounds,
+                                                    rsi_items.as_ref(),
+                                                    interval,
+                                                    palette,
+                                                    hover_index,
+                                                    window,
+                                                );
+                                            },
+                                        )
+                                        .size_full(),
+                                    ),
+                                ),
+                        )
+                        .into_any_element()
                 }
-                // 与画布右侧留白保持一致，时间轴不贴着卡片右边缘。
-                axis_row = axis_row.child(
-                    div()
-                        .w(relative(KLINE_RIGHT_GUTTER_RATIO))
-                        .flex_none()
-                        .child(""),
-                );
-
-                let chart_items = Rc::new(series.items.clone());
-                let macd_series = Rc::new(macd);
-                let rsi_series = Rc::new(rsi);
-                let main_items = chart_items.clone();
-                let volume_items = chart_items.clone();
-                let macd_items = macd_series;
-                let rsi_items = rsi_series;
-
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .gap_1()
-                    .on_mouse_move(cx.listener(|panel, event: &MouseMoveEvent, _window, cx| {
-                        let total = panel
-                            .klines
-                            .iter()
-                            .find(|state| state.interval == panel.selected_interval)
-                            .and_then(|state| state.series.as_ref())
-                            .map_or(0, |series| series.items.len());
-                        let index = panel
-                            .chart_plot
-                            .get()
-                            .hover_index(event.position.x.as_f32(), total);
-                        if panel.hovered_kline != index {
-                            panel.hovered_kline = index;
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_exit(cx.listener(|panel, _: &MouseExitEvent, _window, cx| {
-                        if panel.hovered_kline.take().is_some() {
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        div().flex_1().min_h_0().child(
-                            canvas(
-                                move |bounds, _, _| {
-                                    plot_slot.set(CandlePlot::from_bounds(&bounds));
-                                },
-                                move |bounds, (), window, _| {
-                                    paint_candles(
-                                        &bounds,
-                                        main_items.as_slice(),
-                                        interval,
-                                        palette,
-                                        hover_index,
-                                        window,
-                                    );
-                                },
-                            )
-                            .size_full(),
-                        ),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_0()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_xs()
-                                    .text_color(axis_color)
-                                    .child("成交量")
-                                    .child(volume_text),
-                            )
-                            .child(
-                                div().h(px(54.)).w_full().child(
-                                    canvas(
-                                        |_, _, _| (),
-                                        move |bounds, (), window, _| {
-                                            paint_volume(
-                                                &bounds,
-                                                volume_items.as_slice(),
-                                                interval,
-                                                palette,
-                                                hover_index,
-                                                window,
-                                            );
-                                        },
-                                    )
-                                    .size_full(),
-                                ),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_0()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .gap_2()
-                                    .text_xs()
-                                    .child(div().text_color(axis_color).child("MACD(12,26,9)"))
-                                    .child(
-                                        div()
-                                            .text_color(palette.dif)
-                                            .child(format!("DIF {dif_text}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(palette.dea)
-                                            .child(format!("DEA {dea_text}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(histogram_color)
-                                            .child(format!("MACD {hist_text}")),
-                                    ),
-                            )
-                            .child(
-                                div().h(px(78.)).w_full().child(
-                                    canvas(
-                                        |_, _, _| (),
-                                        move |bounds, (), window, _| {
-                                            paint_macd(
-                                                &bounds,
-                                                macd_items.as_ref(),
-                                                interval,
-                                                palette,
-                                                hover_index,
-                                                window,
-                                            );
-                                        },
-                                    )
-                                    .size_full(),
-                                ),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_0()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .gap_2()
-                                    .text_xs()
-                                    .child(div().text_color(axis_color).child("RSI(14)"))
-                                    .child(
-                                        div()
-                                            .text_color(palette.rsi)
-                                            .child(format!("RSI {rsi_text}")),
-                                    ),
-                            )
-                            .child(
-                                div().h(px(78.)).w_full().child(
-                                    canvas(
-                                        |_, _, _| (),
-                                        move |bounds, (), window, _| {
-                                            paint_rsi(
-                                                &bounds,
-                                                rsi_items.as_ref(),
-                                                interval,
-                                                palette,
-                                                hover_index,
-                                                window,
-                                            );
-                                        },
-                                    )
-                                    .size_full(),
-                                ),
-                            ),
-                    )
-                    .child(axis_row)
-                    .into_any_element()
             }
             Some((_, Some(error))) => placeholder_text(error.clone(), cx.theme().danger_foreground),
             _ => placeholder_text("正在获取行情图...".to_owned(), cx.theme().muted_foreground),

@@ -25,7 +25,8 @@ use crate::{
         binance::{BinanceAccountPositionsRequest, BinancePositionList},
         exchange_account::{
             ExchangeAccountOverview, ExchangeAccountOverviewRequest, ExchangeEgressIp,
-            ExchangeProfitHistory, ExchangeProfitHistoryRequest,
+            ExchangeProfitHistory, ExchangeProfitHistoryRequest, ExchangeProxySetting,
+            UpdateExchangeProxySettingRequest,
         },
         market::{
             CreateMarketQuoteRequest, ExchangeKlineQuery, ExchangeKlineSeries, ExchangeLatencyList,
@@ -476,6 +477,72 @@ pub(crate) async fn get_exchange_subaccount_profit_history(
     state
         .exchange_service
         .profit_history(request)
+        .await
+        .map(Json)
+        .map_err(|error| HttpError::new(error, locale))
+}
+
+/// 处理 `GET /api/v1/market/exchange/proxy-setting`。
+///
+/// 返回当前交易所请求代理开关与代理地址。
+///
+/// # Errors
+///
+/// 认证失败或读取配置失败时返回 HTTP 错误。
+#[utoipa::path(
+    get,
+    path = "/market/exchange/proxy-setting",
+    operation_id = "get_exchange_proxy_setting",
+    tag = "market",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "交易所请求代理配置", body = ExchangeProxySetting),
+        AuthFailed,
+        InternalFailure
+    )
+)]
+pub(crate) async fn get_exchange_proxy_setting(
+    State(state): State<AppState>,
+    Extension(locale): Extension<Locale>,
+) -> Result<Json<ExchangeProxySetting>, HttpError> {
+    state
+        .exchange_service
+        .exchange_proxy_setting()
+        .await
+        .map(Json)
+        .map_err(|error| HttpError::new(error, locale))
+}
+
+/// 处理 `PUT /api/v1/market/exchange/proxy-setting`。
+///
+/// 更新交易所请求代理开关与地址并立即生效；关闭时所有交易所请求一律直连。
+///
+/// # Errors
+///
+/// 请求体非法、代理地址无效、认证失败或持久化失败时返回 HTTP 错误。
+#[utoipa::path(
+    put,
+    path = "/market/exchange/proxy-setting",
+    operation_id = "update_exchange_proxy_setting",
+    tag = "market",
+    security(("bearer_auth" = [])),
+    request_body = UpdateExchangeProxySettingRequest,
+    responses(
+        (status = 200, description = "更新后的交易所请求代理配置", body = ExchangeProxySetting),
+        AuthFailed,
+        InvalidRequestBody,
+        InternalFailure
+    )
+)]
+pub(crate) async fn update_exchange_proxy_setting(
+    State(state): State<AppState>,
+    Extension(locale): Extension<Locale>,
+    payload: Result<Json<UpdateExchangeProxySettingRequest>, JsonRejection>,
+) -> Result<Json<ExchangeProxySetting>, HttpError> {
+    let Json(request) = payload.map_err(|rejection| from_json_rejection(rejection, locale))?;
+    state
+        .exchange_service
+        .update_exchange_proxy_setting(request)
         .await
         .map(Json)
         .map_err(|error| HttpError::new(error, locale))

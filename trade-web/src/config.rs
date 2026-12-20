@@ -30,6 +30,13 @@ pub(crate) const DEFAULT_LOG_FILTER: &str = "trade_web=info,tower_http=debug";
 pub(crate) const DEFAULT_BINANCE_BASE_URL: &str = "https://data-api.binance.vision";
 /// 默认币安 USDⓈ-M 合约接口基址，用于查询调用方账户仓位。
 pub(crate) const DEFAULT_BINANCE_FUTURES_BASE_URL: &str = "https://fapi.binance.com";
+/// 默认币安现货私有接口基址，用于查询调用方现货账户资产。
+///
+/// 公开行情镜像域名不支持私有签名接口，因此现货账户查询默认走主域名，
+/// 可通过 `market.binance_account_base_url` 或 `MARKET_BINANCE_ACCOUNT_BASE_URL` 覆盖。
+pub(crate) const DEFAULT_BINANCE_ACCOUNT_BASE_URL: &str = "https://api.binance.com";
+/// 默认币安现货公开行情 WebSocket 基址（直连，不走代理）。
+pub(crate) const DEFAULT_BINANCE_STREAM_URL: &str = "wss://data-stream.binance.vision/stream";
 
 /// 日志输出格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +78,10 @@ pub struct Config {
     pub binance_base_url: String,
     /// 币安合约账户接口基址，用于仓位管理页查询账户仓位。
     pub binance_futures_base_url: String,
+    /// 币安现货账户接口基址，用于查询现货账户资产。
+    pub binance_account_base_url: String,
+    /// 币安现货公开行情 WebSocket 基址（直连，不走代理）。
+    pub binance_stream_url: String,
     /// 外部交易所请求代理地址，用于访问受限网络下的币安 / OKX 接口。
     pub market_proxy_url: Option<String>,
 }
@@ -245,6 +256,32 @@ impl Config {
         }
         let binance_futures_base_url = trimmed_futures_base_url.to_owned();
 
+        // 现货账户私有接口基址同样要求是 HTTP(S) 地址，缺省使用币安主域名。
+        let binance_account_base_url = env_value("MARKET_BINANCE_ACCOUNT_BASE_URL")?
+            .filter(|value| !value.trim().is_empty())
+            .or(market.binance_account_base_url)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_BINANCE_ACCOUNT_BASE_URL.to_owned());
+        let trimmed_account_base_url = binance_account_base_url.trim();
+        if !trimmed_account_base_url.starts_with("http://")
+            && !trimmed_account_base_url.starts_with("https://")
+        {
+            bail!("market binance account base url must start with http:// or https://");
+        }
+        let binance_account_base_url = trimmed_account_base_url.to_owned();
+
+        // 币安公开行情 WebSocket 基址默认直连官方公开行情域名。
+        let binance_stream_url = env_value("MARKET_BINANCE_STREAM_URL")?
+            .filter(|value| !value.trim().is_empty())
+            .or(market.binance_stream_url)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_BINANCE_STREAM_URL.to_owned());
+        let trimmed_stream_url = binance_stream_url.trim();
+        if !trimmed_stream_url.starts_with("ws://") && !trimmed_stream_url.starts_with("wss://") {
+            bail!("market binance stream url must start with ws:// or wss://");
+        }
+        let binance_stream_url = trimmed_stream_url.to_owned();
+
         // 可选 HTTP(S) 代理：优先 MARKET_PROXY_URL / market.proxy_url，
         // 其次回退到常见环境变量 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY。
         let proxy_url = env_value("MARKET_PROXY_URL")?
@@ -281,6 +318,8 @@ impl Config {
             log_filter,
             binance_base_url,
             binance_futures_base_url,
+            binance_account_base_url,
+            binance_stream_url,
             market_proxy_url,
         })
     }
@@ -353,6 +392,8 @@ struct LoggingSection {
 struct MarketSection {
     binance_base_url: Option<String>,
     binance_futures_base_url: Option<String>,
+    binance_account_base_url: Option<String>,
+    binance_stream_url: Option<String>,
     proxy_url: Option<String>,
 }
 
@@ -482,6 +523,7 @@ logging:
   filter: "trade_web=debug"
 market:
   binance_base_url: "https://api.binance.com"
+  binance_stream_url: "wss://data-stream.binance.vision/stream"
 "#;
         let config: FileConfig = serde_norway::from_str(yaml).expect("yaml should parse");
         assert_eq!(
@@ -503,6 +545,10 @@ market:
         assert_eq!(
             config.market.binance_base_url.as_deref(),
             Some("https://api.binance.com")
+        );
+        assert_eq!(
+            config.market.binance_stream_url.as_deref(),
+            Some("wss://data-stream.binance.vision/stream")
         );
     }
 
