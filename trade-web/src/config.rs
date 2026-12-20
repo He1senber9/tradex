@@ -1,17 +1,47 @@
-//! 环境变量配置解析。
+//! YAML 配置文件解析，并支持环境变量覆盖。
 //!
-//! 配置分为数据库启动参数和 HTTP 运行参数。敏感值只保存在进程内，不会写入
-//! 日志；解析失败应阻止服务启动。
+//! 默认读取当前目录的 `config.yml`，可通过 `CONFIG_FILE` 环境变量指定其他
+//! 路径。环境变量优先级高于 YAML 配置，便于容器部署覆盖；本地开发只需编辑
+//! YAML 文件。敏感值只保存在进程内，不会写入日志；解析失败应阻止服务启动。
 
-use std::{env, str::FromStr, time::Duration};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    str::FromStr,
+    time::Duration,
+};
 
 use anyhow::{Context, bail};
 use axum::http::HeaderValue;
+use serde::Deserialize;
+use tracing_subscriber::EnvFilter;
 
 use crate::{i18n::Locale, state::AppSettings};
 
+/// 默认配置文件路径。
+const DEFAULT_CONFIG_FILE: &str = "config.yml";
+/// 默认日志过滤表达式。
+pub(crate) const DEFAULT_LOG_FILTER: &str = "trade_web=info,tower_http=debug";
+/// 默认币安行情基址。
+///
+/// 币安主域名 `api.binance.com` 在部分网络不可达，官方提供的公开行情域名
+/// `data-api.binance.vision` 更稳定，部署时可通过
+/// `market.binance_base_url` 或 `MARKET_BINANCE_BASE_URL` 覆盖。
+pub(crate) const DEFAULT_BINANCE_BASE_URL: &str = "https://data-api.binance.vision";
+/// 默认币安 USDⓈ-M 合约接口基址，用于查询调用方账户仓位。
+pub(crate) const DEFAULT_BINANCE_FUTURES_BASE_URL: &str = "https://fapi.binance.com";
+
+/// 日志输出格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogFormat {
+    /// 适合本地阅读的文本格式。
+    Pretty,
+    /// 结构化 JSON 格式。
+    Json,
+}
+
 #[derive(Debug, Clone)]
-/// 从环境变量读取的完整启动配置。
+/// 完整启动配置。
 pub struct Config {
     /// HTTP 服务监听地址，例如 `0.0.0.0:3000`。
     pub bind_address: String,
@@ -25,69 +55,214 @@ pub struct Config {
     request_timeout: Duration,
     request_body_limit: usize,
     default_locale: Locale,
+    /// 日志文件输出目录，默认 `logs`。
+    pub log_dir: PathBuf,
+    /// 日志文件名基准，实际文件名会插入日期（如 `trade-web_2026-12-18.log`）。
+    pub log_file_name: String,
+    /// 单个日志文件大小上限（字节），达到后触发滚动。
+    pub log_max_size_bytes: u64,
+    /// 最多保留的日志文件数量。
+    pub log_max_files: usize,
+    /// 日志输出格式。
+    pub log_format: LogFormat,
+    /// 日志过滤表达式（与 `RUST_LOG` 语法一致）。
+    pub log_filter: String,
+    /// 币安公开行情接口基址，用于行情页的默认实时报价。
+    pub binance_base_url: String,
+    /// 币安合约账户接口基址，用于仓位管理页查询账户仓位。
+    pub binance_futures_base_url: String,
+    /// 外部交易所请求代理地址，用于访问受限网络下的币安 / OKX 接口。
+    pub market_proxy_url: Option<String>,
 }
 
 impl Config {
-    /// 从进程环境变量读取并验证运行配置。
+    /// 加载并验证运行配置。
     ///
-    /// 必填变量为 `DATABASE_URL` 和至少 32 字符的 `API_TOKEN`。也可以使用逗号
-    /// 分隔的 `API_TOKENS` 配置多个轮换令牌。未提供的可选变量会使用安全且适合
-    /// 本地开发的默认值。`DEFAULT_LOCALE` 可选 `zh-CN` 或 `en-US`，用于控制
-    /// 请求未提供可匹配的 `Accept-Language` 时的默认响应语言。
+    /// 默认读取当前目录的 `config.yml`（缺失时允许仅依赖环境变量），也可通过
+    /// `CONFIG_FILE` 指定路径。YAML 中必填 `database.url` 和至少 32 字符的
+    /// `auth.api_token`（或 `auth.api_tokens` 列表）。同名环境变量（如
+    /// `DATABASE_URL`、`API_TOKEN`、`LOG_FORMAT`）会覆盖 YAML 中的对应值。
     ///
     /// # Errors
     ///
-    /// 当必填变量缺失、数值格式无效、连接池大小为 0、请求体限制为 0，或 CORS
-    /// 来源不是合法 HTTP Header 值时返回错误。
-    pub fn from_env() -> anyhow::Result<Self> {
-        // 监听地址允许用默认值覆盖常见本地启动场景，但不能留下空值。
-        let bind_address = env::var("BIND_ADDRESS").unwrap_or_else(|_| "0.0.0.0:3000".to_owned());
-        let database_url = required_env("DATABASE_URL")?;
-        let api_tokens = match env::var("API_TOKENS") {
-            Ok(value) if !value.trim().is_empty() => value
-                .split(',')
-                .map(str::trim)
-                .filter(|token| !token.is_empty())
-                .map(str::to_owned)
-                .collect::<Vec<_>>(),
-            _ => vec![required_env("API_TOKEN")?.trim().to_owned()],
-        };
+    /// 配置文件无法读取或解析、必填项缺失、数值无效或为 0、日志过滤表达式无效、
+    /// 语言代码不受支持，或 CORS 来源不是合法 HTTP Header 值时返回错误。
+    pub fn load() -> anyhow::Result<Self> {
+        let file_config = load_file_config()?;
+        let FileConfig {
+            server,
+            database,
+            auth,
+            logging,
+            market,
+        } = file_config;
+
+        let bind_address = env_value("BIND_ADDRESS")?
+            .filter(|value| !value.trim().is_empty())
+            .or(server.bind_address)
+            .unwrap_or_else(|| "0.0.0.0:3000".to_owned());
+
+        let database_url = env_value("DATABASE_URL")?
+            .filter(|value| !value.trim().is_empty())
+            .or(database.url)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "missing database url: set `database.url` in {DEFAULT_CONFIG_FILE} or DATABASE_URL"
+                )
+            })?;
+
+        let api_tokens = resolve_api_tokens(env_api_tokens()?, auth)?;
         // 短 Token 更容易被暴力猜测；长度限制只是最低门槛，部署方仍应使用随机值。
         if api_tokens.iter().any(|token| token.len() < 32) {
             bail!("every API token must contain at least 32 characters");
         }
 
-        let database_max_connections = parse_env("DATABASE_MAX_CONNECTIONS", 10_u32)?;
+        let database_max_connections = parse_env_number("DATABASE_MAX_CONNECTIONS")?
+            .or(database.max_connections)
+            .unwrap_or(10);
         if database_max_connections == 0 {
-            bail!("DATABASE_MAX_CONNECTIONS must be greater than zero");
+            bail!("database max connections must be greater than zero");
         }
 
         // 超时和请求体限制用于限制慢请求与内存占用，均必须为正值。
-        let request_timeout = Duration::from_secs(parse_env("REQUEST_TIMEOUT_SECONDS", 30_u64)?);
-        let request_body_limit = parse_env("REQUEST_BODY_LIMIT_BYTES", 64 * 1024_usize)?;
+        let request_timeout_seconds = parse_env_number("REQUEST_TIMEOUT_SECONDS")?
+            .or(server.request_timeout_seconds)
+            .unwrap_or(30);
+        let request_timeout = Duration::from_secs(request_timeout_seconds);
+        let request_body_limit = parse_env_number("REQUEST_BODY_LIMIT_BYTES")?
+            .or(server.request_body_limit_bytes)
+            .unwrap_or(64 * 1024);
         if request_body_limit == 0 {
-            bail!("REQUEST_BODY_LIMIT_BYTES must be greater than zero");
+            bail!("request body limit must be greater than zero");
         }
 
-        let default_locale = match env::var("DEFAULT_LOCALE") {
-            Ok(value) => Locale::from_tag(&value).with_context(|| {
-                format!("unsupported DEFAULT_LOCALE: {value}; supported values are zh-CN and en-US")
+        let default_locale = match env_value("DEFAULT_LOCALE")?
+            .filter(|value| !value.trim().is_empty())
+            .or(server.default_locale)
+        {
+            Some(tag) => Locale::from_tag(&tag).with_context(|| {
+                format!("unsupported default locale: {tag}; supported values are zh-CN and en-US")
             })?,
-            Err(env::VarError::NotPresent) => Locale::DEFAULT,
-            Err(error) => return Err(error).context("cannot read DEFAULT_LOCALE"),
+            None => Locale::DEFAULT,
         };
 
         // CORS 使用显式白名单；空列表代表不启用跨域浏览器访问。
-        let cors_allowed_origins = env::var("CORS_ALLOWED_ORIGINS")
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .filter(|origin| !origin.is_empty())
+        let raw_origins = match env_value("CORS_ALLOWED_ORIGINS")? {
+            Some(value) => value
+                .split(',')
+                .map(str::trim)
+                .filter(|origin| !origin.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            None => server.cors_allowed_origins.unwrap_or_default(),
+        };
+        let cors_allowed_origins = raw_origins
+            .into_iter()
+            .filter(|origin| !origin.trim().is_empty())
             .map(|origin| {
-                HeaderValue::from_str(origin)
+                HeaderValue::from_str(origin.trim())
                     .with_context(|| format!("invalid CORS origin: {origin}"))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+
+        let log_dir = env_value("LOG_DIR")?
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+            .or(logging.dir)
+            .unwrap_or_else(|| PathBuf::from("logs"));
+        let log_file_name = env_value("LOG_FILE_NAME")?
+            .filter(|value| !value.trim().is_empty())
+            .or(logging.file_name)
+            .unwrap_or_else(|| "trade-web.log".to_owned());
+        if log_file_name.trim().is_empty() {
+            bail!("log file name must not be empty");
+        }
+        let log_max_size_mb = parse_env_number("LOG_MAX_SIZE_MB")?
+            .or(logging.max_size_mb)
+            .unwrap_or(10);
+        if log_max_size_mb == 0 {
+            bail!("log max size must be greater than zero");
+        }
+        let log_max_size_bytes = log_max_size_mb
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| anyhow::anyhow!("log max size is too large"))?;
+        let log_max_files = parse_env_number("LOG_MAX_FILES")?
+            .or(logging.max_files)
+            .unwrap_or(7);
+        if log_max_files == 0 {
+            bail!("log max files must be greater than zero");
+        }
+        let log_format = match env_value("LOG_FORMAT")?
+            .filter(|value| !value.trim().is_empty())
+            .or(logging.format)
+        {
+            Some(value) if value.eq_ignore_ascii_case("json") => LogFormat::Json,
+            Some(value)
+                if value.eq_ignore_ascii_case("pretty") || value.eq_ignore_ascii_case("text") =>
+            {
+                LogFormat::Pretty
+            }
+            Some(value) => {
+                bail!("unsupported log format: {value}; supported values are pretty and json")
+            }
+            None => LogFormat::Pretty,
+        };
+        let log_filter = env_value("RUST_LOG")?
+            .filter(|value| !value.trim().is_empty())
+            .or(logging.filter)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_LOG_FILTER.to_owned());
+        if EnvFilter::try_new(&log_filter).is_err() {
+            bail!("invalid log filter: {log_filter}");
+        }
+
+        // 外部行情基址必须是 HTTP(S) 地址，缺省使用币安公开行情镜像域名。
+        let binance_base_url = env_value("MARKET_BINANCE_BASE_URL")?
+            .filter(|value| !value.trim().is_empty())
+            .or(market.binance_base_url)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_BINANCE_BASE_URL.to_owned());
+        let trimmed_binance_base_url = binance_base_url.trim();
+        if !trimmed_binance_base_url.starts_with("http://")
+            && !trimmed_binance_base_url.starts_with("https://")
+        {
+            bail!("market binance base url must start with http:// or https://");
+        }
+        let binance_base_url = trimmed_binance_base_url.to_owned();
+
+        // 合约账户接口基址同样要求是 HTTP(S) 地址，缺省使用币安合约主域名。
+        let binance_futures_base_url = env_value("MARKET_BINANCE_FUTURES_BASE_URL")?
+            .filter(|value| !value.trim().is_empty())
+            .or(market.binance_futures_base_url)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_BINANCE_FUTURES_BASE_URL.to_owned());
+        let trimmed_futures_base_url = binance_futures_base_url.trim();
+        if !trimmed_futures_base_url.starts_with("http://")
+            && !trimmed_futures_base_url.starts_with("https://")
+        {
+            bail!("market binance futures base url must start with http:// or https://");
+        }
+        let binance_futures_base_url = trimmed_futures_base_url.to_owned();
+
+        // 可选 HTTP(S) 代理：优先 MARKET_PROXY_URL / market.proxy_url，
+        // 其次回退到常见环境变量 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY。
+        let proxy_url = env_value("MARKET_PROXY_URL")?
+            .filter(|value| !value.trim().is_empty())
+            .or(market.proxy_url.filter(|value| !value.trim().is_empty()))
+            .or(env_value("HTTPS_PROXY")?.filter(|value| !value.trim().is_empty()))
+            .or(env_value("HTTP_PROXY")?.filter(|value| !value.trim().is_empty()))
+            .or(env_value("ALL_PROXY")?.filter(|value| !value.trim().is_empty()));
+        let market_proxy_url = match proxy_url {
+            Some(url) => {
+                let trimmed = url.trim();
+                if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+                    bail!("market proxy url must start with http:// or https://");
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
 
         Ok(Self {
             bind_address,
@@ -98,6 +273,15 @@ impl Config {
             request_timeout,
             request_body_limit,
             default_locale,
+            log_dir,
+            log_file_name,
+            log_max_size_bytes,
+            log_max_files,
+            log_format,
+            log_filter,
+            binance_base_url,
+            binance_futures_base_url,
+            market_proxy_url,
         })
     }
 
@@ -113,29 +297,218 @@ impl Config {
     }
 }
 
-fn required_env(name: &str) -> anyhow::Result<String> {
-    // 空字符串通常意味着部署变量漏填，与变量完全缺失同样处理。
-    env::var(name)
-        .with_context(|| format!("missing required environment variable: {name}"))
-        .and_then(|value| {
-            if value.trim().is_empty() {
-                bail!("environment variable {name} must not be empty");
-            }
-            Ok(value)
+/// 与 `config.yml` 对应的文件配置结构，所有字段缺省时回退到默认值或环境变量。
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    #[serde(default)]
+    server: ServerSection,
+    #[serde(default)]
+    database: DatabaseSection,
+    #[serde(default)]
+    auth: AuthSection,
+    #[serde(default)]
+    logging: LoggingSection,
+    #[serde(default)]
+    market: MarketSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServerSection {
+    bind_address: Option<String>,
+    request_timeout_seconds: Option<u64>,
+    request_body_limit_bytes: Option<usize>,
+    cors_allowed_origins: Option<Vec<String>>,
+    default_locale: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DatabaseSection {
+    url: Option<String>,
+    max_connections: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthSection {
+    api_token: Option<String>,
+    api_tokens: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoggingSection {
+    dir: Option<PathBuf>,
+    file_name: Option<String>,
+    max_size_mb: Option<u64>,
+    max_files: Option<usize>,
+    format: Option<String>,
+    filter: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MarketSection {
+    binance_base_url: Option<String>,
+    binance_futures_base_url: Option<String>,
+    proxy_url: Option<String>,
+}
+
+/// 读取配置文件；未设置 `CONFIG_FILE` 且默认文件不存在时返回空配置。
+fn load_file_config() -> anyhow::Result<FileConfig> {
+    if let Some(path) = env_value("CONFIG_FILE")?.filter(|path| !path.trim().is_empty()) {
+        return parse_config_file(Path::new(path.trim()));
+    }
+
+    let default_path = Path::new(DEFAULT_CONFIG_FILE);
+    if default_path.exists() {
+        parse_config_file(default_path)
+    } else {
+        Ok(FileConfig::default())
+    }
+}
+
+/// 读取并反序列化指定 YAML 文件。
+fn parse_config_file(path: &Path) -> anyhow::Result<FileConfig> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read config file: {}", path.display()))?;
+    serde_norway::from_str(&content)
+        .with_context(|| format!("failed to parse config file: {}", path.display()))
+}
+
+/// 从 `API_TOKENS` 或 `API_TOKEN` 环境变量读取令牌；未配置时返回 `None`。
+fn env_api_tokens() -> anyhow::Result<Option<Vec<String>>> {
+    if let Some(value) = env_value("API_TOKENS")? {
+        let tokens: Vec<String> = value
+            .split(',')
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !tokens.is_empty() {
+            return Ok(Some(tokens));
+        }
+    }
+
+    Ok(env_value("API_TOKEN")?
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty())
+        .map(|token| vec![token]))
+}
+
+/// 合并环境变量与 YAML 中的 API Token，环境变量优先。
+fn resolve_api_tokens(
+    env_tokens: Option<Vec<String>>,
+    auth: AuthSection,
+) -> anyhow::Result<Vec<String>> {
+    let file_tokens = match auth.api_tokens {
+        Some(tokens) if !tokens.is_empty() => Some(
+            tokens
+                .into_iter()
+                .map(|token| token.trim().to_owned())
+                .filter(|token| !token.is_empty())
+                .collect::<Vec<_>>(),
+        ),
+        _ => auth
+            .api_token
+            .map(|token| token.trim().to_owned())
+            .filter(|token| !token.is_empty())
+            .map(|token| vec![token]),
+    };
+
+    env_tokens
+        .or(file_tokens)
+        .filter(|tokens| !tokens.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "missing API token: set `auth.api_token` in {DEFAULT_CONFIG_FILE} or API_TOKEN"
+            )
         })
 }
 
-fn parse_env<T>(name: &str, default: T) -> anyhow::Result<T>
+/// 读取环境变量；未设置返回 `None`，非 UTF-8 等读取错误向上返回。
+fn env_value(name: &str) -> anyhow::Result<Option<String>> {
+    match env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(error) => {
+            Err(error).with_context(|| format!("cannot read environment variable {name}"))
+        }
+    }
+}
+
+/// 解析可选数值环境变量；未设置返回 `None`，格式无效时报错。
+fn parse_env_number<T>(name: &str) -> anyhow::Result<Option<T>>
 where
-    T: FromStr + Copy,
+    T: FromStr,
     T::Err: std::error::Error + Send + Sync + 'static,
 {
-    // `NotPresent` 使用默认值；其他读取错误（例如非 UTF-8）仍视为配置错误。
-    match env::var(name) {
-        Ok(value) => value
+    match env_value(name)? {
+        Some(value) => value
             .parse()
+            .map(Some)
             .with_context(|| format!("environment variable {name} is invalid")),
-        Err(env::VarError::NotPresent) => Ok(default),
-        Err(error) => Err(error).with_context(|| format!("cannot read {name}")),
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FileConfig;
+
+    #[test]
+    fn parses_full_yaml_configuration() {
+        let yaml = r#"
+server:
+  bind_address: "127.0.0.1:3001"
+  request_timeout_seconds: 15
+  request_body_limit_bytes: 1024
+  cors_allowed_origins:
+    - "http://localhost:5173"
+  default_locale: "en-US"
+database:
+  url: "postgres://user:pass@localhost/db"
+  max_connections: 4
+auth:
+  api_token: "token-with-at-least-32-characters!!"
+logging:
+  dir: "custom-logs"
+  file_name: "app.log"
+  max_size_mb: 5
+  max_files: 3
+  format: "json"
+  filter: "trade_web=debug"
+market:
+  binance_base_url: "https://api.binance.com"
+"#;
+        let config: FileConfig = serde_norway::from_str(yaml).expect("yaml should parse");
+        assert_eq!(
+            config.server.bind_address.as_deref(),
+            Some("127.0.0.1:3001")
+        );
+        assert_eq!(config.server.request_timeout_seconds, Some(15));
+        assert_eq!(
+            config.database.url.as_deref(),
+            Some("postgres://user:pass@localhost/db")
+        );
+        assert_eq!(config.database.max_connections, Some(4));
+        assert_eq!(
+            config.auth.api_token.as_deref(),
+            Some("token-with-at-least-32-characters!!")
+        );
+        assert_eq!(config.logging.max_size_mb, Some(5));
+        assert_eq!(config.logging.format.as_deref(), Some("json"));
+        assert_eq!(
+            config.market.binance_base_url.as_deref(),
+            Some("https://api.binance.com")
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_yaml_fields() {
+        let yaml = "server:\n  unknown_key: 1\n";
+        assert!(serde_norway::from_str::<FileConfig>(yaml).is_err());
     }
 }

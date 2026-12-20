@@ -12,7 +12,14 @@ use uuid::Uuid;
 
 use crate::{
     error::{AppError, ValidationIssue},
-    http::error::{HttpError, from_json_rejection, from_query_rejection},
+    http::{
+        auth::AuthPrincipal,
+        error::{HttpError, from_json_rejection, from_query_rejection},
+        error_responses::{
+            AuthFailed, InternalFailure, InvalidPositionId, InvalidQueryParams, InvalidRequestBody,
+            OwnerNotFound, PositionExists, PositionNotFound,
+        },
+    },
     i18n::Locale,
     models::position::{
         CreatePositionRequest, ListPositionsQuery, PositionPage, PositionResponse,
@@ -35,17 +42,21 @@ use crate::{
     params(ListPositionsQuery),
     responses(
         (status = 200, description = "持仓分页列表", body = PositionPage),
-        (status = 401, description = "认证失败", body = crate::http::error::ErrorBody),
-        (status = 422, description = "查询参数无效", body = crate::http::error::ErrorBody),
-        (status = 500, description = "服务器内部错误", body = crate::http::error::ErrorBody)
+        AuthFailed,
+        InvalidQueryParams,
+        InternalFailure
     )
 )]
 pub(crate) async fn list_positions(
     State(state): State<AppState>,
     Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
     query: Result<Query<ListPositionsQuery>, QueryRejection>,
 ) -> Result<Json<PositionPage>, HttpError> {
-    let Query(query) = query.map_err(|rejection| from_query_rejection(rejection, locale))?;
+    let Query(mut query) = query.map_err(|rejection| from_query_rejection(rejection, locale))?;
+    if let Some(user_id) = principal.user_id() {
+        query.user_id = Some(user_id);
+    }
     state
         .position_service
         .list(query)
@@ -69,19 +80,23 @@ pub(crate) async fn list_positions(
     request_body = CreatePositionRequest,
     responses(
         (status = 201, description = "持仓创建成功", body = PositionResponse),
-        (status = 401, description = "认证失败", body = crate::http::error::ErrorBody),
-        (status = 404, description = "所属用户不存在", body = crate::http::error::ErrorBody),
-        (status = 409, description = "持仓已存在", body = crate::http::error::ErrorBody),
-        (status = 422, description = "请求字段无效", body = crate::http::error::ErrorBody),
-        (status = 500, description = "服务器内部错误", body = crate::http::error::ErrorBody)
+        AuthFailed,
+        OwnerNotFound,
+        PositionExists,
+        InvalidRequestBody,
+        InternalFailure
     )
 )]
 pub(crate) async fn create_position(
     State(state): State<AppState>,
     Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
     payload: Result<Json<CreatePositionRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<PositionResponse>), HttpError> {
     let Json(request) = payload.map_err(|rejection| from_json_rejection(rejection, locale))?;
+    principal
+        .require_self_or_service(request.user_id)
+        .map_err(|error| HttpError::new(error, locale))?;
     let position = state
         .position_service
         .create(request)
@@ -104,23 +119,27 @@ pub(crate) async fn create_position(
     params(("id" = String, Path, description = "持仓 UUID")),
     responses(
         (status = 200, description = "持仓详情", body = PositionResponse),
-        (status = 401, description = "认证失败", body = crate::http::error::ErrorBody),
-        (status = 404, description = "持仓不存在", body = crate::http::error::ErrorBody),
-        (status = 422, description = "持仓 ID 格式无效", body = crate::http::error::ErrorBody)
+        AuthFailed,
+        PositionNotFound,
+        InvalidPositionId
     )
 )]
 pub(crate) async fn get_position(
     State(state): State<AppState>,
     Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(raw_id): Path<String>,
 ) -> Result<Json<PositionResponse>, HttpError> {
     let id = parse_position_id(&raw_id).map_err(|error| HttpError::new(error, locale))?;
-    state
+    let position = state
         .position_service
         .get(id)
         .await
-        .map(Json)
-        .map_err(|error| HttpError::new(error, locale))
+        .map_err(|error| HttpError::new(error, locale))?;
+    principal
+        .require_self_or_service(position.user_id)
+        .map_err(|error| HttpError::new(error, locale))?;
+    Ok(Json(position))
 }
 
 /// 处理 `PATCH /api/v1/positions/{id}`。
@@ -138,18 +157,27 @@ pub(crate) async fn get_position(
     request_body = UpdatePositionRequest,
     responses(
         (status = 200, description = "持仓更新成功", body = PositionResponse),
-        (status = 401, description = "认证失败", body = crate::http::error::ErrorBody),
-        (status = 404, description = "持仓不存在", body = crate::http::error::ErrorBody),
-        (status = 422, description = "请求字段无效", body = crate::http::error::ErrorBody)
+        AuthFailed,
+        PositionNotFound,
+        InvalidRequestBody
     )
 )]
 pub(crate) async fn update_position(
     State(state): State<AppState>,
     Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(raw_id): Path<String>,
     payload: Result<Json<UpdatePositionRequest>, JsonRejection>,
 ) -> Result<Json<PositionResponse>, HttpError> {
     let id = parse_position_id(&raw_id).map_err(|error| HttpError::new(error, locale))?;
+    let existing = state
+        .position_service
+        .get(id)
+        .await
+        .map_err(|error| HttpError::new(error, locale))?;
+    principal
+        .require_self_or_service(existing.user_id)
+        .map_err(|error| HttpError::new(error, locale))?;
     let Json(request) = payload.map_err(|rejection| from_json_rejection(rejection, locale))?;
     state
         .position_service
@@ -173,17 +201,26 @@ pub(crate) async fn update_position(
     params(("id" = String, Path, description = "持仓 UUID")),
     responses(
         (status = 204, description = "持仓删除成功"),
-        (status = 401, description = "认证失败", body = crate::http::error::ErrorBody),
-        (status = 404, description = "持仓不存在", body = crate::http::error::ErrorBody),
-        (status = 422, description = "持仓 ID 格式无效", body = crate::http::error::ErrorBody)
+        AuthFailed,
+        PositionNotFound,
+        InvalidPositionId
     )
 )]
 pub(crate) async fn delete_position(
     State(state): State<AppState>,
     Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(raw_id): Path<String>,
 ) -> Result<StatusCode, HttpError> {
     let id = parse_position_id(&raw_id).map_err(|error| HttpError::new(error, locale))?;
+    let existing = state
+        .position_service
+        .get(id)
+        .await
+        .map_err(|error| HttpError::new(error, locale))?;
+    principal
+        .require_self_or_service(existing.user_id)
+        .map_err(|error| HttpError::new(error, locale))?;
     state
         .position_service
         .delete(id)

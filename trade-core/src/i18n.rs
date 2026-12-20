@@ -174,6 +174,40 @@ pub fn translate_error(locale: Locale, error: &AppError) -> Cow<'static, str> {
                 Locale::ZhCn => Cow::Borrowed("交易代码包含不支持的字符"),
                 Locale::EnUs => Cow::Borrowed("symbol contains unsupported characters"),
             },
+            ValidationIssue::StrategyIdInvalid => match locale {
+                Locale::ZhCn => Cow::Borrowed("策略 ID 必须是合法的 UUID"),
+                Locale::EnUs => Cow::Borrowed("strategy id must be a valid UUID"),
+            },
+            ValidationIssue::StrategyTemplateIdInvalid => match locale {
+                Locale::ZhCn => Cow::Borrowed("策略模板 ID 必须是合法的 UUID"),
+                Locale::EnUs => Cow::Borrowed("strategy template id must be a valid UUID"),
+            },
+            ValidationIssue::StrategyNameInvalid { max } => match locale {
+                Locale::ZhCn => Cow::Owned(format!("策略名称不能为空且不能超过 {max} 个字符")),
+                Locale::EnUs => Cow::Owned(format!("strategy name must be 1 to {max} characters")),
+            },
+            ValidationIssue::StrategyTypeInvalid { max } => match locale {
+                Locale::ZhCn => Cow::Owned(format!(
+                    "策略类型必须为 1 到 {max} 个字母、数字、下划线或连字符"
+                )),
+                Locale::EnUs => Cow::Owned(format!(
+                    "strategy type must be 1 to {max} ASCII letters, digits, '_' or '-'"
+                )),
+            },
+            ValidationIssue::StrategyParametersInvalid { max } => match locale {
+                Locale::ZhCn => Cow::Owned(format!(
+                    "策略参数必须是 JSON 对象且序列化后不超过 {max} 个字符"
+                )),
+                Locale::EnUs => Cow::Owned(format!(
+                    "strategy parameters must be a JSON object with at most {max} characters"
+                )),
+            },
+            ValidationIssue::StrategyDescriptionTooLong { max } => match locale {
+                Locale::ZhCn => Cow::Owned(format!("策略描述不能超过 {max} 个字符")),
+                Locale::EnUs => Cow::Owned(format!(
+                    "strategy description must not exceed {max} characters"
+                )),
+            },
             ValidationIssue::PriceInvalid => match locale {
                 Locale::ZhCn => Cow::Borrowed("价格必须非负且最多保留 4 位小数"),
                 Locale::EnUs => {
@@ -196,9 +230,103 @@ pub fn translate_error(locale: Locale, error: &AppError) -> Cow<'static, str> {
                     "average cost must be non-negative and have at most 4 fractional digits",
                 ),
             },
+            ValidationIssue::KlineLimitOutOfRange { min, max } => match locale {
+                Locale::ZhCn => Cow::Owned(format!("K 线数量必须在 {min} 到 {max} 之间")),
+                Locale::EnUs => Cow::Owned(format!("kline limit must be between {min} and {max}")),
+            },
+            ValidationIssue::OrderBookLimitInvalid => match locale {
+                Locale::ZhCn => {
+                    Cow::Borrowed("盘口档位仅支持 5、10、20、50、100、500、1000 或 5000")
+                }
+                Locale::EnUs => Cow::Borrowed(
+                    "order book limit must be one of 5, 10, 20, 50, 100, 500, 1000 or 5000",
+                ),
+            },
+            ValidationIssue::BinanceApiKeyInvalid { max } => match locale {
+                Locale::ZhCn => Cow::Owned(format!("币安 API Key 不能为空且不能超过 {max} 个字符")),
+                Locale::EnUs => {
+                    Cow::Owned(format!("binance api key must be 1 to {max} characters"))
+                }
+            },
+            ValidationIssue::BinanceApiSecretInvalid { max } => match locale {
+                Locale::ZhCn => {
+                    Cow::Owned(format!("币安 API Secret 不能为空且不能超过 {max} 个字符"))
+                }
+                Locale::EnUs => {
+                    Cow::Owned(format!("binance api secret must be 1 to {max} characters"))
+                }
+            },
+            ValidationIssue::BinanceCredentialsInvalid => match locale {
+                Locale::ZhCn => {
+                    Cow::Borrowed("币安 API Key 或 Secret 无效，或该密钥没有合约账户读取权限")
+                }
+                Locale::EnUs => {
+                    Cow::Borrowed("binance api credentials are invalid or lack futures permission")
+                }
+            },
+            ValidationIssue::ExchangeApiKeyInvalid { max } => match locale {
+                Locale::ZhCn => {
+                    Cow::Owned(format!("交易所 API Key 不能为空且不能超过 {max} 个字符"))
+                }
+                Locale::EnUs => {
+                    Cow::Owned(format!("exchange api key must be 1 to {max} characters"))
+                }
+            },
+            ValidationIssue::ExchangeApiSecretInvalid { max } => match locale {
+                Locale::ZhCn => {
+                    Cow::Owned(format!("交易所 API Secret 不能为空且不能超过 {max} 个字符"))
+                }
+                Locale::EnUs => {
+                    Cow::Owned(format!("exchange api secret must be 1 to {max} characters"))
+                }
+            },
+            ValidationIssue::ExchangePassphraseInvalid { max } => match locale {
+                Locale::ZhCn => {
+                    Cow::Owned(format!("OKX Passphrase 不能为空且不能超过 {max} 个字符"))
+                }
+                Locale::EnUs => Cow::Owned(format!("OKX passphrase must be 1 to {max} characters")),
+            },
+            ValidationIssue::ExchangeCredentialsInvalid => match locale {
+                Locale::ZhCn => Cow::Borrowed("交易所 API 凭证无效或没有读取权限"),
+                Locale::EnUs => {
+                    Cow::Borrowed("exchange api credentials are invalid or lack permission")
+                }
+            },
+            ValidationIssue::BacktestTimeRangeInvalid => match locale {
+                Locale::ZhCn => Cow::Borrowed("回测时间范围无效"),
+                Locale::EnUs => Cow::Borrowed("backtest time range is invalid"),
+            },
+            ValidationIssue::BacktestIntervalInvalid => match locale {
+                Locale::ZhCn => Cow::Borrowed("回测周期仅支持 1h 或 1d"),
+                Locale::EnUs => Cow::Borrowed("backtest interval only supports 1h or 1d"),
+            },
+            ValidationIssue::BacktestParametersInvalid => match locale {
+                Locale::ZhCn => Cow::Borrowed("回测资金、手续费、滑点或仓位比例无效"),
+                Locale::EnUs => {
+                    Cow::Borrowed("backtest capital, fee, slippage or position ratio is invalid")
+                }
+            },
+            ValidationIssue::BacktestStrategyUnsupported => match locale {
+                Locale::ZhCn => Cow::Borrowed("回测暂不支持该策略类型"),
+                Locale::EnUs => Cow::Borrowed("backtest strategy type is not supported"),
+            },
             ValidationIssue::InvalidJson => match locale {
                 Locale::ZhCn => Cow::Borrowed("请求体格式无效"),
                 Locale::EnUs => Cow::Borrowed("invalid JSON request body"),
+            },
+            ValidationIssue::MissingJsonContentType => match locale {
+                Locale::ZhCn => Cow::Borrowed("请求体 Content-Type 必须为 application/json"),
+                Locale::EnUs => Cow::Borrowed("request Content-Type must be application/json"),
+            },
+            ValidationIssue::InvalidJsonSyntax => match locale {
+                Locale::ZhCn => Cow::Borrowed("请求体不是合法的 JSON 语法"),
+                Locale::EnUs => Cow::Borrowed("request body is not valid JSON"),
+            },
+            ValidationIssue::InvalidJsonData => match locale {
+                Locale::ZhCn => Cow::Borrowed("请求体字段格式或字段名与接口不匹配"),
+                Locale::EnUs => {
+                    Cow::Borrowed("request body fields do not match the expected schema")
+                }
             },
             ValidationIssue::InvalidQuery => match locale {
                 Locale::ZhCn => Cow::Borrowed("查询参数无效"),
@@ -212,6 +340,10 @@ pub fn translate_error(locale: Locale, error: &AppError) -> Cow<'static, str> {
         AppError::InvalidCredentials => match locale {
             Locale::ZhCn => Cow::Borrowed("邮箱或密码错误"),
             Locale::EnUs => Cow::Borrowed("invalid email or password"),
+        },
+        AppError::Forbidden => match locale {
+            Locale::ZhCn => Cow::Borrowed("没有访问该资源的权限"),
+            Locale::EnUs => Cow::Borrowed("forbidden"),
         },
         AppError::UserNotFound => match locale {
             Locale::ZhCn => Cow::Borrowed("用户不存在"),
@@ -229,6 +361,14 @@ pub fn translate_error(locale: Locale, error: &AppError) -> Cow<'static, str> {
             Locale::ZhCn => Cow::Borrowed("委托单不存在"),
             Locale::EnUs => Cow::Borrowed("order not found"),
         },
+        AppError::StrategyNotFound => match locale {
+            Locale::ZhCn => Cow::Borrowed("策略配置不存在"),
+            Locale::EnUs => Cow::Borrowed("strategy not found"),
+        },
+        AppError::StrategyTemplateNotFound => match locale {
+            Locale::ZhCn => Cow::Borrowed("策略模板不存在"),
+            Locale::EnUs => Cow::Borrowed("strategy template not found"),
+        },
         AppError::Conflict(issue) => match issue {
             ConflictIssue::EmailAlreadyExists => match locale {
                 Locale::ZhCn => Cow::Borrowed("邮箱已被使用"),
@@ -242,6 +382,22 @@ pub fn translate_error(locale: Locale, error: &AppError) -> Cow<'static, str> {
                 Locale::ZhCn => Cow::Borrowed("该用户已持有相同交易代码的仓位"),
                 Locale::EnUs => Cow::Borrowed("position already exists for this user and symbol"),
             },
+            ConflictIssue::StrategyNameAlreadyExists => match locale {
+                Locale::ZhCn => Cow::Borrowed("策略名称已存在"),
+                Locale::EnUs => Cow::Borrowed("strategy name is already in use"),
+            },
+            ConflictIssue::StrategyTemplateNameAlreadyExists => match locale {
+                Locale::ZhCn => Cow::Borrowed("策略模板名称已存在"),
+                Locale::EnUs => Cow::Borrowed("strategy template name is already in use"),
+            },
+        },
+        AppError::ExchangeAccountRejected { code, message } => match locale {
+            Locale::ZhCn => Cow::Owned(format!("交易所拒绝请求：{message}（{code}）")),
+            Locale::EnUs => Cow::Owned(format!("exchange rejected request: {message} ({code})")),
+        },
+        AppError::ExchangeUnavailable(_) => match locale {
+            Locale::ZhCn => Cow::Borrowed("行情源暂时不可用，请稍后重试"),
+            Locale::EnUs => Cow::Borrowed("market data source is temporarily unavailable"),
         },
         AppError::Internal(_) => match locale {
             Locale::ZhCn => Cow::Borrowed("服务器内部错误"),

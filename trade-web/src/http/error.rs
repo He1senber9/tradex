@@ -48,10 +48,14 @@ impl HttpError {
 /// 把 Axum JSON 提取器拒绝转换为本地化 HTTP 校验错误。
 pub(crate) fn from_json_rejection(rejection: JsonRejection, locale: Locale) -> HttpError {
     tracing::debug!(error = %rejection, "rejected invalid JSON request");
-    HttpError::new(
-        AppError::validation(None, ValidationIssue::InvalidJson),
-        locale,
-    )
+    // 区分缺少 Content-Type、JSON 语法错误和字段结构不匹配，便于调用方定位问题。
+    let issue = match rejection {
+        JsonRejection::MissingJsonContentType(_) => ValidationIssue::MissingJsonContentType,
+        JsonRejection::JsonSyntaxError(_) => ValidationIssue::InvalidJsonSyntax,
+        JsonRejection::JsonDataError(_) => ValidationIssue::InvalidJsonData,
+        _ => ValidationIssue::InvalidJson,
+    };
+    HttpError::new(AppError::validation(None, issue), locale)
 }
 
 /// 把 Axum 查询参数拒绝转换为本地化 HTTP 校验错误。
@@ -72,12 +76,17 @@ impl IntoResponse for HttpError {
             }
             AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED", None),
             AppError::InvalidCredentials => (StatusCode::UNAUTHORIZED, "INVALID_CREDENTIALS", None),
+            AppError::Forbidden => (StatusCode::FORBIDDEN, "FORBIDDEN", None),
             AppError::UserNotFound => (StatusCode::NOT_FOUND, "USER_NOT_FOUND", None),
             AppError::MarketQuoteNotFound => {
                 (StatusCode::NOT_FOUND, "MARKET_QUOTE_NOT_FOUND", None)
             }
             AppError::PositionNotFound => (StatusCode::NOT_FOUND, "POSITION_NOT_FOUND", None),
             AppError::OrderNotFound => (StatusCode::NOT_FOUND, "ORDER_NOT_FOUND", None),
+            AppError::StrategyNotFound => (StatusCode::NOT_FOUND, "STRATEGY_NOT_FOUND", None),
+            AppError::StrategyTemplateNotFound => {
+                (StatusCode::NOT_FOUND, "STRATEGY_TEMPLATE_NOT_FOUND", None)
+            }
             AppError::Conflict(issue) => {
                 let code = match issue {
                     crate::error::ConflictIssue::EmailAlreadyExists => "USER_CONFLICT",
@@ -85,8 +94,22 @@ impl IntoResponse for HttpError {
                         "MARKET_QUOTE_CONFLICT"
                     }
                     crate::error::ConflictIssue::PositionAlreadyExists => "POSITION_CONFLICT",
+                    crate::error::ConflictIssue::StrategyNameAlreadyExists => "STRATEGY_CONFLICT",
+                    crate::error::ConflictIssue::StrategyTemplateNameAlreadyExists => {
+                        "STRATEGY_TEMPLATE_CONFLICT"
+                    }
                 };
                 (StatusCode::CONFLICT, code, None)
+            }
+            AppError::ExchangeAccountRejected { .. } => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "EXCHANGE_ACCOUNT_REJECTED",
+                None,
+            ),
+            AppError::ExchangeUnavailable(error) => {
+                // 外部行情源细节只进日志，对外统一返回可重试的 502。
+                tracing::warn!(error = ?error, "exchange request failed");
+                (StatusCode::BAD_GATEWAY, "EXCHANGE_UNAVAILABLE", None)
             }
             AppError::Internal(error) => {
                 // 完整错误链只进入受控日志；响应固定使用脱敏文案。

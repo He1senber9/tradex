@@ -74,6 +74,42 @@ pub enum ValidationIssue {
     /// 委托单 ID 无法解析为 UUID。
     OrderIdInvalid,
 
+    #[error("strategy id must be a valid UUID")]
+    /// 策略 ID 无法解析为 UUID。
+    StrategyIdInvalid,
+
+    #[error("strategy template id must be a valid UUID")]
+    /// 策略模板 ID 无法解析为 UUID。
+    StrategyTemplateIdInvalid,
+
+    #[error("strategy name must be 1 to {max} characters")]
+    /// 策略名称长度不合法。
+    StrategyNameInvalid {
+        /// 允许的最大字符数。
+        max: usize,
+    },
+
+    #[error("strategy type must be 1 to {max} ASCII letters, digits, '_' or '-'")]
+    /// 策略类型格式不合法。
+    StrategyTypeInvalid {
+        /// 允许的最大字符数。
+        max: usize,
+    },
+
+    #[error("strategy parameters must be a JSON object with at most {max} characters")]
+    /// 策略参数不是合法 JSON 对象或超过长度限制。
+    StrategyParametersInvalid {
+        /// 允许的最大序列化字符数。
+        max: usize,
+    },
+
+    #[error("strategy description must not exceed {max} characters")]
+    /// 策略描述超过最大字符数。
+    StrategyDescriptionTooLong {
+        /// 允许的最大字符数。
+        max: usize,
+    },
+
     #[error("only pending orders can change status")]
     /// 非待成交委托不允许变更状态。
     OrderNotPending,
@@ -114,9 +150,93 @@ pub enum ValidationIssue {
     /// 平均成本价格式或范围无效。
     AvgCostInvalid,
 
+    #[error("kline limit must be between {min} and {max}")]
+    /// K 线数量不在允许范围内。
+    KlineLimitOutOfRange {
+        /// 允许的最小数量。
+        min: u32,
+        /// 允许的最大数量。
+        max: u32,
+    },
+
+    #[error("order book limit is not supported")]
+    /// 盘口档位不是交易所支持的档位。
+    OrderBookLimitInvalid,
+
+    #[error("binance api key must be 1 to {max} characters")]
+    /// 币安 API Key 为空或超过长度上限。
+    BinanceApiKeyInvalid {
+        /// 允许的最大字符数。
+        max: usize,
+    },
+
+    #[error("binance api secret must be 1 to {max} characters")]
+    /// 币安 API Secret 为空或超过长度上限。
+    BinanceApiSecretInvalid {
+        /// 允许的最大字符数。
+        max: usize,
+    },
+
+    #[error("binance api credentials are invalid or lack futures permission")]
+    /// 币安 API 凭证无效或缺少合约权限。
+    BinanceCredentialsInvalid,
+
+    #[error("exchange api key must be 1 to {max} characters")]
+    /// 交易所 API Key 为空或超过长度上限。
+    ExchangeApiKeyInvalid {
+        /// 允许的最大字符数。
+        max: usize,
+    },
+
+    #[error("exchange api secret must be 1 to {max} characters")]
+    /// 交易所 API Secret 为空或超过长度上限。
+    ExchangeApiSecretInvalid {
+        /// 允许的最大字符数。
+        max: usize,
+    },
+
+    #[error("OKX passphrase must be 1 to {max} characters")]
+    /// OKX Passphrase 为空或超过长度上限。
+    ExchangePassphraseInvalid {
+        /// 允许的最大字符数。
+        max: usize,
+    },
+
+    #[error("exchange api credentials are invalid or lack permission")]
+    /// 交易所 API 凭证无效或无权限。
+    ExchangeCredentialsInvalid,
+
+    #[error("backtest time range is invalid")]
+    /// 回测开始时间或结束时间不合法。
+    BacktestTimeRangeInvalid,
+
+    #[error("backtest interval only supports 1h or 1d")]
+    /// 回测 K 线周期不受支持。
+    BacktestIntervalInvalid,
+
+    #[error("backtest capital, fee, slippage or position ratio is invalid")]
+    /// 回测资金或交易成本参数不合法。
+    BacktestParametersInvalid,
+
+    #[error("backtest strategy type is not supported")]
+    /// 回测策略类型不受支持。
+    BacktestStrategyUnsupported,
+
     #[error("request body is invalid")]
-    /// JSON 请求体无法解析或不符合 DTO 结构。
+    /// JSON 请求体无法读取或属于其他未分类的解析错误。
     InvalidJson,
+
+    #[error("request Content-Type must be application/json")]
+    /// 请求缺少 `Content-Type: application/json` 或使用了其他媒体类型。
+    MissingJsonContentType,
+
+    #[error("request body is not valid JSON")]
+    /// 请求体不符合 JSON 语法。
+    InvalidJsonSyntax,
+
+    #[error("request body fields do not match the expected schema")]
+    /// JSON 语法合法，但字段缺失、多余或类型不匹配。
+    InvalidJsonData,
 
     #[error("query parameters are invalid")]
     /// URL 查询参数无法反序列化。
@@ -133,6 +253,14 @@ pub enum ConflictIssue {
     #[error("market symbol already exists")]
     /// 行情交易代码已经存在。
     MarketSymbolAlreadyExists,
+
+    #[error("strategy name already exists")]
+    /// 活跃策略名称已经存在。
+    StrategyNameAlreadyExists,
+
+    #[error("strategy template name already exists")]
+    /// 活跃策略模板名称已经存在。
+    StrategyTemplateNameAlreadyExists,
 
     #[error("position already exists for this user and symbol")]
     /// 同一用户下同一交易代码的活跃持仓已经存在。
@@ -159,6 +287,10 @@ pub enum AppError {
     /// 登录邮箱或密码不匹配，对外映射为 `401`。
     InvalidCredentials,
 
+    #[error("forbidden")]
+    /// 已认证但无权访问目标资源，对外映射为 `403`。
+    Forbidden,
+
     #[error("user not found")]
     /// 目标用户不存在或已经被软删除，对外映射为 `404`。
     UserNotFound,
@@ -175,9 +307,30 @@ pub enum AppError {
     /// 目标委托单不存在或已经被软删除，对外映射为 `404`。
     OrderNotFound,
 
+    #[error("strategy not found")]
+    /// 目标策略配置不存在或已经被软删除，对外映射为 `404`。
+    StrategyNotFound,
+
+    #[error("strategy template not found")]
+    /// 目标策略模板不存在或已经被软删除，对外映射为 `404`。
+    StrategyTemplateNotFound,
+
     #[error("conflict: {0}")]
     /// 请求与现有资源冲突，例如邮箱重复，对外映射为 `409`。
     Conflict(ConflictIssue),
+
+    #[error("exchange rejected request: {message} ({code})")]
+    /// 交易所明确拒绝请求（凭证、权限、IP 白名单等），对外映射为 `422`。
+    ExchangeAccountRejected {
+        /// 交易所返回的错误码。
+        code: String,
+        /// 交易所返回的错误说明。
+        message: String,
+    },
+
+    #[error("exchange unavailable")]
+    /// 外部行情源不可达或返回了无法识别的响应，对外映射为 `502`。
+    ExchangeUnavailable(#[source] anyhow::Error),
 
     #[error("internal server error")]
     /// 不应向客户端暴露细节的内部错误，对外映射为 `500`。

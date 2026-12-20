@@ -10,7 +10,8 @@ instructions.
 ## Run locally
 
 ```bash
-cp trade-web/.env.example trade-web/.env
+cp config.example.yml config.yml
+# edit config.yml: set database.url and auth.api_token
 docker compose up -d postgres
 cargo run -p trade-web
 ```
@@ -21,7 +22,17 @@ Generate a secure API token before starting:
 openssl rand -hex 32
 ```
 
-Set the generated value as `API_TOKEN` in `trade-web/.env`.
+Set the generated value as `auth.api_token` in `config.yml`. The file path can be
+overridden with the `CONFIG_FILE` environment variable; individual settings can
+still be overridden by environment variables (`DATABASE_URL`, `API_TOKEN`,
+`LOG_FORMAT`, ...).
+
+Logs are written to both stdout and a rolling file (`logs/trade-web_<date>.log`,
+e.g. `logs/trade-web_2026-12-18.log`). Files roll over on a new day or when they
+exceed the configured size (default 10 MiB), and up to the configured number of
+files (default 7) are kept. Configure `logging.dir`, `logging.file_name`,
+`logging.max_size_mb`, `logging.max_files`, `logging.format`, and
+`logging.filter` in `config.yml`.
 
 ## API
 
@@ -62,6 +73,7 @@ POST   /api/v1/market/quotes
 GET    /api/v1/market/quotes/{id}
 PATCH  /api/v1/market/quotes/{id}
 DELETE /api/v1/market/quotes/{id}
+GET    /api/v1/market/exchange/ticker[?symbol=BTC-USDT]
 GET    /api/v1/positions?page=1&page_size=20[&user_id=<uuid>]
 POST   /api/v1/positions
 GET    /api/v1/positions/{id}
@@ -100,6 +112,18 @@ curl -X POST http://localhost:3000/api/v1/market/quotes \
   -d '{"symbol":"AAPL","name":"Apple","price":"189.12","change_percent":"1.25"}'
 ```
 
+Read the live Binance ticker used by the market page (defaults to `BTC-USDT`):
+
+```bash
+curl http://localhost:3000/api/v1/market/exchange/ticker \
+  -H "Authorization: Bearer $API_TOKEN"
+```
+
+The upstream base URL defaults to `https://data-api.binance.vision` because
+`api.binance.com` is unreachable from some networks; override it with
+`market.binance_base_url` in `config.yml` or `MARKET_BINANCE_BASE_URL`. Upstream
+failures map to `502` with error code `EXCHANGE_UNAVAILABLE`.
+
 Position responses include `market_price`, `market_value` and `unrealized_pnl`
 when a market quote with the same symbol exists.
 
@@ -127,7 +151,12 @@ Only pending orders can transition to `filled` or `cancelled` via
 `POST /api/v1/auth/login` accepts `email` and `password` and returns an opaque
 session token valid for 24 hours. Only its SHA-256 hash is stored in
 `bus_user_sessions`. The token can be used like an API token with
-`Authorization: Bearer <token>`; `POST /api/v1/auth/logout` revokes it.
+`Authorization: Bearer <token>`; `POST /api/v1/auth/logout` revokes it and
+`GET /api/v1/auth/me` returns the current user.
+
+Service tokens retain administrative access. Session tokens are scoped to the
+owning user for positions and orders, can read market quotes, and receive
+`403 FORBIDDEN` for user/quote management or other users' resources.
 
 OpenAPI and Swagger UI are public and available at `/openapi.json` and `/docs`.
 Liveness is available at `/health` and `/health/live`; database readiness is

@@ -4,13 +4,24 @@
 //! 统一处理输入规范化、校验和错误语义。
 
 mod auth_service;
+mod backtest_service;
+mod exchange;
 mod market_service;
 mod order_service;
 mod position_service;
+mod strategy_service;
+mod strategy_template_service;
+mod strategy_validation;
 mod user_service;
 
 pub use auth_service::AuthService;
+pub use backtest_service::BacktestService;
+pub use exchange::{
+    ExchangeAccountSource, ExchangeLatencyProbe, ExchangeMarketSource, ExchangeService,
+};
 pub use market_service::MarketQuoteService;
 pub use order_service::OrderService;
 pub use position_service::PositionService;
+pub use strategy_service::StrategyService;
+pub use strategy_template_service::StrategyTemplateService;
 pub use user_service::UserService;

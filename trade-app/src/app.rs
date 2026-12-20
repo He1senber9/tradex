@@ -1,223 +1,318 @@
-//! 应用根视图：侧边导航、共享连接栏与内容区装配。
-
-use std::sync::Arc;
+//! 应用组合根：窗口布局、侧边导航与面板装配。
+//!
+//! 业务状态按模块拆分：会话逻辑在 [`crate::session`]，账户界面在
+//! [`crate::ui::account`]，各功能面板在 [`crate::ui`] 下独立维护。
 
 use gpui_kit::component::ActiveTheme as _;
+use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
-use trade_core::models::auth::LoginRequest;
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+};
 
-use crate::gateway::{Gateway, HttpGateway};
+use rust_decimal::Decimal;
+use trade_core::models::exchange_account::{
+    ExchangeAccountOverview, ExchangeProfitHistory, ExchangeProfitRange,
+};
+use uuid::Uuid;
+
+use crate::account_store::{self, ExchangeProvider, SavedExchangeAccount};
+use crate::gateway::public_market_gateway;
+use crate::session::AccountSession;
+use crate::session_store;
 use crate::ui::market::MarketPanel;
-use crate::ui::order::OrderPanel;
+use crate::ui::network::NetworkMonitor;
 use crate::ui::position::PositionPanel;
-use crate::ui::user::UserPanel;
+use crate::ui::strategy::StrategyPanel;
+use crate::ui::strategy_template::StrategyTemplatePanel;
 
 /// 未连接时使用的默认服务地址。
-const DEFAULT_BASE_URL: &str = "http://localhost:3000";
+pub(crate) const DEFAULT_BASE_URL: &str = "http://localhost:3000";
 
 /// 应用内可切换的功能页面。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
-    /// 用户信息管理。
-    Users,
-    /// 行情展示与维护。
+    /// 市场：现货、合约与美股代币。
     Market,
-    /// 仓位管理。
-    Position,
-    /// 委托单管理。
-    Orders,
+    /// 账户：账户管理与仓位管理。
+    Account,
+    /// 策略管理与策略模板。
+    Strategy,
 }
 
 impl Page {
-    const ALL: [Page; 4] = [Page::Users, Page::Market, Page::Position, Page::Orders];
+    const ALL: [Page; 3] = [Page::Market, Page::Account, Page::Strategy];
 
     fn index(self) -> usize {
         match self {
-            Self::Users => 0,
-            Self::Market => 1,
-            Self::Position => 2,
-            Self::Orders => 3,
+            Self::Market => 0,
+            Self::Account => 1,
+            Self::Strategy => 2,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Users => "用户管理",
-            Self::Market => "行情展示",
-            Self::Position => "仓位管理",
-            Self::Orders => "委托管理",
+            Self::Market => "市场",
+            Self::Account => "账户",
+            Self::Strategy => "策略管理",
         }
     }
 }
 
+/// 市场页内部的子模块标签。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarketTab {
+    /// 现货市场。
+    Spot,
+    /// 合约市场。
+    Futures,
+    /// 美股代币市场。
+    UsStockToken,
+}
+
+/// 账户页内部的子模块标签。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccountTab {
+    /// 账户信息与会话管理。
+    Management,
+    /// 仓位管理。
+    Positions,
+}
+
+/// 策略管理页内部的功能标签。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StrategyTab {
+    /// 策略配置列表与增删改。
+    Config,
+    /// 策略模板列表与增删改。
+    Templates,
+}
+
 /// 应用根视图，持有共享连接信息与各页面子视图。
 pub struct TradeApp {
-    page: Page,
-    base_url: Entity<InputState>,
-    token: Entity<InputState>,
-    email: Entity<InputState>,
-    password: Entity<InputState>,
-    gateway: Option<Arc<dyn Gateway>>,
-    connection_status: String,
-    connection_error: bool,
-    users: Entity<UserPanel>,
-    market: Entity<MarketPanel>,
-    positions: Entity<PositionPanel>,
-    orders: Entity<OrderPanel>,
+    pub(crate) page: Page,
+    pub(crate) base_url: Entity<InputState>,
+    pub(crate) token: Entity<InputState>,
+    pub(crate) email: Entity<InputState>,
+    pub(crate) password: Entity<InputState>,
+    pub(crate) session: AccountSession,
+    pub(crate) network: NetworkMonitor,
+    pub(crate) market: Entity<MarketPanel>,
+    pub(crate) futures_market: Entity<MarketPanel>,
+    pub(crate) us_stock_token_market: Entity<MarketPanel>,
+    pub(crate) positions: Entity<PositionPanel>,
+    pub(crate) strategies: Entity<StrategyPanel>,
+    pub(crate) strategy_templates: Entity<StrategyTemplatePanel>,
+    pub(crate) strategy_tab: StrategyTab,
+    pub(crate) market_tab: MarketTab,
+    pub(crate) account_tab: AccountTab,
+    pub(crate) exchange_accounts: Vec<SavedExchangeAccount>,
+    pub(crate) exchange_dialog: Option<ExchangeProvider>,
+    pub(crate) exchange_account_name: Entity<InputState>,
+    pub(crate) exchange_api_key: Entity<InputState>,
+    pub(crate) exchange_api_secret: Entity<InputState>,
+    pub(crate) exchange_passphrase: Entity<InputState>,
+    pub(crate) exchange_dialog_error: Option<String>,
+    pub(crate) selected_exchange_account: Option<Uuid>,
+    pub(crate) exchange_overviews: HashMap<Uuid, ExchangeAccountOverview>,
+    pub(crate) exchange_overview_errors: HashMap<Uuid, String>,
+    pub(crate) exchange_overview_loading: HashSet<Uuid>,
+    pub(crate) profit_history_range: ExchangeProfitRange,
+    pub(crate) profit_histories: HashMap<Uuid, ExchangeProfitHistory>,
+    pub(crate) profit_history_errors: HashMap<Uuid, String>,
+    pub(crate) profit_history_loading: HashSet<Uuid>,
+    pub(crate) today_profits: HashMap<Uuid, Decimal>,
+    pub(crate) profit_chart_plot: Rc<Cell<(f32, f32)>>,
+    pub(crate) profit_chart_hover: Option<usize>,
+    pub(crate) egress_ip: Option<String>,
+    pub(crate) egress_ip_loading: bool,
+    pub(crate) egress_ip_error: Option<String>,
+    pub(crate) egress_ip_generation: u64,
+    pub(crate) session_generation: u64,
 }
 
 impl TradeApp {
     /// 创建根视图及各功能面板子视图。
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let base_url = cx.new(|cx| InputState::new(window, cx).default_value(DEFAULT_BASE_URL));
+        // 隐藏 macOS 原生红黄绿按钮，三端统一使用应用内自绘窗口按钮。
+        #[cfg(target_os = "macos")]
+        window.set_native_titlebar_visibility(false);
+        let saved_session = session_store::load();
+        let initial_base_url = saved_session
+            .as_ref()
+            .map_or(DEFAULT_BASE_URL, |session| session.base_url.as_str())
+            .to_owned();
+        let base_url =
+            cx.new(|cx| InputState::new(window, cx).default_value(initial_base_url.as_str()));
         let token = cx.new(|cx| InputState::new(window, cx).placeholder("API / 会话 Token"));
         let email = cx.new(|cx| InputState::new(window, cx).placeholder("登录邮箱"));
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("登录密码"));
-        let users = cx.new(|cx| UserPanel::new(window, cx));
+        let exchange_account_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder("子账户名称"));
+        let exchange_api_key = cx.new(|cx| InputState::new(window, cx).placeholder("API Key"));
+        let exchange_api_secret = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("API Secret");
+            state.set_masked(true, window, cx);
+            state
+        });
+        let exchange_passphrase = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("Passphrase（OKX 需要）");
+            state.set_masked(true, window, cx);
+            state
+        });
+        let exchange_accounts = account_store::load();
         let market = cx.new(|cx| MarketPanel::new(window, cx));
+        let futures_market = cx.new(|cx| MarketPanel::new_binance_futures(window, cx));
+        let us_stock_token_market = cx.new(|cx| MarketPanel::new_okx_stock_token(window, cx));
         let positions = cx.new(|cx| PositionPanel::new(window, cx));
-        let orders = cx.new(|cx| OrderPanel::new(window, cx));
-        Self {
-            page: Page::Users,
+        let strategies = cx.new(|cx| StrategyPanel::new(window, cx));
+        let strategy_templates = cx.new(|cx| StrategyTemplatePanel::new(window, cx));
+        // 未登录时也用当前服务地址拉取公开行情与交易所网络延迟。
+        let public_gateway = public_market_gateway(&initial_base_url);
+        market.update(cx, |panel, cx| {
+            panel.set_exchange_gateway(public_gateway.clone(), cx);
+        });
+        futures_market.update(cx, |panel, cx| {
+            panel.set_exchange_gateway(public_gateway.clone(), cx);
+        });
+        us_stock_token_market.update(cx, |panel, cx| {
+            panel.set_exchange_gateway(public_gateway.clone(), cx);
+        });
+        let mut app = Self {
+            page: Page::Market,
             base_url,
             token,
             email,
             password,
-            gateway: None,
-            connection_status: "尚未连接服务".to_owned(),
-            connection_error: false,
-            users,
+            session: AccountSession::new(),
+            network: NetworkMonitor::new(),
             market,
+            futures_market,
+            us_stock_token_market,
             positions,
-            orders,
+            strategies,
+            strategy_templates,
+            strategy_tab: StrategyTab::Config,
+            market_tab: MarketTab::Spot,
+            account_tab: AccountTab::Management,
+            exchange_accounts,
+            exchange_dialog: None,
+            exchange_account_name,
+            exchange_api_key,
+            exchange_api_secret,
+            exchange_passphrase,
+            exchange_dialog_error: None,
+            selected_exchange_account: None,
+            exchange_overviews: HashMap::new(),
+            exchange_overview_errors: HashMap::new(),
+            exchange_overview_loading: HashSet::new(),
+            profit_history_range: ExchangeProfitRange::Day,
+            profit_histories: HashMap::new(),
+            profit_history_errors: HashMap::new(),
+            profit_history_loading: HashSet::new(),
+            today_profits: HashMap::new(),
+            profit_chart_plot: Rc::new(Cell::new((0.0, 0.0))),
+            profit_chart_hover: None,
+            egress_ip: None,
+            egress_ip_loading: false,
+            egress_ip_error: None,
+            egress_ip_generation: 0,
+            session_generation: 0,
+        };
+        app.set_network_gateway(public_gateway.clone(), cx);
+        if let Some(gateway) = public_gateway {
+            app.refresh_egress_ip(gateway, cx);
         }
+        if let Some(saved_session) = saved_session {
+            app.restore_saved_session(saved_session, cx);
+        }
+        app
     }
 
-    /// 使用输入的服务地址与 Token 建立共享网关连接。
-    fn connect(&mut self, cx: &mut Context<Self>) {
-        let base_url = self.base_url.read(cx).value().trim().to_owned();
-        let token = self.token.read(cx).value().trim().to_owned();
-        if token.is_empty() {
-            self.connection_status = "API Token 不能为空".to_owned();
-            self.connection_error = true;
-            cx.notify();
-            return;
+    /// 策略管理页标签按钮，选中项使用强调样式。
+    fn strategy_tab_button(
+        &self,
+        tab: StrategyTab,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let active = self.strategy_tab == tab;
+        let tab_key: usize = match tab {
+            StrategyTab::Config => 0,
+            StrategyTab::Templates => 1,
+        };
+        let mut button = Button::new(("strategy-tab", tab_key)).label(label);
+        if active {
+            button = button.secondary();
+        } else {
+            button = button.ghost();
         }
-
-        match HttpGateway::new(base_url, token) {
-            Ok(gateway) => self.activate_gateway(gateway, "已连接", cx),
-            Err(error) => {
-                self.connection_status = error.to_string();
-                self.connection_error = true;
+        button.on_click(
+            cx.listener(move |this, _: &ClickEvent, _: &mut Window, cx| {
+                this.strategy_tab = tab;
                 cx.notify();
-            }
-        }
+            }),
+        )
     }
 
-    /// 使用邮箱密码登录并把签发的会话令牌注入所有面板。
-    fn login(&mut self, cx: &mut Context<Self>) {
-        let base_url = self.base_url.read(cx).value().trim().to_owned();
-        let email = self.email.read(cx).value().trim().to_owned();
-        let password = self.password.read(cx).value().to_string();
-        if email.is_empty() || password.is_empty() {
-            self.connection_status = "邮箱和密码不能为空".to_owned();
-            self.connection_error = true;
-            cx.notify();
-            return;
-        }
-
-        let Ok(login_gateway) = HttpGateway::new(base_url.clone(), String::new()) else {
-            self.connection_status = "服务地址无效".to_owned();
-            self.connection_error = true;
-            cx.notify();
-            return;
+    /// 市场页子标签按钮。
+    fn market_tab_button(
+        &self,
+        tab: MarketTab,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let active = self.market_tab == tab;
+        let tab_key: usize = match tab {
+            MarketTab::Spot => 0,
+            MarketTab::Futures => 1,
+            MarketTab::UsStockToken => 2,
         };
-        let request = LoginRequest { email, password };
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { login_gateway.login(request) })
-                .await;
-            if let Some(this) = this.upgrade() {
-                this.update(cx, |app, cx| match result {
-                    Ok(response) => match HttpGateway::new(base_url, response.token) {
-                        Ok(gateway) => app.activate_gateway(gateway, "已登录", cx),
-                        Err(error) => {
-                            app.connection_status = error.to_string();
-                            app.connection_error = true;
-                            cx.notify();
-                        }
-                    },
-                    Err(error) => {
-                        app.connection_status = error.to_string();
-                        app.connection_error = true;
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
+        let mut button = Button::new(("market-tab", tab_key)).label(label);
+        if active {
+            button = button.secondary();
+        } else {
+            button = button.ghost();
+        }
+        button.on_click(
+            cx.listener(move |this, _: &ClickEvent, _: &mut Window, cx| {
+                this.market_tab = tab;
+                cx.notify();
+            }),
+        )
     }
 
-    /// 撤销当前会话令牌并清除各面板连接。
-    fn logout(&mut self, cx: &mut Context<Self>) {
-        let Some(gateway) = self.gateway.clone() else {
-            return;
+    /// 账户页子标签按钮。
+    fn account_tab_button(
+        &self,
+        tab: AccountTab,
+        label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let active = self.account_tab == tab;
+        let tab_key: usize = match tab {
+            AccountTab::Management => 0,
+            AccountTab::Positions => 1,
         };
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { gateway.logout() })
-                .await;
-            if let Some(this) = this.upgrade() {
-                this.update(cx, |app, cx| match result {
-                    Ok(()) => app.disconnect(cx),
-                    Err(error) => {
-                        app.connection_status = error.to_string();
-                        app.connection_error = true;
-                        cx.notify();
-                    }
-                });
-            }
-        })
-        .detach();
-    }
-
-    /// 激活网关并把同一连接注入全部功能面板。
-    fn activate_gateway(&mut self, gateway: HttpGateway, status: &str, cx: &mut Context<Self>) {
-        let gateway: Arc<dyn Gateway> = Arc::new(gateway);
-        self.gateway = Some(gateway.clone());
-        self.connection_status = status.to_owned();
-        self.connection_error = false;
-        self.users
-            .update(cx, |panel, cx| panel.set_gateway(Some(gateway.clone()), cx));
-        self.market
-            .update(cx, |panel, cx| panel.set_gateway(Some(gateway.clone()), cx));
-        self.positions
-            .update(cx, |panel, cx| panel.set_gateway(Some(gateway.clone()), cx));
-        self.orders
-            .update(cx, |panel, cx| panel.set_gateway(Some(gateway), cx));
-        cx.notify();
-    }
-
-    /// 断开连接并清空各面板数据。
-    fn disconnect(&mut self, cx: &mut Context<Self>) {
-        self.gateway = None;
-        self.connection_status = "尚未连接服务".to_owned();
-        self.connection_error = false;
-        self.users
-            .update(cx, |panel, cx| panel.set_gateway(None, cx));
-        self.market
-            .update(cx, |panel, cx| panel.set_gateway(None, cx));
-        self.positions
-            .update(cx, |panel, cx| panel.set_gateway(None, cx));
-        self.orders
-            .update(cx, |panel, cx| panel.set_gateway(None, cx));
-        cx.notify();
+        let mut button = Button::new(("account-tab", tab_key)).label(label);
+        if active {
+            button = button.secondary();
+        } else {
+            button = button.ghost();
+        }
+        button.on_click(
+            cx.listener(move |this, _: &ClickEvent, _: &mut Window, cx| {
+                this.account_tab = tab;
+                cx.notify();
+            }),
+        )
     }
 
     /// 构建单个导航按钮，选中项使用强调样式。
@@ -235,133 +330,230 @@ impl TradeApp {
             }),
         )
     }
-
-    /// 共享连接栏，支持 Token 直连或邮箱密码登录。
-    fn connection_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let status_color = if self.connection_error {
-            cx.theme().danger
-        } else {
-            cx.theme().muted_foreground
-        };
-        let connected = self.gateway.is_some();
-
-        v_flex()
-            .gap_2()
-            .px_4()
-            .py_3()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(200.))
-                            .child(Input::new(&self.base_url).small().aria_label("服务地址")),
-                    )
-                    .child(
-                        div()
-                            .w(px(190.))
-                            .child(Input::new(&self.token).small().aria_label("API Token")),
-                    )
-                    .child(
-                        Button::new("connect")
-                            .primary()
-                            .small()
-                            .label(if connected { "重新连接" } else { "连接" })
-                            .on_click(cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
-                                this.connect(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("logout")
-                            .small()
-                            .label("退出登录")
-                            .disabled(!connected)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
-                                this.logout(cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(status_color)
-                            .child(self.connection_status.clone()),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(190.))
-                            .child(Input::new(&self.email).small().aria_label("登录邮箱")),
-                    )
-                    .child(
-                        div()
-                            .w(px(160.))
-                            .child(Input::new(&self.password).small().aria_label("登录密码")),
-                    )
-                    .child(
-                        Button::new("login")
-                            .small()
-                            .label("登录")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
-                                this.login(cx);
-                            })),
-                    ),
-            )
-    }
 }
 
 impl Render for TradeApp {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let maximized = window.is_maximized();
         let current = self.page;
-        let users = self.users.clone();
         let market = self.market.clone();
+        let futures_market = self.futures_market.clone();
+        let us_stock_token_market = self.us_stock_token_market.clone();
         let positions = self.positions.clone();
-        let orders = self.orders.clone();
+        let strategies = self.strategies.clone();
+        let strategy_templates = self.strategy_templates.clone();
 
         let content: AnyElement = match current {
-            Page::Users => users.into_any_element(),
-            Page::Market => market.into_any_element(),
-            Page::Position => positions.into_any_element(),
-            Page::Orders => orders.into_any_element(),
+            Page::Market => {
+                let spot_tab = self.market_tab_button(MarketTab::Spot, "现货", cx);
+                let futures_tab = self.market_tab_button(MarketTab::Futures, "合约", cx);
+                let stock_tab = self.market_tab_button(MarketTab::UsStockToken, "美股代币", cx);
+                let active_panel: AnyElement = match self.market_tab {
+                    MarketTab::Spot => market.into_any_element(),
+                    MarketTab::Futures => futures_market.into_any_element(),
+                    MarketTab::UsStockToken => us_stock_token_market.into_any_element(),
+                };
+                v_flex()
+                    .size_full()
+                    .child(
+                        h_flex()
+                            .px_4()
+                            .pt_4()
+                            .gap_2()
+                            .items_center()
+                            .child(spot_tab)
+                            .child(futures_tab)
+                            .child(stock_tab),
+                    )
+                    .child(div().flex_1().min_h_0().child(active_panel))
+                    .into_any_element()
+            }
+            Page::Strategy => {
+                let config_tab = self.strategy_tab_button(StrategyTab::Config, "策略信息", cx);
+                let template_tab = self.strategy_tab_button(StrategyTab::Templates, "策略模板", cx);
+                let active_panel: AnyElement = match self.strategy_tab {
+                    StrategyTab::Config => strategies.into_any_element(),
+                    StrategyTab::Templates => strategy_templates.into_any_element(),
+                };
+                v_flex()
+                    .size_full()
+                    .child(
+                        h_flex()
+                            .px_4()
+                            .pt_4()
+                            .gap_2()
+                            .items_center()
+                            .child(config_tab)
+                            .child(template_tab),
+                    )
+                    .child(div().flex_1().min_h_0().child(active_panel))
+                    .into_any_element()
+            }
+            Page::Account => {
+                let management_tab =
+                    self.account_tab_button(AccountTab::Management, "账户管理", cx);
+                let position_tab = self.account_tab_button(AccountTab::Positions, "仓位管理", cx);
+                let active_panel: AnyElement = match self.account_tab {
+                    AccountTab::Management => self.account_view(cx).into_any_element(),
+                    AccountTab::Positions => positions.into_any_element(),
+                };
+                v_flex()
+                    .size_full()
+                    .child(
+                        h_flex()
+                            .px_4()
+                            .pt_4()
+                            .gap_2()
+                            .items_center()
+                            .child(management_tab)
+                            .child(position_tab),
+                    )
+                    .child(div().flex_1().min_h_0().child(active_panel))
+                    .into_any_element()
+            }
         };
 
-        h_flex()
+        let show_login_dialog = current == Page::Account && self.session.dialog_visible();
+
+        let mut root = v_flex()
+            .relative()
             .size_full()
             .child(
-                v_flex()
-                    .id("sidebar")
-                    .w(px(200.))
-                    .h_full()
-                    .p_3()
-                    .gap_2()
-                    .border_r_1()
-                    .border_color(cx.theme().border)
-                    .child(div().text_lg().child("Tradex"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("功能模块"),
-                    )
-                    .children(
-                        Page::ALL
-                            .into_iter()
-                            .map(|page| Self::nav_button(page, current, cx)),
-                    ),
+                TitleBar::new().window_controls(false).pl(px(12.)).child(
+                    h_flex()
+                        .flex_1()
+                        .justify_between()
+                        .items_center()
+                        .child(div().text_sm().child("Tradex"))
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new("window-minimize")
+                                        .ghost()
+                                        .xsmall()
+                                        .w(px(36.))
+                                        .window_control_area(WindowControlArea::Min)
+                                        .label("—")
+                                        .on_click(
+                                            |_: &ClickEvent, window: &mut Window, _: &mut App| {
+                                                window.minimize_window();
+                                            },
+                                        ),
+                                )
+                                .child(
+                                    Button::new("window-maximize")
+                                        .ghost()
+                                        .xsmall()
+                                        .w(px(36.))
+                                        .window_control_area(WindowControlArea::Max)
+                                        .label(if maximized { "❐" } else { "□" })
+                                        .on_click(
+                                            |_: &ClickEvent, window: &mut Window, _: &mut App| {
+                                                window.zoom_window();
+                                            },
+                                        ),
+                                )
+                                .child(
+                                    Button::new("window-close")
+                                        .ghost()
+                                        .xsmall()
+                                        .w(px(36.))
+                                        .window_control_area(WindowControlArea::Close)
+                                        .label("✕")
+                                        .on_click(
+                                            |_: &ClickEvent, window: &mut Window, _: &mut App| {
+                                                window.remove_window();
+                                            },
+                                        ),
+                                ),
+                        ),
+                ),
             )
             .child(
-                v_flex()
+                h_flex()
                     .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(self.connection_bar(cx))
-                    .child(div().flex_1().min_h_0().child(content)),
-            )
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        v_flex()
+                            .id("sidebar")
+                            .w(px(200.))
+                            .h_full()
+                            .p_3()
+                            .gap_2()
+                            .border_r_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                h_flex()
+                                    .id("account-entry")
+                                    .gap_2()
+                                    .items_center()
+                                    .p_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(if current == Page::Account {
+                                        cx.theme().border
+                                    } else {
+                                        transparent_black()
+                                    })
+                                    .on_click(cx.listener(
+                                        |this, _: &ClickEvent, _: &mut Window, cx| {
+                                            this.page = Page::Account;
+                                            this.account_tab = AccountTab::Management;
+                                            if !this.session.is_connected() {
+                                                this.session.open_login_dialog();
+                                            }
+                                            cx.notify();
+                                        },
+                                    ))
+                                    .child(self.account_avatar(36.))
+                                    .child(
+                                        v_flex()
+                                            .min_w_0()
+                                            .child(div().text_sm().child(self.account_summary().0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("账户管理"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("功能模块"),
+                            )
+                            .children(
+                                Page::ALL
+                                    .into_iter()
+                                    .map(|page| Self::nav_button(page, current, cx)),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(div().flex_1().min_h_0().child(content)),
+                    ),
+            );
+        if let Some(popup) = self.network_popup(cx) {
+            root = root.child(popup);
+        }
+        root = root.child(self.network_button(cx));
+        if show_login_dialog && self.exchange_dialog.is_none() {
+            root = root.child(self.login_dialog(cx));
+        }
+        if current == Page::Account
+            && self.account_tab == AccountTab::Management
+            && self.exchange_dialog.is_some()
+        {
+            root = root.child(self.exchange_login_dialog(cx));
+        }
+        root
     }
 }

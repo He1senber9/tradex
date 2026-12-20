@@ -12,7 +12,14 @@ use uuid::Uuid;
 
 use crate::{
     error::{AppError, ValidationIssue},
-    http::error::{HttpError, from_json_rejection, from_query_rejection},
+    http::{
+        auth::AuthPrincipal,
+        error::{HttpError, from_json_rejection, from_query_rejection},
+        error_responses::{
+            AuthFailed, InternalFailure, InvalidOrderId, InvalidQueryParams, InvalidRequestBody,
+            InvalidStatusTransition, OrderNotFound, OwnerNotFound,
+        },
+    },
     i18n::Locale,
     models::order::{
         CreateOrderRequest, ListOrdersQuery, OrderPage, OrderResponse, UpdateOrderRequest,
@@ -34,17 +41,21 @@ use crate::{
     params(ListOrdersQuery),
     responses(
         (status = 200, description = "委托单分页列表", body = OrderPage),
-        (status = 401, description = "认证失败", body = crate::http::error::ErrorBody),
-        (status = 422, description = "查询参数无效", body = crate::http::error::ErrorBody),
-        (status = 500, description = "服务器内部错误", body = crate::http::error::ErrorBody)
+        AuthFailed,
+        InvalidQueryParams,
+        InternalFailure
     )
 )]
 pub(crate) async fn list_orders(
     State(state): State<AppState>,
     Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
     query: Result<Query<ListOrdersQuery>, QueryRejection>,
 ) -> Result<Json<OrderPage>, HttpError> {
-    let Query(query) = query.map_err(|rejection| from_query_rejection(rejection, locale))?;
+    let Query(mut query) = query.map_err(|rejection| from_query_rejection(rejection, locale))?;
+    if let Some(user_id) = principal.user_id() {
+        query.user_id = Some(user_id);
+    }
     state
         .order_service
         .list(query)
@@ -68,18 +79,22 @@ pub(crate) async fn list_orders(
     request_body = CreateOrderRequest,
     responses(
         (status = 201, description = "委托单创建成功", body = OrderResponse),
-        (status = 401, description = "认证失败", body = crate::http::error::ErrorBody),
-        (status = 404, description = "所属用户不存在", body = crate::http::error::ErrorBody),
-        (status = 422, description = "请求字段无效", body = crate::http::error::ErrorBody),
-        (status = 500, description = "服务器内部错误", body = crate::http::error::ErrorBody)
+        AuthFailed,
+        OwnerNotFound,
+        InvalidRequestBody,
+        InternalFailure
     )
 )]
 pub(crate) async fn create_order(
     State(state): State<AppState>,
     Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
     payload: Result<Json<CreateOrderRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<OrderResponse>), HttpError> {
     let Json(request) = payload.map_err(|rejection| from_json_rejection(rejection, locale))?;
+    principal
+        .require_self_or_service(request.user_id)
+        .map_err(|error| HttpError::new(error, locale))?;
     let order = state
         .order_service
         .create(request)
@@ -102,23 +117,27 @@ pub(crate) async fn create_order(
     params(("id" = String, Path, description = "委托单 UUID")),
     responses(
         (status = 200, description = "委托单详情", body = OrderResponse),
-        (status = 401, description = "认证失败", body = crate::http::error::ErrorBody),
-        (status = 404, description = "委托单不存在", body = crate::http::error::ErrorBody),
-        (status = 422, description = "委托单 ID 格式无效", body = crate::http::error::ErrorBody)
+        AuthFailed,
+        OrderNotFound,
+        InvalidOrderId
     )
 )]
 pub(crate) async fn get_order(
     State(state): State<AppState>,
     Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(raw_id): Path<String>,
 ) -> Result<Json<OrderResponse>, HttpError> {
     let id = parse_order_id(&raw_id).map_err(|error| HttpError::new(error, locale))?;
-    state
+    let order = state
         .order_service
         .get(id)
         .await
-        .map(Json)
-        .map_err(|error| HttpError::new(error, locale))
+        .map_err(|error| HttpError::new(error, locale))?;
+    principal
+        .require_self_or_service(order.user_id)
+        .map_err(|error| HttpError::new(error, locale))?;
+    Ok(Json(order))
 }
 
 /// 处理 `PATCH /api/v1/orders/{id}`。
@@ -136,18 +155,27 @@ pub(crate) async fn get_order(
     request_body = UpdateOrderRequest,
     responses(
         (status = 200, description = "委托单更新成功", body = OrderResponse),
-        (status = 401, description = "认证失败", body = crate::http::error::ErrorBody),
-        (status = 404, description = "委托单不存在", body = crate::http::error::ErrorBody),
-        (status = 422, description = "状态变更无效", body = crate::http::error::ErrorBody)
+        AuthFailed,
+        OrderNotFound,
+        InvalidStatusTransition
     )
 )]
 pub(crate) async fn update_order(
     State(state): State<AppState>,
     Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(raw_id): Path<String>,
     payload: Result<Json<UpdateOrderRequest>, JsonRejection>,
 ) -> Result<Json<OrderResponse>, HttpError> {
     let id = parse_order_id(&raw_id).map_err(|error| HttpError::new(error, locale))?;
+    let existing = state
+        .order_service
+        .get(id)
+        .await
+        .map_err(|error| HttpError::new(error, locale))?;
+    principal
+        .require_self_or_service(existing.user_id)
+        .map_err(|error| HttpError::new(error, locale))?;
     let Json(request) = payload.map_err(|rejection| from_json_rejection(rejection, locale))?;
     state
         .order_service
@@ -171,17 +199,26 @@ pub(crate) async fn update_order(
     params(("id" = String, Path, description = "委托单 UUID")),
     responses(
         (status = 204, description = "委托单删除成功"),
-        (status = 401, description = "认证失败", body = crate::http::error::ErrorBody),
-        (status = 404, description = "委托单不存在", body = crate::http::error::ErrorBody),
-        (status = 422, description = "委托单 ID 格式无效", body = crate::http::error::ErrorBody)
+        AuthFailed,
+        OrderNotFound,
+        InvalidOrderId
     )
 )]
 pub(crate) async fn delete_order(
     State(state): State<AppState>,
     Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(raw_id): Path<String>,
 ) -> Result<StatusCode, HttpError> {
     let id = parse_order_id(&raw_id).map_err(|error| HttpError::new(error, locale))?;
+    let existing = state
+        .order_service
+        .get(id)
+        .await
+        .map_err(|error| HttpError::new(error, locale))?;
+    principal
+        .require_self_or_service(existing.user_id)
+        .map_err(|error| HttpError::new(error, locale))?;
     state
         .order_service
         .delete(id)

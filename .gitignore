@@ -4,3 +4,12 @@
 .vscode/
 .DS_Store
 *.log
+
+# 本地运行脚本产生的日志与 PID
+logs/
+
+# 本地应用配置（包含数据库连接和 API Token）
+config.yml
+
+# IDE 本地状态
+.openidea/

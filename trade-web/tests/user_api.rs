@@ -19,20 +19,27 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use trade_web::{
     app,
+    error::AppError,
     health::ReadinessCheck,
     i18n::Locale,
     models::{
         auth::UserSession,
-        market::MarketQuote,
+        market::{ExchangeTicker, MarketQuote},
         order::{Order, OrderStatus},
         position::Position,
+        strategy::Strategy,
+        strategy_template::StrategyTemplate,
         user::User,
     },
     repository::{
-        MarketQuoteRepository, OrderRepository, PositionRepository, RepositoryError, UserRepository,
+        MarketQuoteRepository, OrderRepository, PositionRepository, RepositoryError,
+        StrategyRepository, StrategyTemplateRepository, UserRepository,
     },
-    services::{AuthService, MarketQuoteService, OrderService, PositionService, UserService},
-    state::{AppSettings, AppState},
+    services::{
+        AuthService, BacktestService, ExchangeMarketSource, ExchangeService, MarketQuoteService,
+        OrderService, PositionService, StrategyService, StrategyTemplateService, UserService,
+    },
+    state::{AppServices, AppSettings, AppState},
 };
 use uuid::Uuid;
 
@@ -402,6 +409,144 @@ fn stub_services(
     )
 }
 
+/// 返回固定行情快照的数据源，避免测试访问外部网络。
+struct StubExchangeSource;
+
+impl ExchangeMarketSource for StubExchangeSource {
+    fn ticker(
+        &self,
+        _exchange: trade_core::models::market::ExchangeMarket,
+        symbol: String,
+    ) -> BoxFuture<'_, Result<ExchangeTicker, AppError>> {
+        Box::pin(async move {
+            Ok(ExchangeTicker {
+                exchange: "binance".to_owned(),
+                symbol,
+                price: rust_decimal::Decimal::new(4431099, 2),
+                change_percent: rust_decimal::Decimal::new(-2752, 3),
+                updated_at: Utc::now(),
+            })
+        })
+    }
+
+    fn klines(
+        &self,
+        _exchange: trade_core::models::market::ExchangeMarket,
+        _symbol: String,
+        _interval: trade_core::models::market::KlineInterval,
+        _limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<trade_core::models::market::ExchangeKline>, AppError>> {
+        Box::pin(async move { Ok(Vec::new()) })
+    }
+
+    fn depth(
+        &self,
+        _exchange: trade_core::models::market::ExchangeMarket,
+        symbol: String,
+        _limit: u32,
+    ) -> BoxFuture<'_, Result<trade_core::models::market::ExchangeOrderBook, AppError>> {
+        Box::pin(async move {
+            Ok(trade_core::models::market::ExchangeOrderBook {
+                exchange: "binance".to_owned(),
+                symbol,
+                last_update_id: 1,
+                bids: Vec::new(),
+                asks: Vec::new(),
+                updated_at: Utc::now(),
+            })
+        })
+    }
+}
+
+/// 始终返回空的策略仓储，用于非策略测试。
+struct EmptyStrategyRepository;
+
+impl StrategyRepository for EmptyStrategyRepository {
+    fn list(
+        &self,
+        _limit: i64,
+        _offset: i64,
+    ) -> BoxFuture<'_, Result<(Vec<Strategy>, i64), RepositoryError>> {
+        Box::pin(async { Ok((Vec::new(), 0)) })
+    }
+
+    fn find_by_id(&self, _id: Uuid) -> BoxFuture<'_, Result<Option<Strategy>, RepositoryError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn create(&self, _strategy: Strategy) -> BoxFuture<'_, Result<Strategy, RepositoryError>> {
+        Box::pin(async { Err(RepositoryError::Conflict) })
+    }
+
+    fn update(
+        &self,
+        _id: Uuid,
+        _name: Option<String>,
+        _strategy_type: Option<String>,
+        _symbol: Option<String>,
+        _parameters: Option<Value>,
+    ) -> BoxFuture<'_, Result<Option<Strategy>, RepositoryError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn delete(&self, _id: Uuid) -> BoxFuture<'_, Result<bool, RepositoryError>> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+fn stub_strategy_service() -> StrategyService {
+    StrategyService::new(Arc::new(EmptyStrategyRepository))
+}
+
+struct EmptyStrategyTemplateRepository;
+
+impl StrategyTemplateRepository for EmptyStrategyTemplateRepository {
+    fn list(
+        &self,
+        _limit: i64,
+        _offset: i64,
+    ) -> BoxFuture<'_, Result<(Vec<StrategyTemplate>, i64), RepositoryError>> {
+        Box::pin(async { Ok((Vec::new(), 0)) })
+    }
+
+    fn find_by_id(
+        &self,
+        _id: Uuid,
+    ) -> BoxFuture<'_, Result<Option<StrategyTemplate>, RepositoryError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn create(
+        &self,
+        _template: StrategyTemplate,
+    ) -> BoxFuture<'_, Result<StrategyTemplate, RepositoryError>> {
+        Box::pin(async { Err(RepositoryError::Conflict) })
+    }
+
+    fn update(
+        &self,
+        _id: Uuid,
+        _name: Option<String>,
+        _strategy_type: Option<String>,
+        _default_parameters: Option<String>,
+    ) -> BoxFuture<'_, Result<Option<StrategyTemplate>, RepositoryError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn delete(&self, _id: Uuid) -> BoxFuture<'_, Result<bool, RepositoryError>> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+fn stub_strategy_template_service() -> StrategyTemplateService {
+    StrategyTemplateService::new(Arc::new(EmptyStrategyTemplateRepository))
+}
+
+/// 创建使用固定交易所数据源的服务。
+fn stub_exchange_service() -> ExchangeService {
+    ExchangeService::new(Arc::new(StubExchangeSource))
+}
+
 /// 为每个测试创建独立的内存仓储和完整应用路由。
 fn test_app() -> Router {
     test_app_with_settings(AppSettings::new(API_TOKEN))
@@ -413,12 +558,21 @@ fn test_app_with_settings(settings: AppSettings) -> Router {
     let service = UserService::new(repository.clone());
     let auth_service = AuthService::new(repository.clone());
     let (market_service, position_service, order_service) = stub_services(repository);
+    let exchange = stub_exchange_service();
+    let strategy = stub_strategy_service();
+    let backtest = BacktestService::stub(exchange.clone(), strategy.clone());
     app(AppState::new(
-        service,
-        auth_service,
-        market_service,
-        position_service,
-        order_service,
+        AppServices {
+            user: service,
+            auth: auth_service,
+            market: market_service,
+            exchange,
+            position: position_service,
+            order: order_service,
+            strategy,
+            strategy_template: stub_strategy_template_service(),
+            backtest,
+        },
         Arc::new(ReadyCheck),
         settings,
     ))
@@ -892,12 +1046,21 @@ async fn reports_database_readiness_failure() {
     let service = UserService::new(repository.clone());
     let auth_service = AuthService::new(repository.clone());
     let (market_service, position_service, order_service) = stub_services(repository);
+    let exchange = stub_exchange_service();
+    let strategy = stub_strategy_service();
+    let backtest = BacktestService::stub(exchange.clone(), strategy.clone());
     let app = app(AppState::new(
-        service,
-        auth_service,
-        market_service,
-        position_service,
-        order_service,
+        AppServices {
+            user: service,
+            auth: auth_service,
+            market: market_service,
+            exchange,
+            position: position_service,
+            order: order_service,
+            strategy,
+            strategy_template: stub_strategy_template_service(),
+            backtest,
+        },
         Arc::new(NotReadyCheck),
         AppSettings::new(API_TOKEN),
     ));
@@ -944,8 +1107,13 @@ async fn logs_in_with_password_and_revokes_session_token() {
     let token = login["token"].as_str().expect("token should be returned");
     assert_eq!(token.len(), 64);
 
-    let (status, _) = call(&app, Method::GET, "/api/v1/users", Some(token), None).await;
+    let (status, me) = call(&app, Method::GET, "/api/v1/auth/me", Some(token), None).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(me["email"], "alice@example.com");
+
+    let (status, forbidden) = call(&app, Method::GET, "/api/v1/users", Some(token), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(forbidden["code"], "FORBIDDEN");
 
     let (status, invalid) = call(
         &app,

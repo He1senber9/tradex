@@ -11,7 +11,10 @@ use axum::http::HeaderValue;
 use crate::{
     health::ReadinessCheck,
     i18n::Locale,
-    services::{AuthService, MarketQuoteService, OrderService, PositionService, UserService},
+    services::{
+        AuthService, BacktestService, ExchangeService, MarketQuoteService, OrderService,
+        PositionService, StrategyService, StrategyTemplateService, UserService,
+    },
 };
 
 #[derive(Debug, Clone)]
@@ -77,6 +80,31 @@ impl AppSettings {
 }
 
 #[derive(Clone)]
+/// 由启动装配层构建的全部业务服务。
+///
+/// 集中传递业务依赖，避免 [`AppState::new`] 的位置参数随服务数量增长而失控。
+pub struct AppServices {
+    /// 用户领域业务服务。
+    pub user: UserService,
+    /// 认证与会话业务服务。
+    pub auth: AuthService,
+    /// 行情报价业务服务。
+    pub market: MarketQuoteService,
+    /// 外部交易所行情代理服务。
+    pub exchange: ExchangeService,
+    /// 持仓业务服务。
+    pub position: PositionService,
+    /// 委托单业务服务。
+    pub order: OrderService,
+    /// 策略配置业务服务。
+    pub strategy: StrategyService,
+    /// 策略模板业务服务。
+    pub strategy_template: StrategyTemplateService,
+    /// 策略回测业务服务。
+    pub backtest: BacktestService,
+}
+
+#[derive(Clone)]
 /// Axum handler 可访问的共享应用状态。
 pub struct AppState {
     /// 用户领域业务服务；HTTP handler 通过该字段调用业务能力。
@@ -85,10 +113,18 @@ pub struct AppState {
     pub auth_service: AuthService,
     /// 行情报价业务服务。
     pub market_service: MarketQuoteService,
+    /// 外部交易所行情代理服务。
+    pub exchange_service: ExchangeService,
     /// 持仓业务服务。
     pub position_service: PositionService,
     /// 委托单业务服务。
     pub order_service: OrderService,
+    /// 策略配置业务服务。
+    pub strategy_service: StrategyService,
+    /// 策略模板业务服务。
+    pub strategy_template_service: StrategyTemplateService,
+    /// 策略回测业务服务。
+    pub backtest_service: BacktestService,
     /// 数据库等外部依赖的就绪检查器。
     readiness: Arc<dyn ReadinessCheck>,
     /// HTTP 设置对 handler 不直接开放，由路由和中间件在 crate 内读取。
@@ -103,11 +139,7 @@ impl AppState {
     /// 当 Token 集合为空或任一 Token 少于 32 字符时 panic。该检查用于阻止
     /// 程序化调用方绕过 `Config::from_env` 后使用明显不安全的 Token 启动服务。
     pub fn new(
-        user_service: UserService,
-        auth_service: AuthService,
-        market_service: MarketQuoteService,
-        position_service: PositionService,
-        order_service: OrderService,
+        services: AppServices,
         readiness: Arc<dyn ReadinessCheck>,
         settings: AppSettings,
     ) -> Self {
@@ -117,11 +149,15 @@ impl AppState {
             "API tokens must be non-empty and contain at least 32 characters"
         );
         Self {
-            user_service,
-            auth_service,
-            market_service,
-            position_service,
-            order_service,
+            user_service: services.user,
+            auth_service: services.auth,
+            market_service: services.market,
+            exchange_service: services.exchange,
+            position_service: services.position,
+            order_service: services.order,
+            strategy_service: services.strategy,
+            strategy_template_service: services.strategy_template,
+            backtest_service: services.backtest,
             readiness,
             settings,
         }

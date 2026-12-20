@@ -1,4 +1,4 @@
-//! 持仓管理面板。
+//! 本地持仓列表面板。
 //!
 //! 展示分页持仓列表，支持新建、编辑数量和成本价、软删除持仓。所有网络调用均
 //! 通过 [`Context::spawn`] 在后台执行器中运行。
@@ -8,8 +8,8 @@ use std::{str::FromStr, sync::Arc};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::table::{Column, DataTable, TableDelegate, TableState};
-use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::table::{Column, TableDelegate, TableState};
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use rust_decimal::Decimal;
 use uuid::Uuid;
@@ -18,14 +18,15 @@ use trade_core::models::position::{
     CreatePositionRequest, PositionResponse, UpdatePositionRequest,
 };
 
-use crate::gateway::Gateway;
+use crate::gateway::PositionGateway;
 use crate::ui::PanelStatus;
+use crate::ui::table::{paginated_table, pagination_controls};
 
 const PAGE_SIZE: u32 = 10;
 
 struct PositionRows {
     rows: Vec<PositionResponse>,
-    owner: WeakEntity<PositionPanel>,
+    owner: WeakEntity<LocalPositionPanel>,
 }
 
 impl TableDelegate for PositionRows {
@@ -120,18 +121,21 @@ impl TableDelegate for PositionRows {
                 )
                 .into_any_element();
         }
-        div().into_any_element()
+        self.cell_label(row, col, cx).map_or_else(
+            || div().into_any_element(),
+            |label| div().child(label).into_any_element(),
+        )
     }
 }
 
-/// 持仓管理视图。
-pub struct PositionPanel {
+/// 本地持仓管理视图。
+pub(crate) struct LocalPositionPanel {
     user_id: Entity<InputState>,
     symbol: Entity<InputState>,
     quantity: Entity<InputState>,
     avg_cost: Entity<InputState>,
     filter_user_id: Entity<InputState>,
-    gateway: Option<Arc<dyn Gateway>>,
+    gateway: Option<Arc<dyn PositionGateway>>,
     table: Entity<TableState<PositionRows>>,
     page: u32,
     total: i64,
@@ -140,9 +144,9 @@ pub struct PositionPanel {
     status: PanelStatus,
 }
 
-impl PositionPanel {
+impl LocalPositionPanel {
     /// 创建持仓面板及输入框、表格实体。
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let user_id = cx.new(|cx| InputState::new(window, cx).placeholder("用户 UUID"));
         let symbol = cx.new(|cx| InputState::new(window, cx).placeholder("代码，如 AAPL"));
         let quantity = cx.new(|cx| InputState::new(window, cx).placeholder("数量"));
@@ -175,7 +179,11 @@ impl PositionPanel {
     }
 
     /// 接收根视图建立或清除的网关连接。
-    pub fn set_gateway(&mut self, gateway: Option<Arc<dyn Gateway>>, cx: &mut Context<Self>) {
+    pub(crate) fn set_gateway(
+        &mut self,
+        gateway: Option<Arc<dyn PositionGateway>>,
+        cx: &mut Context<Self>,
+    ) {
         self.gateway = gateway;
         self.page = 1;
         self.total = 0;
@@ -473,42 +481,26 @@ impl PositionPanel {
     }
 
     fn pagination_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_prev = self.page > 1;
-        let has_next = i64::from(self.page) * i64::from(PAGE_SIZE) < self.total;
-
-        h_flex()
-            .gap_2()
-            .child(
-                Button::new("position-prev")
-                    .small()
-                    .label("上一页")
-                    .disabled(!has_prev)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
-                        if this.page > 1 {
-                            let page = this.page - 1;
-                            this.load_page(page, cx);
-                        }
-                    })),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .child(format!("第 {} 页 · 共 {} 条", self.page, self.total)),
-            )
-            .child(
-                Button::new("position-next")
-                    .small()
-                    .label("下一页")
-                    .disabled(!has_next)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
-                        let page = this.page + 1;
-                        this.load_page(page, cx);
-                    })),
-            )
+        pagination_controls(
+            "position",
+            self.page,
+            self.total,
+            PAGE_SIZE,
+            cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
+                if this.page > 1 {
+                    let page = this.page - 1;
+                    this.load_page(page, cx);
+                }
+            }),
+            cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
+                let page = this.page + 1;
+                this.load_page(page, cx);
+            }),
+        )
     }
 }
 
-impl Render for PositionPanel {
+impl Render for LocalPositionPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let connected = self.gateway.is_some();
         let status = self.status.text();
@@ -516,19 +508,19 @@ impl Render for PositionPanel {
 
         let mut root = v_flex()
             .size_full()
-            .p_4()
+            .px_4()
+            .pt_2()
+            .pb_4()
             .gap_3()
             .child(self.filter_bar(cx))
             .child(self.form_bar(cx));
         if connected {
-            root = root
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .child(DataTable::new(&self.table).stripe(true)),
-                )
-                .child(self.pagination_bar(cx));
+            let border = cx.theme().border;
+            root = root.child(paginated_table(
+                &self.table,
+                self.pagination_bar(cx),
+                border,
+            ));
         } else {
             root = root.child(
                 div()

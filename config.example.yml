@@ -1,0 +1,56 @@
+# trade-web 运行配置示例。
+# 复制为 config.yml 后按需修改；config.yml 已被 .gitignore 忽略。
+# 所有配置项均可被同名环境变量覆盖（例如 DATABASE_URL、API_TOKEN、LOG_FORMAT）。
+
+server:
+  # HTTP 监听地址。
+  bind_address: "0.0.0.0:3000"
+  # 单请求超时时间（秒）。
+  request_timeout_seconds: 30
+  # 单请求体最大字节数，默认 64 KiB。
+  request_body_limit_bytes: 65536
+  # 跨域来源白名单；为空表示不启用浏览器跨域访问。
+  cors_allowed_origins:
+    - "http://localhost:5173"
+  # 请求未提供可匹配的 Accept-Language 时的默认语言：zh-CN 或 en-US。
+  default_locale: "zh-CN"
+
+database:
+  # PostgreSQL 连接必须以数据库迁移权限账户运行。
+  url: "postgres://tradex:tradex_local_password@127.0.0.1:5432/tradex"
+  # 连接池上限；必须大于 0。
+  max_connections: 10
+
+auth:
+  # 至少 32 个字符的随机 Token，可用 `openssl rand -hex 32` 生成。
+  api_token: "replace-with-at-least-32-random-characters"
+  # 灰度轮换时启用，优先级高于 api_token。
+  # api_tokens:
+  #   - "new-token-with-at-least-32-characters"
+  #   - "old-token-with-at-least-32-characters"
+
+logging:
+  # 日志目录；文件名会自动插入日期（如 logs/trade-web_2026-12-18.log）。
+  dir: "logs"
+  file_name: "trade-web.log"
+  # 单个日志文件大小上限（MiB），超过后滚动。
+  max_size_mb: 10
+  # 最多保留的日志文件数量。
+  max_files: 7
+  # pretty（文本）或 json（结构化）。
+  format: "pretty"
+  # 日志过滤表达式，语法与 RUST_LOG 相同。
+  filter: "trade_web=info,tower_http=debug"
+
+market:
+  # 币安公开行情接口基址，行情页默认展示 BTC/USDT 实时报价时使用；
+  # 可用 MARKET_BINANCE_BASE_URL 覆盖。主域名 api.binance.com 在部分网络
+  # 不可达，因此默认使用官方公开行情域名 data-api.binance.vision。
+  binance_base_url: "https://data-api.binance.vision"
+  # 币安 USDⓈ-M 合约账户接口基址，用于仓位管理页查询账户仓位；
+  # 可用 MARKET_BINANCE_FUTURES_BASE_URL 覆盖。
+  binance_futures_base_url: "https://fapi.binance.com"
+
+# 可选：外部交易所请求代理（币安合约 / OKX 私有接口等）。
+# market:
+#   proxy_url: "http://127.0.0.1:7897"

@@ -1,6 +1,9 @@
 //! `/api/v1` 认证路由。
 
-use axum::{Router, routing::post};
+use axum::{
+    Router,
+    routing::{get, post},
+};
 
 use crate::{http::handlers::auth_handler, state::AppState};
 
@@ -13,5 +16,7 @@ pub(crate) fn router() -> Router<AppState> {
 
 /// 构建需要 Bearer 认证的认证路由树。
 pub(crate) fn protected_router() -> Router<AppState> {
-    Router::new().route("/auth/logout", post(auth_handler::logout))
+    Router::new()
+        .route("/auth/logout", post(auth_handler::logout))
+        .route("/auth/me", get(auth_handler::current_user))
 }

@@ -3,10 +3,14 @@
 //! 视图只负责渲染与交互，不直接访问 HTTP；数据通过 [`crate::gateway::Gateway`]
 //! 抽象获取。连接由根视图统一建立，再注入到各个功能面板。
 
+pub mod account;
+pub mod exchange_accounts;
 pub mod market;
-pub mod order;
+pub mod network;
 pub mod position;
-pub mod user;
+pub mod strategy;
+pub mod strategy_template;
+pub(crate) mod table;
 
 /// 面板共享的连接或操作状态。
 #[derive(Debug, Clone, PartialEq, Eq)]

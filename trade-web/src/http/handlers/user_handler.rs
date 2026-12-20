@@ -15,7 +15,14 @@ use uuid::Uuid;
 
 use crate::{
     error::{AppError, ValidationIssue},
-    http::error::{HttpError, from_json_rejection, from_query_rejection},
+    http::{
+        auth::AuthPrincipal,
+        error::{HttpError, from_json_rejection, from_query_rejection},
+        error_responses::{
+            AuthFailed, EmailExists, InternalFailure, InvalidQueryParams, InvalidRequestBody,
+            InvalidUserId, UserNotFound,
+        },
+    },
     i18n::Locale,
     models::user::{CreateUserRequest, ListUsersQuery, UpdateUserRequest, UserPage, UserResponse},
     state::AppState,
@@ -38,16 +45,20 @@ use crate::{
     params(ListUsersQuery),
     responses(
         (status = 200, description = "用户分页列表", body = UserPage),
-        (status = 401, description = "认证失败", body = crate::http::error::ErrorBody),
-        (status = 422, description = "查询参数无效", body = crate::http::error::ErrorBody),
-        (status = 500, description = "服务器内部错误", body = crate::http::error::ErrorBody)
+        AuthFailed,
+        InvalidQueryParams,
+        InternalFailure
     )
 )]
 pub(crate) async fn list_users(
     State(state): State<AppState>,
     Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
     query: Result<Query<ListUsersQuery>, QueryRejection>,
 ) -> Result<Json<UserPage>, HttpError> {
+    principal
+        .require_service()
+        .map_err(|error| HttpError::new(error, locale))?;
     // Axum 默认拒绝会产生纯文本响应，这里转换为项目统一的 JSON 错误格式。
     let Query(query) = query.map_err(|rejection| from_query_rejection(rejection, locale))?;
     // 响应 DTO 已在 service 层生成，handler 不做数据库字段映射。
@@ -76,17 +87,21 @@ pub(crate) async fn list_users(
     request_body = CreateUserRequest,
     responses(
         (status = 201, description = "用户创建成功", body = UserResponse),
-        (status = 401, description = "认证失败", body = crate::http::error::ErrorBody),
-        (status = 409, description = "邮箱已存在", body = crate::http::error::ErrorBody),
-        (status = 422, description = "请求字段无效", body = crate::http::error::ErrorBody),
-        (status = 500, description = "服务器内部错误", body = crate::http::error::ErrorBody)
+        AuthFailed,
+        EmailExists,
+        InvalidRequestBody,
+        InternalFailure
     )
 )]
 pub(crate) async fn create_user(
     State(state): State<AppState>,
     Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
     payload: Result<Json<CreateUserRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<UserResponse>), HttpError> {
+    principal
+        .require_service()
+        .map_err(|error| HttpError::new(error, locale))?;
     // JSON 内容类型、语法和字段结构错误统一转换为 422 校验错误。
     let Json(request) = payload.map_err(|rejection| from_json_rejection(rejection, locale))?;
     let user = state
@@ -114,17 +129,21 @@ pub(crate) async fn create_user(
     ),
     responses(
         (status = 200, description = "用户详情", body = UserResponse),
-        (status = 401, description = "认证失败", body = crate::http::error::ErrorBody),
-        (status = 404, description = "用户不存在", body = crate::http::error::ErrorBody),
-        (status = 422, description = "用户 ID 格式无效", body = crate::http::error::ErrorBody)
+        AuthFailed,
+        UserNotFound,
+        InvalidUserId
     )
 )]
 pub(crate) async fn get_user_by_id(
     State(state): State<AppState>,
     Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(raw_id): Path<String>,
 ) -> Result<Json<UserResponse>, HttpError> {
     let id = parse_user_id(&raw_id).map_err(|error| HttpError::new(error, locale))?;
+    principal
+        .require_self_or_service(id)
+        .map_err(|error| HttpError::new(error, locale))?;
     state
         .user_service
         .get(id)
@@ -153,20 +172,24 @@ pub(crate) async fn get_user_by_id(
     request_body = UpdateUserRequest,
     responses(
         (status = 200, description = "用户更新成功", body = UserResponse),
-        (status = 401, description = "认证失败", body = crate::http::error::ErrorBody),
-        (status = 404, description = "用户不存在", body = crate::http::error::ErrorBody),
-        (status = 409, description = "邮箱已存在", body = crate::http::error::ErrorBody),
-        (status = 422, description = "请求字段无效", body = crate::http::error::ErrorBody)
+        AuthFailed,
+        UserNotFound,
+        EmailExists,
+        InvalidRequestBody
     )
 )]
 pub(crate) async fn update_user(
     State(state): State<AppState>,
     Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(raw_id): Path<String>,
     payload: Result<Json<UpdateUserRequest>, JsonRejection>,
 ) -> Result<Json<UserResponse>, HttpError> {
     // 先验证路径资源标识，再解析请求体；两者失败都不进入业务层。
     let id = parse_user_id(&raw_id).map_err(|error| HttpError::new(error, locale))?;
+    principal
+        .require_self_or_service(id)
+        .map_err(|error| HttpError::new(error, locale))?;
     let Json(request) = payload.map_err(|rejection| from_json_rejection(rejection, locale))?;
 
     state
@@ -195,17 +218,21 @@ pub(crate) async fn update_user(
     ),
     responses(
         (status = 204, description = "用户删除成功"),
-        (status = 401, description = "认证失败", body = crate::http::error::ErrorBody),
-        (status = 404, description = "用户不存在", body = crate::http::error::ErrorBody),
-        (status = 422, description = "用户 ID 格式无效", body = crate::http::error::ErrorBody)
+        AuthFailed,
+        UserNotFound,
+        InvalidUserId
     )
 )]
 pub(crate) async fn delete_user(
     State(state): State<AppState>,
     Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(raw_id): Path<String>,
 ) -> Result<StatusCode, HttpError> {
     let id = parse_user_id(&raw_id).map_err(|error| HttpError::new(error, locale))?;
+    principal
+        .require_self_or_service(id)
+        .map_err(|error| HttpError::new(error, locale))?;
     // 重复删除会返回 404，而不是伪装成成功，便于调用方发现状态变化。
     state
         .user_service

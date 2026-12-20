@@ -10,7 +10,14 @@ use axum::http::{HeaderMap, header};
 
 use crate::{
     error::AppError,
-    http::error::{HttpError, from_json_rejection},
+    http::{
+        auth::AuthPrincipal,
+        error::{HttpError, from_json_rejection},
+        error_responses::{
+            AuthFailed, EmailExists, InternalFailure, InvalidCredentials, InvalidRequestBody,
+            ServiceTokenHasNoUser, UserNotFound,
+        },
+    },
     i18n::Locale,
     models::{
         auth::{LoginRequest, LoginResponse},
@@ -36,9 +43,9 @@ use crate::{
     request_body = RegisterUserRequest,
     responses(
         (status = 201, description = "用户注册成功", body = UserResponse),
-        (status = 409, description = "邮箱已存在", body = crate::http::error::ErrorBody),
-        (status = 422, description = "请求字段无效", body = crate::http::error::ErrorBody),
-        (status = 500, description = "服务器内部错误", body = crate::http::error::ErrorBody)
+        EmailExists,
+        InvalidRequestBody,
+        InternalFailure
     )
 )]
 pub(crate) async fn register_user(
@@ -72,9 +79,9 @@ pub(crate) async fn register_user(
     request_body = LoginRequest,
     responses(
         (status = 200, description = "登录成功", body = LoginResponse),
-        (status = 401, description = "邮箱或密码错误", body = crate::http::error::ErrorBody),
-        (status = 422, description = "请求字段无效", body = crate::http::error::ErrorBody),
-        (status = 500, description = "服务器内部错误", body = crate::http::error::ErrorBody)
+        InvalidCredentials,
+        InvalidRequestBody,
+        InternalFailure
     )
 )]
 pub(crate) async fn login(
@@ -106,8 +113,8 @@ pub(crate) async fn login(
     security(("bearer_auth" = [])),
     responses(
         (status = 204, description = "已退出登录"),
-        (status = 401, description = "认证失败", body = crate::http::error::ErrorBody),
-        (status = 500, description = "服务器内部错误", body = crate::http::error::ErrorBody)
+        AuthFailed,
+        InternalFailure
     )
 )]
 pub(crate) async fn logout(
@@ -130,4 +137,40 @@ pub(crate) async fn logout(
         .await
         .map_err(|error| HttpError::new(error, locale))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// 处理 `GET /api/v1/auth/me`。
+///
+/// 返回当前会话令牌对应的登录用户信息；服务 Token 没有用户身份，返回 `403`。
+///
+/// # Errors
+///
+/// 使用服务 Token 调用时返回 `403`；用户不存在或数据库查询失败时返回 HTTP 错误。
+#[utoipa::path(
+    get,
+    path = "/auth/me",
+    operation_id = "current_user",
+    tag = "auth",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "当前登录用户", body = UserResponse),
+        AuthFailed,
+        ServiceTokenHasNoUser,
+        UserNotFound
+    )
+)]
+pub(crate) async fn current_user(
+    State(state): State<AppState>,
+    Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
+) -> Result<Json<UserResponse>, HttpError> {
+    let user_id = principal
+        .user_id()
+        .ok_or_else(|| HttpError::new(AppError::Forbidden, locale))?;
+    state
+        .user_service
+        .get(user_id)
+        .await
+        .map(Json)
+        .map_err(|error| HttpError::new(error, locale))
 }

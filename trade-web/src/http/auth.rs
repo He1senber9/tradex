@@ -10,7 +10,53 @@ use axum::{
     response::Response,
 };
 
+use uuid::Uuid;
+
 use crate::{error::AppError, http::error::HttpError, i18n::Locale, state::AppState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// 经过鉴权中间件确认的调用方身份。
+pub enum AuthPrincipal {
+    /// 服务间共享 API Token，可执行管理操作。
+    ServiceToken,
+    /// 用户会话令牌，只允许访问该用户拥有的资源。
+    User(Uuid),
+}
+
+impl AuthPrincipal {
+    /// 返回会话用户 ID；服务 Token 返回 `None`。
+    pub const fn user_id(self) -> Option<Uuid> {
+        match self {
+            Self::User(id) => Some(id),
+            Self::ServiceToken => None,
+        }
+    }
+
+    /// 要求调用方是服务 Token。
+    ///
+    /// # Errors
+    ///
+    /// 用户会话令牌调用管理操作时返回 [`AppError::Forbidden`]。
+    pub const fn require_service(self) -> Result<(), AppError> {
+        match self {
+            Self::ServiceToken => Ok(()),
+            Self::User(_) => Err(AppError::Forbidden),
+        }
+    }
+
+    /// 允许服务 Token 或指定用户本人访问。
+    ///
+    /// # Errors
+    ///
+    /// 会话用户访问其他用户资源时返回 [`AppError::Forbidden`]。
+    pub fn require_self_or_service(self, user_id: Uuid) -> Result<(), AppError> {
+        match self {
+            Self::ServiceToken => Ok(()),
+            Self::User(current) if current == user_id => Ok(()),
+            Self::User(_) => Err(AppError::Forbidden),
+        }
+    }
+}
 
 /// 校验 `Authorization: Bearer <token>`，通过后继续执行后续路由。
 ///
@@ -53,11 +99,19 @@ pub async fn require_api_token(
 
     // 静态 API Token 保留给服务间调用；用户会话令牌通过数据库校验。
     if state.accepts_api_token(&provided_token) {
+        let mut request = request;
+        request.extensions_mut().insert(AuthPrincipal::ServiceToken);
         return Ok(next.run(request).await);
     }
 
     match state.auth_service.authenticate(&provided_token).await {
-        Ok(_) => Ok(next.run(request).await),
+        Ok(user_id) => {
+            let mut request = request;
+            request
+                .extensions_mut()
+                .insert(AuthPrincipal::User(user_id));
+            Ok(next.run(request).await)
+        }
         Err(crate::error::AppError::Unauthorized) => Err(invalid_token()),
         Err(error) => Err(HttpError::new(error, locale)),
     }

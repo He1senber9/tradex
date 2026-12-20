@@ -29,6 +29,7 @@ use crate::{
 mod auth;
 mod docs;
 pub(crate) mod error;
+pub(crate) mod error_responses;
 mod handlers;
 mod health;
 mod locale;
@@ -38,14 +39,14 @@ mod routes;
 ///
 /// 该函数是生产二进制和集成测试共用的稳定入口。它负责：
 ///
-/// 1. 公开 `/api/v1/auth/register`，为用户、行情和持仓接口挂载 Bearer API
-///    Token 鉴权；
+/// 1. 公开 `/api/v1/auth/register` 与只读的交易所行情代理接口，为用户、行情
+///    报价和持仓等接口挂载 Bearer API Token 鉴权；
 /// 2. 注册存活、就绪检查、OpenAPI 文档和 Swagger UI；
 /// 3. 应用请求体限制、压缩、超时和链路追踪中间件；
 /// 4. 仅在配置了允许来源时启用 CORS。
 ///
-/// `/health*`、`/openapi.json`、`/docs` 和注册接口保持公开，用户管理接口必须
-/// 通过鉴权。
+/// `/health*`、`/openapi.json`、`/docs`、注册接口以及交易所行情代理保持公开，
+/// 其余接口必须通过鉴权。
 pub fn app(state: AppState) -> Router {
     // `with_state` 会消费状态，因此先复制应用级配置，供外层中间件使用。
     let settings = state.settings().clone();
@@ -55,12 +56,17 @@ pub fn app(state: AppState) -> Router {
         .merge(routes::market::router())
         .merge(routes::positions::router())
         .merge(routes::orders::router())
+        .merge(routes::strategy::router())
+        .merge(routes::strategy_template::router())
+        .merge(routes::backtest::router())
         .merge(routes::auth::protected_router())
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_api_token,
         ));
-    let api_v1 = routes::auth::router().merge(protected);
+    let api_v1 = routes::auth::router()
+        .merge(routes::market::exchange_router())
+        .merge(protected);
     let locale_layer = middleware::from_fn_with_state(state.clone(), negotiate_locale);
 
     let request_id_header = HeaderName::from_static("x-request-id");

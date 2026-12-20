@@ -9,9 +9,11 @@ workspace = true
 
 [dependencies]
 trade-core = { path = "../trade-core" }
+chrono.workspace = true
 gpui-kit = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+reqwest = { workspace = true, features = ["blocking"] }
 rust_decimal.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

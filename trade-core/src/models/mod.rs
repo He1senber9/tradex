@@ -4,7 +4,12 @@
 //! 内部数据。
 
 pub mod auth;
+pub mod backtest;
+pub mod binance;
+pub mod exchange_account;
 pub mod market;
 pub mod order;
 pub mod position;
+pub mod strategy;
+pub mod strategy_template;
 pub mod user;
