@@ -61,6 +61,25 @@ docker compose up -d postgres
 cargo run
 ```
 
+Linux / macOS 也可以使用仓库自带脚本：
+
+```bash
+./start.sh
+./stop.sh          # 只停止 trade-web
+./stop.sh --all    # 同时停止 PostgreSQL 容器
+```
+
+Windows PowerShell 使用等价的原生脚本（需要 Docker Desktop 和 Rust 工具链）：
+
+```powershell
+.\start.ps1
+.\stop.ps1         # 只停止 trade-web
+.\stop.ps1 -All    # 同时停止 PostgreSQL 容器
+```
+
+也可以直接运行 `start.cmd` / `stop.cmd`（Windows 默认执行策略下会以
+`ExecutionPolicy Bypass` 调用对应 PowerShell 脚本）。
+
 `config.yml` 包含服务、数据库、认证和日志的全部运行配置（示例见
 `config.example.yml`），已被 `.gitignore` 忽略。也可通过 `CONFIG_FILE`
 指定其他路径；同名环境变量（如 `DATABASE_URL`、`API_TOKEN`、`LOG_FORMAT`）
