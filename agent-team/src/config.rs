@@ -29,6 +29,46 @@ pub struct TeamConfig {
     /// GitHub 集成策略。
     #[serde(default)]
     pub github: GithubConfig,
+    /// PR 自动评审/修复/合并策略。
+    #[serde(default)]
+    pub auto_merge: AutoMergeConfig,
+}
+
+/// PR 自动修复与合并配置。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AutoMergeConfig {
+    /// 是否允许自动合并通过评审和 CI 的 PR。
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// 合并方式：squash / merge / rebase。
+    #[serde(default = "default_merge_method")]
+    pub merge_method: String,
+    /// 合并后是否删除远端分支。
+    #[serde(default = "default_true")]
+    pub delete_branch: bool,
+    /// 单次自动维护中允许的评审-修复轮次上限。
+    #[serde(default = "default_max_rounds")]
+    pub max_rounds: u32,
+}
+
+impl Default for AutoMergeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            merge_method: default_merge_method(),
+            delete_branch: true,
+            max_rounds: default_max_rounds(),
+        }
+    }
+}
+
+fn default_merge_method() -> String {
+    "squash".to_owned()
+}
+
+fn default_max_rounds() -> u32 {
+    3
 }
 
 /// GitHub 集成开关。
@@ -350,6 +390,13 @@ impl ConfigBundle {
             }
         }
         self.validate_agents()?;
+        match self.team.auto_merge.merge_method.as_str() {
+            "squash" | "merge" | "rebase" => {}
+            other => bail!("auto_merge.merge_method 非法: {other}（支持 squash/merge/rebase）"),
+        }
+        if self.team.auto_merge.max_rounds == 0 {
+            bail!("auto_merge.max_rounds 必须大于 0");
+        }
         let team_dir = self.repo_root.join(TEAM_DIR);
         for state in self.team.states.values() {
             let role_path = team_dir.join("roles").join(format!("{}.md", state.owner));

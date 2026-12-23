@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::{
     adapter,
+    auto_pr::{self, AutoPrOptions},
     config::ConfigBundle,
     gates, git,
     github::{self, GhClient},
@@ -90,6 +91,17 @@ pub fn run() -> Result<()> {
             match action {
                 "pr" => cmd_review_pr(&parsed),
                 _ => bail!("未知 review 子命令: {action}"),
+            }
+        }
+        "pr" => {
+            let action = parsed
+                .positionals
+                .get(1)
+                .context("缺少 pr 子命令（auto）")?
+                .as_str();
+            match action {
+                "auto" => cmd_pr_auto(&parsed),
+                _ => bail!("未知 pr 子命令: {action}"),
             }
         }
         "agents" => {
@@ -434,6 +446,7 @@ fn cmd_review_pr(parsed: &Parsed) -> Result<()> {
         &tool,
         agent.as_deref(),
         task.as_deref(),
+        true,
     )?;
     println!(
         "PR #{} 评审完成: event={}，摘要: {}",
@@ -453,6 +466,71 @@ fn cmd_review_pr(parsed: &Parsed) -> Result<()> {
                 issue.url
             );
         }
+    }
+    Ok(())
+}
+
+fn cmd_pr_auto(parsed: &Parsed) -> Result<()> {
+    parsed.reject_unknown(&["pr", "tool", "agent", "rounds"], &["all", "no-merge"])?;
+    if parsed.positionals.len() != 2 {
+        bail!(
+            "用法: teamctl pr auto --tool <opencode|codex> (--pr <number> | --all) [--agent <id|name>] [--rounds <n>] [--no-merge]"
+        );
+    }
+    let config = load_config()?;
+    let tool = parsed.require("tool")?;
+    let reviewer_agent = parsed.option("agent");
+    let max_rounds = match parsed.option("rounds") {
+        Some(raw) => Some(
+            raw.parse::<u32>()
+                .with_context(|| format!("非法 --rounds: {raw}"))?,
+        ),
+        None => None,
+    };
+    let all = parsed.has_switch("all");
+    let pr_option = parsed.option("pr");
+    if all && pr_option.is_some() {
+        bail!("--all 与 --pr 不能同时使用");
+    }
+    if !all && pr_option.is_none() {
+        bail!("必须指定 --pr <number> 或 --all");
+    }
+    let pr_numbers = if all {
+        let client = GhClient::from_env();
+        client.list_open_prs(&config.repo_root)?
+    } else {
+        let raw = pr_option.context("缺少 --pr")?;
+        vec![
+            raw.parse::<u64>()
+                .with_context(|| format!("非法 PR 编号: {raw}"))?,
+        ]
+    };
+    if pr_numbers.is_empty() {
+        println!("没有打开的 PR 需要处理");
+        return Ok(());
+    }
+    let allow_merge = config.team.auto_merge.enabled && !parsed.has_switch("no-merge");
+    let options = AutoPrOptions {
+        tool,
+        reviewer_agent,
+        max_rounds,
+        allow_merge,
+    };
+    let mut failed = 0usize;
+    for pr_number in pr_numbers {
+        match auto_pr::run_auto_pr(&config.repo_root, &config, pr_number, &options) {
+            Ok(outcome) => println!(
+                "PR #{}: status={} rounds={} {}",
+                outcome.pr_number, outcome.status, outcome.rounds, outcome.message
+            ),
+            Err(error) => {
+                failed += 1;
+                eprintln!("PR #{pr_number} 自动处理失败: {error:#}");
+            }
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} 个 PR 自动处理失败，需要人工检查");
     }
     Ok(())
 }
@@ -538,7 +616,7 @@ fn cmd_github_sync(parsed: &Parsed) -> Result<()> {
 fn print_help() {
     println!(
         "teamctl - 工具中立的 Agent Team 控制平面\n\n\
-用法:\n  teamctl validate\n  teamctl task new --type <type> --title <title> [--id <id>] [--base <branch>] [--worktree <path>]\n  teamctl task status <id> [--json]\n  teamctl task next <id> [--json]\n  teamctl task advance <id> [--to <state>]\n  teamctl task retry <id> [--reason <text>]\n  teamctl task approve <id> --gate <name> --by <name> [--note <text>]\n  teamctl gate run <id> [--gate <name>] [--profile <name>]\n  teamctl run <id> --tool <opencode|codex> --role <role>\n  teamctl github sync <id> [--pr]\n  teamctl review pr <number> --tool <opencode|codex> [--agent <id|name>] [--task <id>]\n  teamctl agents list [--json]\n  teamctl agents assign <issue-number> --agent <id|name>\n\n任务状态保存在 docs/tasks/<id>/state.json，配置位于 agent-team/config/。"
+用法:\n  teamctl validate\n  teamctl task new --type <type> --title <title> [--id <id>] [--base <branch>] [--worktree <path>]\n  teamctl task status <id> [--json]\n  teamctl task next <id> [--json]\n  teamctl task advance <id> [--to <state>]\n  teamctl task retry <id> [--reason <text>]\n  teamctl task approve <id> --gate <name> --by <name> [--note <text>]\n  teamctl gate run <id> [--gate <name>] [--profile <name>]\n  teamctl run <id> --tool <opencode|codex> --role <role>\n  teamctl github sync <id> [--pr]\n  teamctl review pr <number> --tool <opencode|codex> [--agent <id|name>] [--task <id>]\n  teamctl pr auto --tool <opencode|codex> (--pr <number> | --all) [--agent <id|name>] [--rounds <n>] [--no-merge]\n  teamctl agents list [--json]\n  teamctl agents assign <issue-number> --agent <id|name>\n\n任务状态保存在 docs/tasks/<id>/state.json，配置位于 agent-team/config/。"
     );
 }
 
@@ -550,7 +628,7 @@ struct Parsed {
 
 impl Parsed {
     fn parse(args: Vec<String>) -> Result<Self> {
-        const SWITCHES: &[&str] = &["json", "pr", "help"];
+        const SWITCHES: &[&str] = &["json", "help", "all", "no-merge"];
         let mut positionals = Vec::new();
         let mut options = BTreeMap::new();
         let mut switches = BTreeSet::new();
@@ -567,6 +645,23 @@ impl Parsed {
                 };
                 if name.is_empty() {
                     bail!("非法空选项");
+                }
+                if name == "pr" {
+                    // `github sync --pr` 是布尔开关；`pr auto --pr 123` 是数字选项。
+                    let numeric_value = match value {
+                        Some(value) => Some(value),
+                        None => iterator
+                            .peek()
+                            .filter(|next| !next.starts_with('-') && next.parse::<u64>().is_ok())
+                            .cloned()
+                            .map(|_| iterator.next().expect("peeked value")),
+                    };
+                    if let Some(value) = numeric_value {
+                        options.insert(name, value);
+                    } else {
+                        switches.insert(name);
+                    }
+                    continue;
                 }
                 if SWITCHES.contains(&name.as_str()) {
                     if let Some(value) = value {

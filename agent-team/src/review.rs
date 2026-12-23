@@ -29,14 +29,14 @@ struct ReviewDocument {
 
 /// 单条评审问题。
 #[derive(Debug, Clone, Deserialize, Serialize)]
-struct ReviewFinding {
-    severity: String,
+pub(crate) struct ReviewFinding {
+    pub(crate) severity: String,
     #[serde(default)]
-    file: Option<String>,
+    pub(crate) file: Option<String>,
     #[serde(default)]
-    line: Option<u32>,
-    title: String,
-    body: String,
+    pub(crate) line: Option<u32>,
+    pub(crate) title: String,
+    pub(crate) body: String,
 }
 
 /// GitHub PR Review 提交载荷。
@@ -96,6 +96,7 @@ pub fn run_pr_review(
     tool_name: &str,
     agent_key: Option<&str>,
     task_id: Option<&str>,
+    create_issues: bool,
 ) -> Result<ReviewOutcome> {
     let reviewer = match agent_key {
         Some(key) => config
@@ -210,7 +211,7 @@ pub fn run_pr_review(
     let severe_levels = &config.agents.issue_routing.issue_severities;
     let mut created_issues = Vec::new();
     for (index, finding) in document.findings.iter().enumerate() {
-        if !severe_levels.contains(&finding.severity) {
+        if !create_issues || !severe_levels.contains(&finding.severity) {
             continue;
         }
         let agent = config
@@ -286,8 +287,13 @@ pub fn run_pr_review(
                 line,
                 side: "RIGHT",
                 body: format!(
-                    "**[{}] {}**\n\n{}\n\n— {} (`{}`)",
-                    finding.severity, finding.title, finding.body, reviewer.name, reviewer.id
+                    "**[{}] {}**\n\n{}\n\n— {} (`{}`)\n\n<!-- agent-team-review:{} -->",
+                    finding.severity,
+                    finding.title,
+                    finding.body,
+                    reviewer.name,
+                    reviewer.id,
+                    reviewer.id
                 ),
             })
         })
@@ -336,6 +342,75 @@ pub fn run_pr_review(
         }))?,
     )?;
     Ok(outcome)
+}
+
+/// 读取并校验评审 findings 文件。
+pub(crate) fn load_findings(path: &Path) -> Result<Vec<ReviewFinding>> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("读取评审 findings 失败: {}", path.display()))?;
+    let mut document: ReviewDocument = serde_json::from_str(&raw)
+        .with_context(|| format!("解析评审 findings JSON 失败: {}", path.display()))?;
+    normalize_and_validate(&mut document)?;
+    Ok(document.findings)
+}
+
+/// 解析并关闭指定 Reviewer Agent 创建的未解决评审线程。
+pub(crate) fn resolve_bot_review_threads(
+    client: &GhClient,
+    repo_root: &Path,
+    pr_number: u64,
+    reviewer_id: &str,
+) -> Result<usize> {
+    let (owner, name) = client.repo_name_with_owner(repo_root)?;
+    let query = "query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$number){ reviewThreads(first:100){ nodes{ id isResolved comments(first:1){ nodes{ body } } } } } } }";
+    let owner_arg = format!("owner={owner}");
+    let name_arg = format!("name={name}");
+    let number_arg = format!("number={pr_number}");
+    let query_arg = format!("query={query}");
+    let output = client.run(
+        repo_root,
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &query_arg,
+            "-f",
+            &owner_arg,
+            "-f",
+            &name_arg,
+            "-F",
+            &number_arg,
+        ],
+    )?;
+    let value: serde_json::Value =
+        serde_json::from_str(&output).context("解析 GitHub reviewThreads 查询失败")?;
+    let nodes = value["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let marker = format!("<!-- agent-team-review:{reviewer_id} -->");
+    let mutation = "mutation($threadId:ID!){ resolveReviewThread(input:{threadId:$threadId}){ thread{ isResolved } } }";
+    let mutation_arg = format!("query={mutation}");
+    let mut resolved = 0;
+    for node in nodes {
+        if node["isResolved"].as_bool() == Some(true) {
+            continue;
+        }
+        let body = node["comments"]["nodes"][0]["body"].as_str().unwrap_or("");
+        if !body.contains(&marker) {
+            continue;
+        }
+        let Some(thread_id) = node["id"].as_str() else {
+            continue;
+        };
+        let thread_arg = format!("threadId={thread_id}");
+        client.run(
+            repo_root,
+            &["api", "graphql", "-f", &mutation_arg, "-f", &thread_arg],
+        )?;
+        resolved += 1;
+    }
+    Ok(resolved)
 }
 
 fn normalize_and_validate(document: &mut ReviewDocument) -> Result<()> {

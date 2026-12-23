@@ -10,6 +10,26 @@ use crate::{
     state::{TaskState, TaskStore, now_string},
 };
 
+/// PR 状态检查汇总。
+#[derive(Debug, Clone)]
+pub struct PrChecks {
+    /// 通过数量。
+    pub passed: usize,
+    /// 等待中数量。
+    pub pending: usize,
+    /// 失败数量。
+    pub failed: usize,
+    /// 检查名称与 bucket 摘要。
+    pub detail: String,
+}
+
+impl PrChecks {
+    /// 是否所有必需检查已通过且至少存在一个检查。
+    pub fn is_ready(&self) -> bool {
+        self.passed > 0 && self.pending == 0 && self.failed == 0
+    }
+}
+
 /// `gh` 调用客户端。
 pub struct GhClient {
     program: String,
@@ -109,9 +129,118 @@ impl GhClient {
                 "view",
                 &number,
                 "--json",
-                "number,title,body,headRefName,baseRefName,headRefOid,url,files",
+                "number,title,body,state,isDraft,mergeable,headRefName,baseRefName,headRefOid,url,files",
             ],
         )
+    }
+
+    /// 列出所有打开的 PR 编号。
+    pub fn list_open_prs(&self, cwd: &Path) -> Result<Vec<u64>> {
+        let output = self.run(cwd, &["pr", "list", "--state", "open", "--json", "number"])?;
+        let items: Vec<serde_json::Value> =
+            serde_json::from_str(&output).context("解析 gh pr list 输出失败")?;
+        Ok(items
+            .into_iter()
+            .filter_map(|item| item.get("number").and_then(|value| value.as_u64()))
+            .collect())
+    }
+
+    /// 查询 PR checks 状态。
+    pub fn pr_checks(&self, cwd: &Path, pr_number: u64) -> Result<PrChecks> {
+        let number = pr_number.to_string();
+        let mut command = Command::new(&self.program);
+        command
+            .args(&self.prefix_args)
+            .args(["pr", "checks", &number, "--json", "name,state,bucket"])
+            .current_dir(cwd);
+        let output = command
+            .output()
+            .with_context(|| format!("执行 {} pr checks 失败", self.program))?;
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if stdout.is_empty() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Ok(PrChecks {
+                passed: 0,
+                pending: 1,
+                failed: 0,
+                detail: format!("尚未获取到 checks: {}", stderr.trim()),
+            });
+        }
+        let items: Vec<serde_json::Value> =
+            serde_json::from_str(&stdout).context("解析 gh pr checks 输出失败")?;
+        let mut passed = 0;
+        let mut pending = 0;
+        let mut failed = 0;
+        let mut detail = Vec::new();
+        for item in items {
+            let name = item
+                .get("name")
+                .and_then(|value| value.as_str())
+                .unwrap_or("unknown");
+            let bucket = item
+                .get("bucket")
+                .and_then(|value| value.as_str())
+                .unwrap_or("pending");
+            match bucket {
+                "pass" => passed += 1,
+                "pending" => pending += 1,
+                _ => failed += 1,
+            }
+            detail.push(format!("{name}:{bucket}"));
+        }
+        Ok(PrChecks {
+            passed,
+            pending,
+            failed,
+            detail: detail.join(", "),
+        })
+    }
+
+    /// 合并 PR。
+    pub fn merge_pr(
+        &self,
+        cwd: &Path,
+        pr_number: u64,
+        head_sha: Option<&str>,
+        method: &str,
+        delete_branch: bool,
+    ) -> Result<String> {
+        let number = pr_number.to_string();
+        let mut args = vec!["pr".to_owned(), "merge".to_owned(), number];
+        match method {
+            "squash" => args.push("--squash".to_owned()),
+            "merge" => args.push("--merge".to_owned()),
+            "rebase" => args.push("--rebase".to_owned()),
+            other => bail!("不支持的合并方式: {other}"),
+        }
+        if delete_branch {
+            args.push("--delete-branch".to_owned());
+        }
+        if let Some(sha) = head_sha {
+            args.push("--match-head-commit".to_owned());
+            args.push(sha.to_owned());
+        }
+        let arg_refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+        self.run(cwd, &arg_refs)
+    }
+
+    /// 读取当前仓库的 `owner/name`。
+    pub fn repo_name_with_owner(&self, cwd: &Path) -> Result<(String, String)> {
+        let output = self.run(
+            cwd,
+            &[
+                "repo",
+                "view",
+                "--json",
+                "nameWithOwner",
+                "--jq",
+                ".nameWithOwner",
+            ],
+        )?;
+        let (owner, name) = output
+            .split_once('/')
+            .with_context(|| format!("无法解析仓库名称: {output}"))?;
+        Ok((owner.to_owned(), name.to_owned()))
     }
 
     /// 读取 PR diff 文本。

@@ -406,3 +406,170 @@ fs.writeFileSync(path.join(dir, 'review-findings.json'), JSON.stringify({
 
     let _ = fs::remove_dir_all(&temp_root);
 }
+
+#[test]
+fn pr_auto_fixes_in_place_reviews_and_merges_same_branch() {
+    let temp_root =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("teamctl-auto-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    fs::create_dir_all(&repo).expect("create repo");
+    copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
+
+    let fake_gh = temp_root.join("fake-gh.js");
+    let gh_log = temp_root.join("gh.log");
+    fs::write(
+        &fake_gh,
+        r#"const fs = require('fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_GH_LOG) {
+  fs.appendFileSync(process.env.FAKE_GH_LOG, args.join(' ') + '\n');
+}
+if (args[0] === 'pr' && args[1] === 'view') {
+  console.log(JSON.stringify({
+    number: 88,
+    title: 'Auto PR',
+    body: '',
+    state: 'OPEN',
+    isDraft: false,
+    mergeable: 'MERGEABLE',
+    headRefName: 'feat/auto',
+    baseRefName: 'main',
+    headRefOid: 'deadbeef',
+    url: 'https://github.com/example/repo/pull/88',
+    files: []
+  }));
+} else if (args[0] === 'pr' && args[1] === 'diff') {
+  console.log('diff --git a/trade-app/src/fixed.txt b/trade-app/src/fixed.txt\n+fixed');
+} else if (args[0] === 'pr' && args[1] === 'checks') {
+  console.log(JSON.stringify([{ name: 'test', state: 'SUCCESS', bucket: 'pass' }]));
+} else if (args[0] === 'pr' && args[1] === 'merge') {
+  console.log('Merged pull request #88');
+} else if (args[0] === 'pr' && args[1] === 'list') {
+  console.log(JSON.stringify([{ number: 88 }]));
+} else if (args[0] === 'repo' && args[1] === 'view') {
+  console.log('example/repo');
+} else if (args[0] === 'api' && args[1] === 'graphql') {
+  console.log(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } }));
+} else if (args[0] === 'api') {
+  console.log(JSON.stringify({ id: 1 }));
+} else if (args[0] === 'issue' && args[1] === 'create') {
+  console.log('https://github.com/example/repo/issues/301');
+} else if (args[0] === 'issue' && args[1] === 'comment') {
+  console.log('ok');
+} else {
+  console.error('unexpected gh args: ' + args.join(' '));
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake gh");
+
+    let fake_tool = temp_root.join("fake-tool.js");
+    fs::write(
+        &fake_tool,
+        r#"const fs = require('fs');
+const path = require('path');
+const prompt = process.argv[2] || '';
+if (prompt.includes('PR Review Session')) {
+  const marker = path.join(process.cwd(), '.review-called');
+  const dir = path.join(process.cwd(), 'docs', 'tasks', 'pr-88-review');
+  fs.mkdirSync(dir, { recursive: true });
+  let findings = [];
+  if (!fs.existsSync(marker)) {
+    fs.writeFileSync(marker, '1');
+    findings = [{
+      severity: 'P2',
+      file: 'trade-app/src/fixed.txt',
+      line: 1,
+      title: '缺少修复',
+      body: '需要在同一 PR 分支修复'
+    }];
+  }
+  fs.writeFileSync(path.join(dir, 'review-findings.json'), JSON.stringify({
+    summary: findings.length ? '发现问题' : '通过',
+    verdict: findings.length ? 'request_changes' : 'approve',
+    findings
+  }, null, 2));
+} else if (prompt.includes('PR Auto-Fix Session')) {
+  fs.mkdirSync(path.join(process.cwd(), 'trade-app', 'src'), { recursive: true });
+  fs.writeFileSync(path.join(process.cwd(), 'trade-app', 'src', 'fixed.txt'), 'fixed on same branch\n');
+} else {
+  console.error('unexpected tool prompt');
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake tool");
+    fs::write(
+        repo.join("agent-team/config/tools/opencode.yaml"),
+        format!(
+            "name: opencode\nprogram: node\nargs:\n  - \"{}\"\n  - \"{{prompt}}\"\ntimeout_seconds: 60\n",
+            fake_tool.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .expect("write fake tool config");
+
+    run_git(&repo, &["init"]);
+    run_git(&repo, &["config", "user.email", "teamctl@example.com"]);
+    run_git(&repo, &["config", "user.name", "teamctl test"]);
+    run_git(&repo, &["checkout", "-b", "main"]);
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    let remote = temp_root.join("remote.git");
+    let remote_arg = remote.to_string_lossy().into_owned();
+    run_git(&temp_root, &["init", "--bare", &remote_arg]);
+    run_git(&repo, &["remote", "add", "origin", &remote_arg]);
+    run_git(&repo, &["branch", "feat/auto"]);
+    let worktree = temp_root.join("wt-auto");
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    run_git(&repo, &["worktree", "add", &worktree_arg, "feat/auto"]);
+
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_log_arg = gh_log.to_string_lossy().into_owned();
+    let envs = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+        ("FAKE_GH_LOG", gh_log_arg.as_str()),
+    ];
+    let output = run_teamctl_ok_env(
+        &repo,
+        &["pr", "auto", "--pr", "88", "--tool", "opencode"],
+        &envs,
+    );
+    assert!(output.contains("status=merged"));
+    assert!(output.contains("rounds=2"));
+
+    let fixed = worktree.join("trade-app/src/fixed.txt");
+    assert!(
+        fixed.is_file(),
+        "fix should be written on the existing PR worktree"
+    );
+    let log = run_git_output(&worktree, &["log", "-1", "--pretty=%s"]);
+    assert!(log.contains("fix: address PR #88 review findings (round 1)"));
+
+    let gh_calls = fs::read_to_string(&gh_log).expect("read gh log");
+    assert!(gh_calls.contains("pr merge 88 --squash --delete-branch"));
+    assert!(gh_calls.contains("--match-head-commit deadbeef"));
+
+    let review_result = fs::read_to_string(repo.join("docs/tasks/pr-88-review/review-result.json"))
+        .expect("read review result");
+    assert!(review_result.contains("APPROVE"));
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+fn run_git_output(cwd: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}

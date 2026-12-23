@@ -107,6 +107,36 @@ pub fn resolve_worktree(repo_root: &Path, recorded: &str) -> PathBuf {
     }
 }
 
+/// 查找已检出指定本地分支的 worktree 路径。
+pub fn worktree_for_branch(repo_root: &Path, branch: &str) -> Result<Option<PathBuf>> {
+    let output = run_git(repo_root, &["worktree", "list", "--porcelain"])?;
+    let target = format!("refs/heads/{branch}");
+    let mut current_path: Option<PathBuf> = None;
+    for line in output.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            current_path = Some(PathBuf::from(path));
+        } else if line.strip_prefix("branch ") == Some(target.as_str())
+            && let Some(path) = current_path.take()
+        {
+            return Ok(Some(path));
+        } else if line.is_empty() {
+            current_path = None;
+        }
+    }
+    Ok(None)
+}
+
+/// 当前工作区所在的本地分支名。
+pub fn current_branch(worktree: &Path) -> Result<String> {
+    run_git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"])
+}
+
+/// 工作区是否存在未提交变更。
+pub fn is_clean(worktree: &Path) -> Result<bool> {
+    let status = run_git(worktree, &["status", "--porcelain=v1"])?;
+    Ok(status.trim().is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::resolve_worktree;

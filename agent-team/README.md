@@ -58,6 +58,10 @@ teamctl github sync <task-id> --pr
 teamctl review pr 123 --tool opencode
 teamctl review pr 123 --tool codex --task <task-id>
 
+# 自动维护 PR：评审 -> 原分支修复 -> 复评 -> 检查通过后合并
+teamctl pr auto --pr 123 --tool opencode
+teamctl pr auto --all --tool opencode
+
 # 查看/指派具名 Agent
 teamctl agents list
 teamctl agents assign 456 --agent Mira
@@ -86,6 +90,54 @@ teamctl agents assign 456 --agent Mira
 - `teamctl agents assign <issue> --agent <id|name>` 可人工改派 Issue。
 - `agents.yaml` 默认 GitHub 指派账号为仓库管理员，接入真实开发者或 Agent 账号后
   修改对应 `github_login` 即可。
+
+## PR 自动修复与定期合并
+
+`teamctl pr auto` 把评审、修复、复评和合并串成可重复执行的单次维护循环，适合由
+cron、任务计划程序或 OpenCode automation 定期调用：
+
+```bash
+teamctl pr auto --pr 123 --tool opencode
+teamctl pr auto --all --tool opencode
+teamctl pr auto --all --tool opencode --no-merge   # 只评审和修复，不合并
+```
+
+单次循环流程：
+
+1. 读取 PR 元数据；跳过非 OPEN、Draft 或存在合并冲突的 PR。
+2. 查找 PR 分支对应的本地 worktree，确认工作区干净；修复始终在现有 PR 分支
+   完成，不创建新分支。
+3. 执行 Reviewer Agent 评审；若发现问题，按 `agents.yaml` 的 `areas` 分组路由
+   给具名开发者 Agent，在同一 worktree 中调用工具修复。
+4. 由 `teamctl` 统一执行 `git add/commit/push`（Agent 不直接提交或推送），然后
+   自动进入下一轮评审。
+5. 评审无问题后检查 `gh pr checks`：有 pending/failed 时保持 PR 打开，等待下次
+   定期运行；全部通过后关闭 Agent 创建的评审线程，并执行
+   `gh pr merge --<method> --delete-branch --match-head-commit <sha>`。
+6. 超过 `auto_merge.max_rounds`（默认 3）仍未修复则退出并提示人工处理。
+
+`team.yaml` 配置：
+
+```yaml
+auto_merge:
+  enabled: true
+  merge_method: squash   # squash / merge / rebase
+  delete_branch: true
+  max_rounds: 3
+```
+
+定期执行示例：
+
+```bash
+# Linux cron：每 30 分钟维护所有打开的 PR
+*/30 * * * * cd /path/to/tradex && teamctl pr auto --all --tool opencode >> /var/log/teamctl.log 2>&1
+
+# Windows 任务计划程序：运行 PowerShell 命令
+cd E:\Work\Vann\tradex; teamctl pr auto --all --tool opencode
+```
+
+也可以由 OpenCode automation 定时发送同等 prompt，或将该命令接入 GitHub Actions
+`schedule` workflow（需在 runner 中安装并登录所选 Agent CLI）。
 
 ## 状态机
 
