@@ -13,7 +13,8 @@ use gpui_kit::component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use rust_decimal::Decimal;
 
-use trade_core::models::binance::{BinanceAccountPositionsRequest, BinancePosition};
+use trade_contract::models::binance::BinanceAccountPositionsRequest;
+use trade_domain::models::binance::BinancePosition;
 
 use crate::gateway::PositionGateway;
 use crate::ui::PanelStatus;

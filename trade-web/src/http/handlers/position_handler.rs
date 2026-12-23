@@ -21,11 +21,11 @@ use crate::{
         },
     },
     i18n::Locale,
-    models::position::{
-        CreatePositionRequest, ListPositionsQuery, PositionPage, PositionResponse,
-        UpdatePositionRequest,
-    },
     state::AppState,
+};
+use trade_contract::models::position::{
+    CreatePositionRequest, ListPositionsQuery, PositionPage, PositionResponse,
+    UpdatePositionRequest,
 };
 
 /// 处理 `GET /api/v1/positions`。

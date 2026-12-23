@@ -8,7 +8,8 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-trade-core = { path = "../trade-core" }
+trade-contract = { path = "../trade-contract" }
+trade-domain = { path = "../trade-domain" }
 chrono.workspace = true
 gpui-kit = "1"
 reqwest = { workspace = true, features = ["blocking"] }

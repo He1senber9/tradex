@@ -9,12 +9,13 @@ use uuid::Uuid;
 
 use crate::{
     error::AppError,
-    models::{
-        auth::{LoginRequest, LoginResponse, UserSession},
-        user::UserResponse,
-    },
     repository::{RepositoryError, UserRepository},
 };
+use trade_contract::models::{
+    auth::{LoginRequest, LoginResponse},
+    user::UserResponse,
+};
+use trade_domain::models::auth::UserSession;
 
 const SESSION_TTL_HOURS: i64 = 24;
 

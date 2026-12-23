@@ -21,10 +21,10 @@ use crate::{
         },
     },
     i18n::Locale,
-    models::order::{
-        CreateOrderRequest, ListOrdersQuery, OrderPage, OrderResponse, UpdateOrderRequest,
-    },
     state::AppState,
+};
+use trade_contract::models::order::{
+    CreateOrderRequest, ListOrdersQuery, OrderPage, OrderResponse, UpdateOrderRequest,
 };
 
 /// 处理 `GET /api/v1/orders`。

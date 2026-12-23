@@ -3,9 +3,8 @@
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
 use rust_decimal::Decimal;
 
-use crate::models::exchange_account::{
-    ExchangeProfitHistory, ExchangeProfitPoint, ExchangeProfitRange,
-};
+use trade_contract::models::exchange_account::{ExchangeProfitHistory, ExchangeProfitPoint};
+use trade_domain::models::exchange_account::ExchangeProfitRange;
 
 /// 计算指定范围的固定时间桶，返回每个桶的起始与结束时间。
 pub(super) fn profit_buckets(

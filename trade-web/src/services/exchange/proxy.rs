@@ -14,10 +14,10 @@ use std::{
 use chrono::Utc;
 use reqwest::Client;
 
-use crate::{
-    error::{AppError, ValidationIssue},
-    models::exchange_account::{ExchangeProxySetting, UpdateExchangeProxySettingRequest},
-    repository::exchange_proxy_repository::ExchangeProxyRepository,
+use crate::error::{AppError, ValidationIssue};
+use crate::repository::exchange_proxy_repository::ExchangeProxyRepository;
+use trade_contract::models::exchange_account::{
+    ExchangeProxySetting, UpdateExchangeProxySettingRequest,
 };
 
 /// 默认本地代理地址。

@@ -5,7 +5,7 @@ use futures::future::BoxFuture;
 use sqlx::{FromRow, PgPool};
 
 use super::RepositoryError;
-use crate::models::exchange_account::ExchangeProxySetting;
+use trade_contract::models::exchange_account::ExchangeProxySetting;
 
 /// 交易所请求代理配置存取抽象。
 pub(crate) trait ExchangeProxyRepository: Send + Sync {

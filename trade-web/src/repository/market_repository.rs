@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use super::RepositoryError;
 use super::user_repository::map_database_error;
-use crate::models::market::MarketQuote;
+use trade_domain::models::market::MarketQuote;
 
 /// 行情报价局部更新命令；`None` 字段表示保持原值。
 #[derive(Debug, Clone, Default)]

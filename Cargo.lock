@@ -7663,12 +7663,34 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "trade-core",
+ "trade-contract",
+ "trade-domain",
+ "uuid",
+]
+
+[[package]]
+name = "trade-contract"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "trade-domain",
+ "utoipa",
  "uuid",
 ]
 
 [[package]]
 name = "trade-core"
+version = "0.1.0"
+dependencies = [
+ "trade-contract",
+ "trade-domain",
+]
+
+[[package]]
+name = "trade-domain"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -7707,7 +7729,9 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "trade-contract",
  "trade-core",
+ "trade-domain",
  "utoipa",
  "uuid",
 ]

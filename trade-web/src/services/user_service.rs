@@ -11,12 +11,13 @@ use uuid::Uuid;
 
 use crate::{
     error::{AppError, ConflictIssue, ValidationIssue},
-    models::user::{
-        CreateUserRequest, ListUsersQuery, RegisterUserRequest, UpdateUserRequest, User, UserPage,
-        UserResponse,
-    },
     repository::{RepositoryError, UserRepository, UserUpdate},
 };
+use trade_contract::models::user::{
+    CreateUserRequest, ListUsersQuery, RegisterUserRequest, UpdateUserRequest, UserPage,
+    UserResponse,
+};
+use trade_domain::models::user::User;
 
 // 这些限制与 OpenAPI 契约及数据库约束保持一致。
 const MAX_NAME_LENGTH: usize = 100;

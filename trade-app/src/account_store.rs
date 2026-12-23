@@ -9,7 +9,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use trade_core::models::exchange_account::ExchangeAccountKind;
+use trade_domain::models::exchange_account::ExchangeAccountKind;
 use uuid::Uuid;
 
 /// 支持的交易所子账户类型。
@@ -158,7 +158,7 @@ fn save_to(path: &Path, accounts: &[SavedExchangeAccount]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{ExchangeProvider, SavedExchangeAccount, load_from, save_to};
-    use trade_core::models::exchange_account::ExchangeAccountKind;
+    use trade_domain::models::exchange_account::ExchangeAccountKind;
     use uuid::Uuid;
 
     #[test]

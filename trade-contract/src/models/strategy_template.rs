@@ -1,6 +1,4 @@
-//! 策略模板配置实体、请求 DTO、响应 DTO 和分页模型。
-//!
-//! 模板用于预置策略类型与默认参数，便于新建策略配置时复用。
+//! 策略模板请求、响应与分页模型。
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -8,22 +6,7 @@ use serde_json::Value;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, ToSchema)]
-/// 策略模板数据库实体。
-pub struct StrategyTemplate {
-    /// 模板唯一标识，由服务端生成。
-    pub id: Uuid,
-    /// 模板名称，活跃模板中唯一。
-    pub name: String,
-    /// 适用策略类型，例如 `MA_CROSS`、`GRID`。
-    pub strategy_type: String,
-    /// 默认策略参数 JSON 对象。
-    pub default_parameters: Value,
-    /// 创建时间，统一使用 UTC。
-    pub created_at: DateTime<Utc>,
-    /// 最近更新时间，统一使用 UTC。
-    pub updated_at: DateTime<Utc>,
-}
+use trade_domain::models::strategy_template::StrategyTemplate;
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]

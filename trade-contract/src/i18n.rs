@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 
-use crate::error::{AppError, ConflictIssue, ValidationIssue};
+use trade_domain::error::{AppError, ConflictIssue, ValidationIssue};
 
 /// 服务当前支持的响应语言。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -413,7 +413,7 @@ pub fn translate_error(locale: Locale, error: &AppError) -> Cow<'static, str> {
 #[cfg(test)]
 mod tests {
     use super::{Locale, translate_error};
-    use crate::error::{AppError, ValidationIssue};
+    use trade_domain::error::{AppError, ValidationIssue};
 
     #[test]
     fn negotiates_supported_locales_by_quality() {

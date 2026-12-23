@@ -8,11 +8,5 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-anyhow.workspace = true
-chrono.workspace = true
-rust_decimal.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
-utoipa.workspace = true
-uuid.workspace = true
+trade-domain = { path = "../trade-domain" }
+trade-contract = { path = "../trade-contract" }

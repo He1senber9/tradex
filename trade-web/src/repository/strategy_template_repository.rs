@@ -15,7 +15,7 @@ use super::{
     RepositoryError,
     resource_repository::{RESOURCE_TYPE_STRATEGY_TYPE, ensure_resource},
 };
-use crate::models::strategy_template::StrategyTemplate;
+use trade_domain::models::strategy_template::StrategyTemplate;
 
 /// 策略模板局部更新命令；`None` 字段表示保持原值。
 #[derive(Debug, Clone, Default)]

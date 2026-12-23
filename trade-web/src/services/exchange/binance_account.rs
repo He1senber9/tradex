@@ -12,16 +12,14 @@ use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::{
-    error::{AppError, ValidationIssue},
-    models::{
-        binance::{BinancePosition, BinancePositionSide},
-        exchange_account::{
-            ExchangeAccountKind, ExchangeAccountOverview, ExchangeAccountOverviewRequest,
-            ExchangeAccountProvider, ExchangeEgressIp, ExchangeProfitEvent, ExchangeProfitHistory,
-            ExchangeProfitHistoryRequest,
-        },
-    },
+use crate::error::{AppError, ValidationIssue};
+use trade_contract::models::exchange_account::{
+    ExchangeAccountOverview, ExchangeAccountOverviewRequest, ExchangeEgressIp,
+    ExchangeProfitHistory, ExchangeProfitHistoryRequest,
+};
+use trade_domain::models::{
+    binance::{BinancePosition, BinancePositionSide},
+    exchange_account::{ExchangeAccountKind, ExchangeAccountProvider, ExchangeProfitEvent},
 };
 
 use super::{ExchangeAccountSource, proxy::ExchangeHttpClient};

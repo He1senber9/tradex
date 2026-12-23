@@ -7,12 +7,13 @@ use uuid::Uuid;
 
 use crate::{
     error::{AppError, ConflictIssue, ValidationIssue},
-    models::market::{
-        CreateMarketQuoteRequest, ListMarketQuotesQuery, MarketQuote, MarketQuotePage,
-        MarketQuoteResponse, UpdateMarketQuoteRequest,
-    },
     repository::{MarketQuoteRepository, MarketQuoteUpdate, RepositoryError},
 };
+use trade_contract::models::market::{
+    CreateMarketQuoteRequest, ListMarketQuotesQuery, MarketQuotePage, MarketQuoteResponse,
+    UpdateMarketQuoteRequest,
+};
+use trade_domain::models::market::MarketQuote;
 
 use super::validation::{
     normalize_symbol, validate_change_percent, validate_pagination, validate_price,

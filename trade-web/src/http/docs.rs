@@ -13,77 +13,73 @@ use utoipa::{
     },
 };
 
-use crate::{
-    http::{
-        error::ErrorBody,
-        handlers::{
-            auth_handler::{
-                __path_current_user, __path_login, __path_logout, __path_register_user,
-            },
-            backtest_handler::__path_run_backtest,
-            market_handler::{
-                __path_create_market_quote, __path_delete_market_quote,
-                __path_get_exchange_binance_positions, __path_get_exchange_depth,
-                __path_get_exchange_egress_ip, __path_get_exchange_klines,
-                __path_get_exchange_latency, __path_get_exchange_proxy_setting,
-                __path_get_exchange_subaccount_overview,
-                __path_get_exchange_subaccount_profit_history, __path_get_exchange_ticker,
-                __path_get_market_quote, __path_list_market_quotes,
-                __path_update_exchange_proxy_setting, __path_update_market_quote,
-            },
-            order_handler::{
-                __path_create_order, __path_delete_order, __path_get_order, __path_list_orders,
-                __path_update_order,
-            },
-            position_handler::{
-                __path_create_position, __path_delete_position, __path_get_position,
-                __path_list_positions, __path_update_position,
-            },
-            strategy_handler::{
-                __path_create_strategy, __path_delete_strategy, __path_get_strategy,
-                __path_list_strategies, __path_update_strategy,
-            },
-            strategy_template_handler::{
-                __path_create_strategy_template, __path_delete_strategy_template,
-                __path_get_strategy_template, __path_list_strategy_templates,
-                __path_update_strategy_template,
-            },
-            user_handler::{
-                __path_create_user, __path_delete_user, __path_get_user_by_id, __path_list_users,
-                __path_update_user,
-            },
+use crate::http::{
+    error::ErrorBody,
+    handlers::{
+        auth_handler::{__path_current_user, __path_login, __path_logout, __path_register_user},
+        backtest_handler::__path_run_backtest,
+        market_handler::{
+            __path_create_market_quote, __path_delete_market_quote,
+            __path_get_exchange_binance_positions, __path_get_exchange_depth,
+            __path_get_exchange_egress_ip, __path_get_exchange_klines, __path_get_exchange_latency,
+            __path_get_exchange_proxy_setting, __path_get_exchange_subaccount_overview,
+            __path_get_exchange_subaccount_profit_history, __path_get_exchange_ticker,
+            __path_get_market_quote, __path_list_market_quotes,
+            __path_update_exchange_proxy_setting, __path_update_market_quote,
+        },
+        order_handler::{
+            __path_create_order, __path_delete_order, __path_get_order, __path_list_orders,
+            __path_update_order,
+        },
+        position_handler::{
+            __path_create_position, __path_delete_position, __path_get_position,
+            __path_list_positions, __path_update_position,
+        },
+        strategy_handler::{
+            __path_create_strategy, __path_delete_strategy, __path_get_strategy,
+            __path_list_strategies, __path_update_strategy,
+        },
+        strategy_template_handler::{
+            __path_create_strategy_template, __path_delete_strategy_template,
+            __path_get_strategy_template, __path_list_strategy_templates,
+            __path_update_strategy_template,
+        },
+        user_handler::{
+            __path_create_user, __path_delete_user, __path_get_user_by_id, __path_list_users,
+            __path_update_user,
         },
     },
-    models::{
-        auth::{LoginRequest, LoginResponse},
-        backtest::{
-            BacktestEquityPoint, BacktestMetrics, BacktestResponse, BacktestTrade,
-            CreateBacktestRequest,
-        },
-        binance::{
-            BinanceAccountPositionsRequest, BinancePosition, BinancePositionList,
-            BinancePositionSide,
-        },
-        exchange_account::{
-            ExchangeAccountKind, ExchangeAccountOverview, ExchangeAccountOverviewRequest,
-            ExchangeAccountProvider, ExchangeEgressIp, ExchangeProfitHistory,
-            ExchangeProfitHistoryRequest, ExchangeProfitPoint, ExchangeProfitRange,
-            ExchangeProxySetting, UpdateExchangeProxySettingRequest,
-        },
-        market::{
-            CreateMarketQuoteRequest, ExchangeKline, ExchangeKlineSeries, ExchangeLatency,
-            ExchangeLatencyList, ExchangeOrderBook, ExchangeOrderBookLevel, ExchangeTicker,
-            KlineInterval, MarketQuotePage, MarketQuoteResponse, UpdateMarketQuoteRequest,
-        },
-        order::{CreateOrderRequest, OrderPage, OrderResponse, UpdateOrderRequest},
-        position::{CreatePositionRequest, PositionPage, PositionResponse, UpdatePositionRequest},
-        strategy::{CreateStrategyRequest, StrategyPage, StrategyResponse, UpdateStrategyRequest},
-        strategy_template::{
-            CreateStrategyTemplateRequest, StrategyTemplatePage, StrategyTemplateResponse,
-            UpdateStrategyTemplateRequest,
-        },
-        user::{CreateUserRequest, RegisterUserRequest, UpdateUserRequest, UserPage, UserResponse},
+};
+use trade_contract::models::{
+    auth::{LoginRequest, LoginResponse},
+    backtest::{
+        BacktestEquityPoint, BacktestMetrics, BacktestResponse, BacktestTrade,
+        CreateBacktestRequest,
     },
+    binance::{BinanceAccountPositionsRequest, BinancePositionList},
+    exchange_account::{
+        ExchangeAccountOverview, ExchangeAccountOverviewRequest, ExchangeEgressIp,
+        ExchangeProfitHistory, ExchangeProfitHistoryRequest, ExchangeProfitPoint,
+        ExchangeProxySetting, UpdateExchangeProxySettingRequest,
+    },
+    market::{
+        CreateMarketQuoteRequest, ExchangeKlineSeries, ExchangeLatency, ExchangeLatencyList,
+        ExchangeOrderBook, ExchangeOrderBookLevel, ExchangeTicker, MarketQuotePage,
+        MarketQuoteResponse, UpdateMarketQuoteRequest,
+    },
+    order::{CreateOrderRequest, OrderPage, OrderResponse, UpdateOrderRequest},
+    position::{CreatePositionRequest, PositionPage, PositionResponse, UpdatePositionRequest},
+    strategy::{CreateStrategyRequest, StrategyPage, StrategyResponse, UpdateStrategyRequest},
+    strategy_template::{
+        CreateStrategyTemplateRequest, StrategyTemplatePage, StrategyTemplateResponse,
+        UpdateStrategyTemplateRequest,
+    },
+    user::{CreateUserRequest, RegisterUserRequest, UpdateUserRequest, UserPage, UserResponse},
+};
+use trade_domain::models::{
+    binance::{BinancePosition, BinancePositionSide},
+    exchange_account::{ExchangeAccountKind, ExchangeAccountProvider, ExchangeProfitRange},
+    market::{ExchangeKline, KlineInterval},
 };
 
 #[derive(OpenApi)]

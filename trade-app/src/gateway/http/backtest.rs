@@ -1,6 +1,6 @@
 //! 策略回测网关实现。
 
-use trade_core::models::backtest::{BacktestResponse, CreateBacktestRequest};
+use trade_contract::models::backtest::{BacktestResponse, CreateBacktestRequest};
 
 use crate::gateway::{BacktestGateway, GatewayError};
 

@@ -8,7 +8,7 @@ use std::time::Instant;
 use chrono::Utc;
 use futures::future::{BoxFuture, join_all};
 
-use crate::models::market::{ExchangeLatency, ExchangeLatencyList};
+use trade_contract::models::market::{ExchangeLatency, ExchangeLatencyList};
 
 use super::proxy::ExchangeHttpClient;
 

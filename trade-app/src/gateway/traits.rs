@@ -5,7 +5,7 @@
 
 use uuid::Uuid;
 
-use trade_core::models::{
+use trade_contract::models::{
     auth::{LoginRequest, LoginResponse},
     backtest::{BacktestResponse, CreateBacktestRequest},
     binance::{BinanceAccountPositionsRequest, BinancePositionList},
@@ -15,9 +15,8 @@ use trade_core::models::{
         UpdateExchangeProxySettingRequest,
     },
     market::{
-        CreateMarketQuoteRequest, ExchangeKlineSeries, ExchangeLatencyList, ExchangeMarket,
-        ExchangeOrderBook, ExchangeTicker, KlineInterval, MarketQuotePage, MarketQuoteResponse,
-        UpdateMarketQuoteRequest,
+        CreateMarketQuoteRequest, ExchangeKlineSeries, ExchangeLatencyList, ExchangeOrderBook,
+        ExchangeTicker, MarketQuotePage, MarketQuoteResponse, UpdateMarketQuoteRequest,
     },
     position::{CreatePositionRequest, PositionPage, PositionResponse, UpdatePositionRequest},
     strategy::{CreateStrategyRequest, StrategyPage, StrategyResponse, UpdateStrategyRequest},
@@ -27,6 +26,7 @@ use trade_core::models::{
     },
     user::UserResponse,
 };
+use trade_domain::models::market::{ExchangeMarket, KlineInterval};
 
 use super::GatewayError;
 

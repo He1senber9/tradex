@@ -2,7 +2,7 @@
 
 use uuid::Uuid;
 
-use trade_core::models::{
+use trade_contract::models::{
     binance::{BinanceAccountPositionsRequest, BinancePositionList},
     position::{CreatePositionRequest, PositionPage, PositionResponse, UpdatePositionRequest},
 };

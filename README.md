@@ -7,8 +7,9 @@
 
 ```text
 .
-├── trade-core/           # 共享领域：模型、应用错误、国际化
-│   └── src/
+├── trade-domain/          # 纯领域：实体、领域枚举与应用错误
+├── trade-contract/        # 对外契约：请求/响应 DTO、分页、OpenAPI 与 i18n
+├── trade-core/            # 兼容门面：按旧路径重新导出领域与契约层
 ├── trade-web/             # Axum HTTP 服务、业务逻辑、PostgreSQL 适配器
 │   ├── migrations/        # 嵌入式 SQLx 数据库迁移
 │   ├── src/
@@ -34,8 +35,10 @@ cargo run
 ### 架构约定
 
 - `trade-web` 保持 `http -> service -> repository trait` 分层：handler 只处理协议与
-  授权，业务编排和校验在 service，PostgreSQL 实现封装在 repository；`trade-core`
-  不依赖 Axum、SQLx 等传输或存储实现。
+  授权，业务编排和校验在 service，PostgreSQL 实现封装在 repository；领域实体位于
+  `trade-domain`，HTTP DTO/OpenAPI/文案位于 `trade-contract`，两者不依赖 Axum、
+  SQLx 等传输或存储实现。依赖方向为 `trade-contract -> trade-domain`，`trade-app`
+  仅依赖领域与契约层；`trade-core` 保留为既有路径的兼容门面。
 - 交易所能力由 `ExchangeService` 门面统一暴露，内部拆分为公开行情代理、私有账户
   与收益缓存、代理配置子服务；公开构造入口保持稳定。
 - 仓储局部更新使用显式命令结构体（如 `MarketQuoteUpdate`、`StrategyUpdate`），

@@ -9,15 +9,12 @@ use uuid::Uuid;
 
 use crate::{
     error::{AppError, ValidationIssue},
-    models::{
-        backtest::{
-            BacktestEquityPoint, BacktestMetrics, BacktestResponse, BacktestTrade,
-            CreateBacktestRequest,
-        },
-        market::{ExchangeKline, KlineInterval},
-    },
     repository::{RepositoryError, backtest_repository::BacktestRepository},
 };
+use trade_contract::models::backtest::{
+    BacktestEquityPoint, BacktestMetrics, BacktestResponse, BacktestTrade, CreateBacktestRequest,
+};
+use trade_domain::models::market::{ExchangeKline, KlineInterval};
 
 use super::{ExchangeService, StrategyService};
 

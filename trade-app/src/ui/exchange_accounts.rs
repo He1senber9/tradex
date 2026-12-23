@@ -12,9 +12,11 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive as _;
 use uuid::Uuid;
 
-use trade_core::models::exchange_account::{
-    ExchangeAccountKind, ExchangeAccountOverviewRequest, ExchangeAccountProvider,
-    ExchangeProfitHistoryRequest, ExchangeProfitRange, UpdateExchangeProxySettingRequest,
+use trade_contract::models::exchange_account::{
+    ExchangeAccountOverviewRequest, ExchangeProfitHistoryRequest, UpdateExchangeProxySettingRequest,
+};
+use trade_domain::models::exchange_account::{
+    ExchangeAccountKind, ExchangeAccountProvider, ExchangeProfitRange,
 };
 
 use crate::account_store::{self, ExchangeProvider, SavedExchangeAccount};

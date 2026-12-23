@@ -7,12 +7,9 @@ use reqwest::Client;
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-use crate::{
-    error::AppError,
-    models::exchange_account::{
-        ExchangeAccountOverview, ExchangeProfitEvent, ExchangeProfitHistory, ExchangeProfitRange,
-    },
-};
+use crate::error::AppError;
+use trade_contract::models::exchange_account::{ExchangeAccountOverview, ExchangeProfitHistory};
+use trade_domain::models::exchange_account::{ExchangeProfitEvent, ExchangeProfitRange};
 
 use super::binance_account::hmac_sha256;
 

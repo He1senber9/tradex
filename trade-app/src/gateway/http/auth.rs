@@ -1,6 +1,6 @@
 //! 认证领域网关实现。
 
-use trade_core::models::{
+use trade_contract::models::{
     auth::{LoginRequest, LoginResponse},
     user::UserResponse,
 };

@@ -17,9 +17,8 @@ use std::{
 };
 
 use rust_decimal::Decimal;
-use trade_core::models::exchange_account::{
-    ExchangeAccountKind, ExchangeAccountOverview, ExchangeProfitHistory, ExchangeProfitRange,
-};
+use trade_contract::models::exchange_account::{ExchangeAccountOverview, ExchangeProfitHistory};
+use trade_domain::models::exchange_account::{ExchangeAccountKind, ExchangeProfitRange};
 use uuid::Uuid;
 
 use crate::account_store::{self, ExchangeProvider, SavedExchangeAccount};

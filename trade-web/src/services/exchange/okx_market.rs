@@ -7,13 +7,9 @@ use futures::future::BoxFuture;
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-use crate::{
-    error::AppError,
-    models::market::{
-        ExchangeKline, ExchangeMarket, ExchangeOrderBook, ExchangeOrderBookLevel, ExchangeTicker,
-        KlineInterval,
-    },
-};
+use crate::error::AppError;
+use trade_contract::models::market::{ExchangeOrderBook, ExchangeOrderBookLevel, ExchangeTicker};
+use trade_domain::models::market::{ExchangeKline, ExchangeMarket, KlineInterval};
 
 use super::{ExchangeMarketSource, OKX_EXCHANGE, proxy::ExchangeHttpClient};
 

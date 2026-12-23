@@ -20,11 +20,11 @@ use crate::{
         },
     },
     i18n::Locale,
-    models::strategy::{
-        CreateStrategyRequest, ListStrategiesQuery, StrategyPage, StrategyResponse,
-        UpdateStrategyRequest,
-    },
     state::AppState,
+};
+use trade_contract::models::strategy::{
+    CreateStrategyRequest, ListStrategiesQuery, StrategyPage, StrategyResponse,
+    UpdateStrategyRequest,
 };
 
 /// 处理 `GET /api/v1/strategies`。
