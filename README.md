@@ -19,6 +19,7 @@
 │       ├── session.rs     # 账户会话：连接、登录、退出与网关注入
 │       ├── gateway/       # 按领域拆分的网关 trait 与 HTTP 实现
 │       └── ui/            # 账户、行情（图表/表格）、用户、仓位与委托面板
+├── docs/                  # 架构优化计划等设计文档
 ├── .github/workflows/     # CI 质量门禁和真实数据库测试
 ├── compose.yaml           # 本地 PostgreSQL、MySQL 和 trade-web
 └── Cargo.toml             # 纯 virtual workspace
@@ -29,6 +30,21 @@
 ```bash
 cargo run
 ```
+
+### 架构约定
+
+- `trade-web` 保持 `http -> service -> repository trait` 分层：handler 只处理协议与
+  授权，业务编排和校验在 service，PostgreSQL 实现封装在 repository；`trade-core`
+  不依赖 Axum、SQLx 等传输或存储实现。
+- 交易所能力由 `ExchangeService` 门面统一暴露，内部拆分为公开行情代理、私有账户
+  与收益缓存、代理配置子服务；公开构造入口保持稳定。
+- 仓储局部更新使用显式命令结构体（如 `MarketQuoteUpdate`、`StrategyUpdate`），
+  多表写入继续在仓储层显式事务中完成。
+- 共享字段校验集中在 `trade-web/src/services/validation.rs`；HTTP 集成测试与仓储
+  契约测试分别位于 `trade-web/tests/` 下的 API 测试与 `repository_contract.rs`。
+- `trade-app` 的服务端分页表格统一使用 `ui/table.rs` 的 `PaginationState` 管理
+  页码、总数和翻页边界。
+- 架构优化步骤与后续候选项见 [`docs/architecture-refactor-plan.md`](docs/architecture-refactor-plan.md)。
 
 ## 本地启动
 
