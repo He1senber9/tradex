@@ -37,6 +37,8 @@ pub(crate) const DEFAULT_BINANCE_FUTURES_BASE_URL: &str = "https://fapi.binance.
 pub(crate) const DEFAULT_BINANCE_ACCOUNT_BASE_URL: &str = "https://api.binance.com";
 /// 默认币安现货公开行情 WebSocket 基址（直连，不走代理）。
 pub(crate) const DEFAULT_BINANCE_STREAM_URL: &str = "wss://data-stream.binance.vision/stream";
+/// 默认 OKX 接口基址。
+pub(crate) const DEFAULT_OKX_BASE_URL: &str = "https://www.okx.com";
 
 /// 日志输出格式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +49,7 @@ pub enum LogFormat {
     Json,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 /// 完整启动配置。
 pub struct Config {
     /// HTTP 服务监听地址，例如 `0.0.0.0:3000`。
@@ -82,8 +84,45 @@ pub struct Config {
     pub binance_account_base_url: String,
     /// 币安现货公开行情 WebSocket 基址（直连，不走代理）。
     pub binance_stream_url: String,
+    /// OKX 公开行情与私有账户接口基址。
+    pub okx_base_url: String,
     /// 外部交易所请求代理地址，用于访问受限网络下的币安 / OKX 接口。
     pub market_proxy_url: Option<String>,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 手写 Debug 避免 database_url、api_tokens、代理地址等敏感值被日志泄露。
+        formatter
+            .debug_struct("Config")
+            .field("bind_address", &self.bind_address)
+            .field("database_url", &"[REDACTED]")
+            .field("database_max_connections", &self.database_max_connections)
+            .field(
+                "api_tokens",
+                &format_args!("<{} redacted>", self.api_tokens.len()),
+            )
+            .field("cors_allowed_origins", &self.cors_allowed_origins)
+            .field("request_timeout", &self.request_timeout)
+            .field("request_body_limit", &self.request_body_limit)
+            .field("default_locale", &self.default_locale)
+            .field("log_dir", &self.log_dir)
+            .field("log_file_name", &self.log_file_name)
+            .field("log_max_size_bytes", &self.log_max_size_bytes)
+            .field("log_max_files", &self.log_max_files)
+            .field("log_format", &self.log_format)
+            .field("log_filter", &self.log_filter)
+            .field("binance_base_url", &self.binance_base_url)
+            .field("binance_futures_base_url", &self.binance_futures_base_url)
+            .field("binance_account_base_url", &self.binance_account_base_url)
+            .field("binance_stream_url", &self.binance_stream_url)
+            .field("okx_base_url", &self.okx_base_url)
+            .field(
+                "market_proxy_url",
+                &self.market_proxy_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl Config {
@@ -282,6 +321,20 @@ impl Config {
         }
         let binance_stream_url = trimmed_stream_url.to_owned();
 
+        // OKX 接口基址统一由配置提供，避免服务层直接读取环境变量。
+        let okx_base_url = env_value("MARKET_OKX_BASE_URL")?
+            .filter(|value| !value.trim().is_empty())
+            .or(market.okx_base_url)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_OKX_BASE_URL.to_owned());
+        let trimmed_okx_base_url = okx_base_url.trim();
+        if !trimmed_okx_base_url.starts_with("http://")
+            && !trimmed_okx_base_url.starts_with("https://")
+        {
+            bail!("market okx base url must start with http:// or https://");
+        }
+        let okx_base_url = trimmed_okx_base_url.to_owned();
+
         // 可选 HTTP(S) 代理：优先 MARKET_PROXY_URL / market.proxy_url，
         // 其次回退到常见环境变量 HTTPS_PROXY / HTTP_PROXY / ALL_PROXY。
         let proxy_url = env_value("MARKET_PROXY_URL")?
@@ -320,6 +373,7 @@ impl Config {
             binance_futures_base_url,
             binance_account_base_url,
             binance_stream_url,
+            okx_base_url,
             market_proxy_url,
         })
     }
@@ -394,6 +448,7 @@ struct MarketSection {
     binance_futures_base_url: Option<String>,
     binance_account_base_url: Option<String>,
     binance_stream_url: Option<String>,
+    okx_base_url: Option<String>,
     proxy_url: Option<String>,
 }
 
@@ -497,7 +552,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::FileConfig;
+    use std::time::Duration;
+
+    use super::{Config, FileConfig, LogFormat};
+    use crate::i18n::Locale;
 
     #[test]
     fn parses_full_yaml_configuration() {
@@ -524,6 +582,7 @@ logging:
 market:
   binance_base_url: "https://api.binance.com"
   binance_stream_url: "wss://data-stream.binance.vision/stream"
+  okx_base_url: "https://www.okx.com"
 "#;
         let config: FileConfig = serde_norway::from_str(yaml).expect("yaml should parse");
         assert_eq!(
@@ -550,11 +609,47 @@ market:
             config.market.binance_stream_url.as_deref(),
             Some("wss://data-stream.binance.vision/stream")
         );
+        assert_eq!(
+            config.market.okx_base_url.as_deref(),
+            Some("https://www.okx.com")
+        );
     }
 
     #[test]
     fn rejects_unknown_yaml_fields() {
         let yaml = "server:\n  unknown_key: 1\n";
         assert!(serde_norway::from_str::<FileConfig>(yaml).is_err());
+    }
+
+    #[test]
+    fn debug_redacts_sensitive_configuration() {
+        let config = Config {
+            bind_address: "127.0.0.1:3000".to_owned(),
+            database_url: "postgres://user:db-password@localhost/db".to_owned(),
+            database_max_connections: 10,
+            api_tokens: vec!["token-that-must-not-be-logged-123456".to_owned()],
+            cors_allowed_origins: Vec::new(),
+            request_timeout: Duration::from_secs(30),
+            request_body_limit: 64 * 1024,
+            default_locale: Locale::ZhCn,
+            log_dir: "logs".into(),
+            log_file_name: "trade-web.log".to_owned(),
+            log_max_size_bytes: 1024,
+            log_max_files: 7,
+            log_format: LogFormat::Pretty,
+            log_filter: "info".to_owned(),
+            binance_base_url: "https://data-api.binance.vision".to_owned(),
+            binance_futures_base_url: "https://fapi.binance.com".to_owned(),
+            binance_account_base_url: "https://api.binance.com".to_owned(),
+            binance_stream_url: "wss://data-stream.binance.vision/stream".to_owned(),
+            okx_base_url: "https://www.okx.com".to_owned(),
+            market_proxy_url: Some("http://user:proxy-password@127.0.0.1:7897".to_owned()),
+        };
+
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("db-password"));
+        assert!(!rendered.contains("token-that-must-not-be-logged"));
+        assert!(!rendered.contains("proxy-password"));
+        assert!(rendered.contains("[REDACTED]"));
     }
 }

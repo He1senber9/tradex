@@ -12,14 +12,10 @@ use crate::{
         UpdateOrderRequest,
     },
     repository::{OrderRepository, RepositoryError, UserRepository},
-    services::{
-        market_service::{normalize_symbol, validate_price},
-        position_service::validate_quantity,
+    services::validation::{
+        normalize_symbol, validate_pagination, validate_price, validate_quantity,
     },
 };
-
-// 当前分页上限与其他列表资源保持一致。
-use super::market_service::validate_pagination;
 
 #[derive(Clone)]
 /// 委托单领域服务。

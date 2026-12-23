@@ -15,11 +15,11 @@ use crate::{
 };
 
 use super::{
-    market_service::validate_pagination,
     strategy_validation::{
         normalize_strategy_name as normalize_name, normalize_strategy_symbol,
         normalize_strategy_type, validate_parameters,
     },
+    validation::validate_pagination,
 };
 
 #[derive(Clone)]

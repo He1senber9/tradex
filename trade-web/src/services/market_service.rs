@@ -1,9 +1,8 @@
 //! 行情报价业务规则和用例。
 
-use std::{str::FromStr, sync::Arc};
+use std::sync::Arc;
 
 use chrono::Utc;
-use rust_decimal::Decimal;
 use uuid::Uuid;
 
 use crate::{
@@ -15,11 +14,11 @@ use crate::{
     repository::{MarketQuoteRepository, RepositoryError},
 };
 
-const MAX_PAGE_SIZE: u32 = 100;
-const MAX_SYMBOL_LENGTH: usize = 20;
+use super::validation::{
+    normalize_symbol, validate_change_percent, validate_pagination, validate_price,
+};
+
 const MAX_NAME_LENGTH: usize = 100;
-const MAX_PRICE: &str = "1000000000000";
-const MAX_CHANGE_PERCENT: &str = "1000";
 
 #[derive(Clone)]
 /// 行情报价领域服务。
@@ -153,53 +152,6 @@ impl MarketQuoteService {
     }
 }
 
-/// 校验分页参数并返回数据库偏移量。
-pub(crate) fn validate_pagination(page: u32, page_size: u32) -> Result<i64, AppError> {
-    if page == 0 {
-        return Err(AppError::validation("page", ValidationIssue::PageTooSmall));
-    }
-    if !(1..=MAX_PAGE_SIZE).contains(&page_size) {
-        return Err(AppError::validation(
-            "page_size",
-            ValidationIssue::PageSizeOutOfRange {
-                min: 1,
-                max: MAX_PAGE_SIZE,
-            },
-        ));
-    }
-
-    let offset = (page - 1)
-        .checked_mul(page_size)
-        .ok_or_else(|| AppError::validation("page", ValidationIssue::PaginationTooLarge))?;
-    Ok(i64::from(offset))
-}
-
-/// 清理交易代码两端空白、转换为大写并校验字符集与长度。
-pub(crate) fn normalize_symbol(symbol: &str) -> Result<String, AppError> {
-    let symbol = symbol.trim().to_ascii_uppercase();
-    if symbol.is_empty() {
-        return Err(AppError::validation("symbol", ValidationIssue::SymbolEmpty));
-    }
-    if symbol.chars().count() > MAX_SYMBOL_LENGTH {
-        return Err(AppError::validation(
-            "symbol",
-            ValidationIssue::SymbolTooLong {
-                max: MAX_SYMBOL_LENGTH,
-            },
-        ));
-    }
-    if !symbol
-        .chars()
-        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '-' | '.' | '_'))
-    {
-        return Err(AppError::validation(
-            "symbol",
-            ValidationIssue::SymbolInvalid,
-        ));
-    }
-    Ok(symbol)
-}
-
 fn normalize_quote_name(name: &str) -> Result<String, AppError> {
     let name = name.trim();
     if name.is_empty() {
@@ -216,52 +168,9 @@ fn normalize_quote_name(name: &str) -> Result<String, AppError> {
     Ok(name.to_owned())
 }
 
-pub(crate) fn validate_price(price: Decimal) -> Result<Decimal, AppError> {
-    let max = Decimal::from_str(MAX_PRICE).expect("static max price is valid");
-    if price.is_sign_negative() || price.scale() > 4 || price > max {
-        return Err(AppError::validation("price", ValidationIssue::PriceInvalid));
-    }
-    Ok(price)
-}
-
-fn validate_change_percent(change_percent: Decimal) -> Result<Decimal, AppError> {
-    let limit = Decimal::from_str(MAX_CHANGE_PERCENT).expect("static change limit is valid");
-    if change_percent.abs() > limit || change_percent.scale() > 4 {
-        return Err(AppError::validation(
-            "change_percent",
-            ValidationIssue::ChangePercentInvalid,
-        ));
-    }
-    Ok(change_percent)
-}
-
 fn map_repository_error(error: RepositoryError) -> AppError {
     match error {
         RepositoryError::Conflict => AppError::conflict(ConflictIssue::MarketSymbolAlreadyExists),
         RepositoryError::Database(error) => AppError::internal(error),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use rust_decimal::Decimal;
-
-    use super::{normalize_symbol, validate_change_percent, validate_price};
-
-    #[test]
-    fn normalizes_market_symbol() {
-        assert_eq!(normalize_symbol("  btc-usdt ").unwrap(), "BTC-USDT");
-        assert!(normalize_symbol("   ").is_err());
-        assert!(normalize_symbol("bad symbol").is_err());
-        assert!(normalize_symbol(&"A".repeat(21)).is_err());
-    }
-
-    #[test]
-    fn validates_price_and_change_percent_ranges() {
-        assert!(validate_price(Decimal::new(12345, 2)).is_ok());
-        assert!(validate_price(Decimal::new(-1, 0)).is_err());
-        assert!(validate_price(Decimal::new(123456, 5)).is_err());
-        assert!(validate_change_percent(Decimal::new(-1234, 1)).is_ok());
-        assert!(validate_change_percent(Decimal::new(10001, 1)).is_err());
     }
 }

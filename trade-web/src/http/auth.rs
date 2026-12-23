@@ -119,7 +119,10 @@ pub async fn require_api_token(
 
 #[cfg(test)]
 mod tests {
-    use crate::state::constant_time_eq;
+    use uuid::Uuid;
+
+    use super::AuthPrincipal;
+    use crate::{error::AppError, state::constant_time_eq};
 
     #[test]
     fn compares_tokens_without_early_exit() {
@@ -127,5 +130,34 @@ mod tests {
         assert!(constant_time_eq(b"same-token", b"same-token"));
         assert!(!constant_time_eq(b"same-token", b"other-token"));
         assert!(!constant_time_eq(b"short", b"longer"));
+    }
+
+    #[test]
+    fn enforces_service_and_self_authorization_rules() {
+        let user_id = Uuid::from_u128(11);
+        let other_id = Uuid::from_u128(12);
+
+        assert!(AuthPrincipal::ServiceToken.require_service().is_ok());
+        assert!(matches!(
+            AuthPrincipal::User(user_id).require_service(),
+            Err(AppError::Forbidden)
+        ));
+
+        assert!(
+            AuthPrincipal::ServiceToken
+                .require_self_or_service(user_id)
+                .is_ok()
+        );
+        assert!(
+            AuthPrincipal::User(user_id)
+                .require_self_or_service(user_id)
+                .is_ok()
+        );
+        assert!(matches!(
+            AuthPrincipal::User(user_id).require_self_or_service(other_id),
+            Err(AppError::Forbidden)
+        ));
+        assert_eq!(AuthPrincipal::ServiceToken.user_id(), None);
+        assert_eq!(AuthPrincipal::User(user_id).user_id(), Some(user_id));
     }
 }

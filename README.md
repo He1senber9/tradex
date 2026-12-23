@@ -145,7 +145,7 @@ Token 轮换时先通过 `API_TOKENS` 或 `auth.api_tokens` 同时配置新旧�
 行情、账户、延迟探测、出口 IP 与 WebSocket 行情流等所有外部请求统一走配置的代理地址
 （默认预填 `http://127.0.0.1:7897`，持久化在 `bus_exchange_proxy_settings`），对应接口为
 `GET/PUT /api/v1/market/exchange/proxy-setting`。桌面端到 `trade-web` 的本机连接不受该开关影响。
-币安账户仓位接口需要本地 API Token 鉴权，且调用方需提供具有合约账户读取权限的币安 API Key/Secret。币安合约接口基址可通过 `market.binance_futures_base_url` 或 `MARKET_BINANCE_FUTURES_BASE_URL` 配置，默认 `https://fapi.binance.com`。
+币安账户仓位接口需要本地 API Token 鉴权，且调用方需提供具有合约账户读取权限的币安 API Key/Secret。币安合约接口基址可通过 `market.binance_futures_base_url` 或 `MARKET_BINANCE_FUTURES_BASE_URL` 配置，默认 `https://fapi.binance.com`；OKX 接口基址通过 `market.okx_base_url` 或 `MARKET_OKX_BASE_URL` 配置，默认 `https://www.okx.com`。
 
 ## 国际化
 

@@ -277,7 +277,7 @@ impl BacktestService {
 
 fn normalize_backtest_symbol(symbol: &str) -> Result<String, AppError> {
     let normalized = symbol.trim().replace('/', "-");
-    super::market_service::normalize_symbol(&normalized)
+    super::validation::normalize_symbol(&normalized)
 }
 
 fn param_f32(parameters: &Value, key: &str, default: f32) -> f32 {

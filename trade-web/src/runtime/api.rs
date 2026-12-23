@@ -45,6 +45,7 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
         futures_base_url: config.binance_futures_base_url.clone(),
         account_base_url: config.binance_account_base_url.clone(),
         stream_url: config.binance_stream_url.clone(),
+        okx_base_url: config.okx_base_url.clone(),
         proxy: proxy_state,
         proxy_repository,
     })

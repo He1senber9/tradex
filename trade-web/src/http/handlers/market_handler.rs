@@ -34,6 +34,7 @@ use crate::{
             ListMarketQuotesQuery, MarketQuotePage, MarketQuoteResponse, UpdateMarketQuoteRequest,
         },
     },
+    services::ProfitHistoryOwner,
     state::AppState,
 };
 
@@ -471,12 +472,18 @@ pub(crate) async fn get_exchange_subaccount_overview(
 pub(crate) async fn get_exchange_subaccount_profit_history(
     State(state): State<AppState>,
     Extension(locale): Extension<Locale>,
+    Extension(principal): Extension<AuthPrincipal>,
     payload: Result<Json<ExchangeProfitHistoryRequest>, JsonRejection>,
 ) -> Result<Json<ExchangeProfitHistory>, HttpError> {
     let Json(request) = payload.map_err(|rejection| from_json_rejection(rejection, locale))?;
+    // 收益缓存按调用主体隔离：共享 Token 与不同登录用户互不可见。
+    let owner = match principal {
+        AuthPrincipal::ServiceToken => ProfitHistoryOwner::Service,
+        AuthPrincipal::User(user_id) => ProfitHistoryOwner::User(user_id),
+    };
     state
         .exchange_service
-        .profit_history(request)
+        .profit_history(request, owner)
         .await
         .map(Json)
         .map_err(|error| HttpError::new(error, locale))

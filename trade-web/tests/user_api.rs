@@ -3,33 +3,27 @@
 //! 测试通过内存仓储替换 PostgreSQL，只验证 HTTP 契约、鉴权、校验和业务流程。
 //! 真实 SQL 和迁移由 `postgres_user_service.rs` 单独覆盖。
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use trade_web::{
     app,
     error::AppError,
-    health::ReadinessCheck,
     i18n::Locale,
     models::{
-        auth::UserSession,
         market::{ExchangeTicker, MarketQuote},
         order::{Order, OrderStatus},
         position::Position,
         strategy::Strategy,
         strategy_template::StrategyTemplate,
-        user::User,
     },
     repository::{
         MarketQuoteRepository, OrderRepository, PositionRepository, RepositoryError,
@@ -47,240 +41,9 @@ use uuid::Uuid;
 const API_TOKEN: &str = "test-token-with-at-least-32-characters";
 const ROTATED_API_TOKEN: &str = "rotated-token-with-at-least-32-characters";
 
-#[derive(Clone, Default)]
-/// 始终报告依赖可用的测试就绪检查器。
-struct ReadyCheck;
+mod common;
 
-impl ReadinessCheck for ReadyCheck {
-    fn check(&self) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
-#[derive(Clone, Default)]
-/// 始终报告依赖不可用的测试就绪检查器。
-struct NotReadyCheck;
-
-impl ReadinessCheck for NotReadyCheck {
-    fn check(&self) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async { Err("database unavailable".to_owned()) })
-    }
-}
-
-type InMemorySession = (Uuid, DateTime<Utc>, bool);
-
-#[derive(Clone, Default)]
-/// 线程安全的内存用户仓储，用于隔离测试环境。
-struct InMemoryUserRepository {
-    /// 使用互斥锁模拟仓储的共享可变状态。
-    users: Arc<Mutex<HashMap<Uuid, User>>>,
-    /// 保存注册用户密码哈希，验证仓储契约不会丢失凭据。
-    password_hashes: Arc<Mutex<HashMap<Uuid, String>>>,
-    /// 令牌哈希到 `(用户 ID, 过期时间, 是否撤销)` 的内存会话表。
-    sessions: Arc<Mutex<HashMap<String, InMemorySession>>>,
-}
-
-impl UserRepository for InMemoryUserRepository {
-    fn list(
-        &self,
-        limit: i64,
-        offset: i64,
-    ) -> BoxFuture<'_, Result<(Vec<User>, i64), RepositoryError>> {
-        let users = self.users.clone();
-        Box::pin(async move {
-            // 与 PostgreSQL 实现保持一致：按创建时间和 ID 稳定排序后分页。
-            let guard = users.lock().expect("user repository lock poisoned");
-            let mut users: Vec<_> = guard.values().cloned().collect();
-            users.sort_by(|left, right| {
-                left.created_at
-                    .cmp(&right.created_at)
-                    .then_with(|| left.id.cmp(&right.id))
-            });
-
-            let total = users.len() as i64;
-            let page = users
-                .into_iter()
-                .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-                .take(usize::try_from(limit).unwrap_or(0))
-                .collect();
-            Ok((page, total))
-        })
-    }
-
-    fn find_by_id(&self, id: Uuid) -> BoxFuture<'_, Result<Option<User>, RepositoryError>> {
-        let users = self.users.clone();
-        Box::pin(async move {
-            // 内存实现直接删除记录，因此不再区分软删除状态。
-            Ok(users
-                .lock()
-                .expect("user repository lock poisoned")
-                .get(&id)
-                .cloned())
-        })
-    }
-
-    fn find_credentials_by_email(
-        &self,
-        email: String,
-    ) -> BoxFuture<'_, Result<Option<(User, String)>, RepositoryError>> {
-        let users = self.users.clone();
-        let password_hashes = self.password_hashes.clone();
-        Box::pin(async move {
-            let user = users
-                .lock()
-                .expect("user repository lock poisoned")
-                .values()
-                .find(|user| user.email == email)
-                .cloned();
-            let Some(user) = user else {
-                return Ok(None);
-            };
-            let hash = password_hashes
-                .lock()
-                .expect("password hash lock poisoned")
-                .get(&user.id)
-                .cloned();
-            Ok(hash.map(|hash| (user, hash)))
-        })
-    }
-
-    fn create_session(
-        &self,
-        session: UserSession,
-    ) -> BoxFuture<'_, Result<UserSession, RepositoryError>> {
-        let sessions = self.sessions.clone();
-        Box::pin(async move {
-            sessions.lock().expect("session lock poisoned").insert(
-                session.token_hash.clone(),
-                (session.user_id, session.expires_at, false),
-            );
-            Ok(session)
-        })
-    }
-
-    fn find_active_session_user(
-        &self,
-        token_hash: String,
-        now: DateTime<Utc>,
-    ) -> BoxFuture<'_, Result<Option<Uuid>, RepositoryError>> {
-        let sessions = self.sessions.clone();
-        let users = self.users.clone();
-        Box::pin(async move {
-            let entry = sessions
-                .lock()
-                .expect("session lock poisoned")
-                .get(&token_hash)
-                .copied();
-            let Some((user_id, expires_at, revoked)) = entry else {
-                return Ok(None);
-            };
-            if revoked || expires_at <= now {
-                return Ok(None);
-            }
-            let exists = users
-                .lock()
-                .expect("user repository lock poisoned")
-                .contains_key(&user_id);
-            Ok(exists.then_some(user_id))
-        })
-    }
-
-    fn revoke_session(&self, token_hash: String) -> BoxFuture<'_, Result<bool, RepositoryError>> {
-        let sessions = self.sessions.clone();
-        Box::pin(async move {
-            let mut guard = sessions.lock().expect("session lock poisoned");
-            match guard.get_mut(&token_hash) {
-                Some((_, _, revoked)) if !*revoked => {
-                    *revoked = true;
-                    Ok(true)
-                }
-                _ => Ok(false),
-            }
-        })
-    }
-
-    fn create(&self, user: User) -> BoxFuture<'_, Result<User, RepositoryError>> {
-        let users = self.users.clone();
-        Box::pin(async move {
-            let mut guard = users.lock().expect("user repository lock poisoned");
-            // 模拟数据库唯一索引，保证大小写规范化后的邮箱不可重复。
-            if guard.values().any(|existing| existing.email == user.email) {
-                return Err(RepositoryError::Conflict);
-            }
-            guard.insert(user.id, user.clone());
-            Ok(user)
-        })
-    }
-
-    fn create_registered(
-        &self,
-        user: User,
-        password_hash: String,
-    ) -> BoxFuture<'_, Result<User, RepositoryError>> {
-        let users = self.users.clone();
-        let password_hashes = self.password_hashes.clone();
-        Box::pin(async move {
-            let mut guard = users.lock().expect("user repository lock poisoned");
-            if guard.values().any(|existing| existing.email == user.email) {
-                return Err(RepositoryError::Conflict);
-            }
-            guard.insert(user.id, user.clone());
-            password_hashes
-                .lock()
-                .expect("password hash lock poisoned")
-                .insert(user.id, password_hash);
-            Ok(user)
-        })
-    }
-
-    fn update(
-        &self,
-        id: Uuid,
-        name: Option<String>,
-        email: Option<String>,
-    ) -> BoxFuture<'_, Result<Option<User>, RepositoryError>> {
-        let users = self.users.clone();
-        Box::pin(async move {
-            let mut guard = users.lock().expect("user repository lock poisoned");
-            // 更新邮箱时排除当前用户，否则未修改邮箱也会被误判为冲突。
-            if guard.values().any(|existing| {
-                existing.id != id && email.as_ref().is_some_and(|email| &existing.email == email)
-            }) {
-                return Err(RepositoryError::Conflict);
-            }
-
-            let Some(user) = guard.get_mut(&id) else {
-                return Ok(None);
-            };
-            if let Some(name) = name {
-                user.name = name;
-            }
-            if let Some(email) = email {
-                user.email = email;
-            }
-            user.updated_at = Utc::now();
-            Ok(Some(user.clone()))
-        })
-    }
-
-    fn delete(&self, id: Uuid) -> BoxFuture<'_, Result<bool, RepositoryError>> {
-        let users = self.users.clone();
-        let password_hashes = self.password_hashes.clone();
-        Box::pin(async move {
-            // `remove` 的返回值同时表达删除是否实际发生。
-            let removed = users
-                .lock()
-                .expect("user repository lock poisoned")
-                .remove(&id)
-                .is_some();
-            password_hashes
-                .lock()
-                .expect("password hash lock poisoned")
-                .remove(&id);
-            Ok(removed)
-        })
-    }
-}
+use common::{InMemoryUserRepository, NotReadyCheck, ReadyCheck};
 
 #[derive(Clone, Default)]
 /// 用户 API 测试不访问行情仓储，提供最小空实现。

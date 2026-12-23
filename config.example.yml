@@ -57,6 +57,8 @@ market:
   # 币安现货公开行情 WebSocket 基址（直连，不经代理），
   # 可用 MARKET_BINANCE_STREAM_URL 覆盖。
   binance_stream_url: "wss://data-stream.binance.vision/stream"
+  # OKX 公开行情与私有账户接口基址，可用 MARKET_OKX_BASE_URL 覆盖。
+  okx_base_url: "https://www.okx.com"
 
 # 可选：交易所请求代理的初始默认值（默认关闭，可在桌面端账户页开关）。
 # 代理开关默认关闭；关闭时所有交易所请求一律直连，不走任何代理。

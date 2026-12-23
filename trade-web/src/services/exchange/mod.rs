@@ -14,8 +14,9 @@ mod profit_history;
 mod proxy;
 
 use std::{
-    collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex as StdMutex},
+    collections::BTreeMap,
+    hash::{Hash, Hasher},
+    sync::Arc,
     time::Duration,
 };
 
@@ -40,7 +41,7 @@ use crate::{
     },
     repository::{
         exchange_proxy_repository::ExchangeProxyRepository,
-        profit_history_repository::ProfitHistoryStore,
+        profit_history_repository::{ProfitHistoryStore, SERVICE_OWNER_KEY},
     },
 };
 
@@ -68,7 +69,27 @@ const MAX_KLINE_LIMIT: u32 = 1000;
 const MAX_BINANCE_CREDENTIAL_LEN: usize = 128;
 
 const PROFIT_HISTORY_SYNC_TTL_SECONDS: i64 = 300;
-type ProfitSyncLocks = Arc<StdMutex<HashMap<(uuid::Uuid, String), Arc<tokio::sync::Mutex<()>>>>>;
+/// 收益同步锁的分片数量，用固定分片替代按账户无限增长的锁表。
+const PROFIT_SYNC_LOCK_SHARDS: usize = 64;
+
+/// 收益历史缓存的调用主体，用于隔离不同主体的缓存数据。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfitHistoryOwner {
+    /// 共享 API Token（服务间调用）。
+    Service,
+    /// 登录用户会话。
+    User(uuid::Uuid),
+}
+
+impl ProfitHistoryOwner {
+    /// 生成写入数据库与锁表的归属键。
+    pub(crate) fn cache_key(self) -> String {
+        match self {
+            Self::Service => SERVICE_OWNER_KEY.to_owned(),
+            Self::User(user_id) => format!("user:{user_id}"),
+        }
+    }
+}
 
 fn floor_day_utc(time: DateTime<Utc>) -> DateTime<Utc> {
     let timestamp = time.timestamp();
@@ -271,6 +292,7 @@ struct NoopProfitHistoryStore;
 impl ProfitHistoryStore for NoopProfitHistoryStore {
     fn load_events(
         &self,
+        _owner_key: String,
         _account_id: uuid::Uuid,
         _exchange: String,
         _start: DateTime<Utc>,
@@ -281,6 +303,7 @@ impl ProfitHistoryStore for NoopProfitHistoryStore {
 
     fn save_events(
         &self,
+        _owner_key: String,
         _account_id: uuid::Uuid,
         _exchange: String,
         _events: Vec<ExchangeProfitEvent>,
@@ -290,6 +313,7 @@ impl ProfitHistoryStore for NoopProfitHistoryStore {
 
     fn load_synced_at(
         &self,
+        _owner_key: String,
         _account_id: uuid::Uuid,
         _exchange: String,
     ) -> BoxFuture<'_, Result<Option<DateTime<Utc>>, crate::repository::RepositoryError>> {
@@ -298,6 +322,7 @@ impl ProfitHistoryStore for NoopProfitHistoryStore {
 
     fn save_synced_at(
         &self,
+        _owner_key: String,
         _account_id: uuid::Uuid,
         _exchange: String,
         _synced_at: DateTime<Utc>,
@@ -307,6 +332,7 @@ impl ProfitHistoryStore for NoopProfitHistoryStore {
 
     fn load_daily_points(
         &self,
+        _owner_key: String,
         _account_id: uuid::Uuid,
         _exchange: String,
         _start_date: chrono::NaiveDate,
@@ -318,6 +344,7 @@ impl ProfitHistoryStore for NoopProfitHistoryStore {
 
     fn save_daily_points(
         &self,
+        _owner_key: String,
         _account_id: uuid::Uuid,
         _exchange: String,
         _points: Vec<ExchangeProfitDailyPoint>,
@@ -336,6 +363,8 @@ pub(crate) struct BinanceExchangeOptions {
     pub(crate) account_base_url: String,
     /// 币安现货公开行情 WebSocket 基址。
     pub(crate) stream_url: String,
+    /// OKX 接口基址。
+    pub(crate) okx_base_url: String,
     /// 运行时代理开关状态。
     pub(crate) proxy: Arc<ExchangeProxyState>,
     /// 代理配置持久化仓储。
@@ -378,7 +407,7 @@ pub struct ExchangeService {
     profit_store: Arc<dyn ProfitHistoryStore>,
     proxy_store: Arc<dyn ExchangeProxyRepository>,
     proxy_state: Arc<ExchangeProxyState>,
-    sync_locks: ProfitSyncLocks,
+    sync_locks: Arc<[tokio::sync::Mutex<()>]>,
     binance_stream: Option<Arc<BinanceSpotStream>>,
 }
 
@@ -416,7 +445,10 @@ impl ExchangeService {
                 false,
                 DEFAULT_EXCHANGE_PROXY_URL.to_owned(),
             )),
-            sync_locks: Arc::new(StdMutex::new(HashMap::new())),
+            sync_locks: std::iter::repeat_with(|| tokio::sync::Mutex::new(()))
+                .take(PROFIT_SYNC_LOCK_SHARDS)
+                .collect::<Vec<_>>()
+                .into(),
             binance_stream: None,
         }
     }
@@ -427,19 +459,19 @@ impl ExchangeService {
         self
     }
 
+    /// 按归属主体、账户和交易所映射到固定分片锁，避免锁表随请求无限增长。
     fn account_sync_lock(
         &self,
+        owner_key: &str,
         account_id: uuid::Uuid,
-        exchange: String,
-    ) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self
-            .sync_locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        locks
-            .entry((account_id, exchange))
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        exchange: &str,
+    ) -> &tokio::sync::Mutex<()> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        owner_key.hash(&mut hasher);
+        account_id.hash(&mut hasher);
+        exchange.hash(&mut hasher);
+        let index = hasher.finish() as usize % self.sync_locks.len();
+        &self.sync_locks[index]
     }
 
     /// 注入按账户维度的收益打点缓存。
@@ -462,13 +494,7 @@ impl ExchangeService {
             ExchangeHttpClient::new(Duration::from_secs(3), options.proxy.clone())?;
         let account_client =
             ExchangeHttpClient::new(Duration::from_secs(8), options.proxy.clone())?;
-        let okx_base_url = std::env::var("MARKET_OKX_BASE_URL")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "https://www.okx.com".to_owned())
-            .trim()
-            .trim_end_matches('/')
-            .to_owned();
+        let okx_base_url = options.okx_base_url.trim().trim_end_matches('/').to_owned();
         let futures_base_url_trimmed = options
             .futures_base_url
             .trim()
@@ -553,7 +579,7 @@ impl ExchangeService {
     /// 交易代码为空、过长或包含非法字符时返回校验错误；行情源不可达或响应
     /// 无法解析时返回 [`AppError::ExchangeUnavailable`]。
     pub async fn ticker(&self, query: ExchangeTickerQuery) -> Result<ExchangeTicker, AppError> {
-        let symbol = super::market_service::normalize_symbol(&query.symbol)?;
+        let symbol = super::validation::normalize_symbol(&query.symbol)?;
         if query.exchange == ExchangeMarket::Binance
             && !self.proxy_state.enabled()
             && let Some(stream) = &self.binance_stream
@@ -573,7 +599,7 @@ impl ExchangeService {
     /// 交易代码非法或 K 线数量超出 `1..=1000` 时返回校验错误；行情源不可达
     /// 或响应无法解析时返回 [`AppError::ExchangeUnavailable`]。
     pub async fn klines(&self, query: ExchangeKlineQuery) -> Result<ExchangeKlineSeries, AppError> {
-        let symbol = super::market_service::normalize_symbol(&query.symbol)?;
+        let symbol = super::validation::normalize_symbol(&query.symbol)?;
         if !(MIN_KLINE_LIMIT..=MAX_KLINE_LIMIT).contains(&query.limit) {
             return Err(AppError::validation(
                 "limit",
@@ -740,7 +766,7 @@ impl ExchangeService {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<ExchangeKline>, AppError> {
-        let symbol = super::market_service::normalize_symbol(symbol)?;
+        let symbol = super::validation::normalize_symbol(symbol)?;
         if start >= end {
             return Err(AppError::validation(
                 "start_time",
@@ -763,7 +789,8 @@ impl ExchangeService {
 
     /// 查询交易所子账户收益波动历史。
     ///
-    /// 凭证仅用于本次上游签名请求，不落库、不写日志。
+    /// 凭证仅用于本次上游签名请求，不落库、不写日志。收益缓存按 `owner`
+    /// 隔离，不同调用主体即使传入相同 `account_id` 也不会互相读写缓存。
     ///
     /// # Errors
     ///
@@ -772,6 +799,7 @@ impl ExchangeService {
     pub async fn profit_history(
         &self,
         request: ExchangeProfitHistoryRequest,
+        owner: ProfitHistoryOwner,
     ) -> Result<ExchangeProfitHistory, AppError> {
         let api_key = request.api_key.trim().to_owned();
         if api_key.is_empty() || api_key.len() > MAX_BINANCE_CREDENTIAL_LEN {
@@ -803,20 +831,21 @@ impl ExchangeService {
             ));
         }
         let exchange_key = request.exchange.as_str().to_owned();
+        let owner_key = owner.cache_key();
         let range = request.range;
         let account_kind = request.account_kind;
         let now = Utc::now();
 
         if let Some(account_id) = request.account_id {
-            // 同一账户的收益同步串行化，避免并发点击多个时间范围重复拉取交易所数据。
-            let sync_lock = self.account_sync_lock(account_id, exchange_key.clone());
+            // 同一归属主体与账户的收益同步串行化，避免并发点击多个时间范围重复拉取交易所数据。
+            let sync_lock = self.account_sync_lock(&owner_key, account_id, &exchange_key);
             let _sync_guard = sync_lock.lock().await;
             let buckets = profit_history::profit_buckets(range, now);
             let needed_start = buckets[0].0;
             let needed_end = buckets.last().map_or(now, |(_, end)| *end);
             let synced_at = match self
                 .profit_store
-                .load_synced_at(account_id, exchange_key.clone())
+                .load_synced_at(owner_key.clone(), account_id, exchange_key.clone())
                 .await
             {
                 Ok(synced_at) => synced_at,
@@ -830,6 +859,7 @@ impl ExchangeService {
                 match self
                     .profit_store
                     .load_daily_points(
+                        owner_key.clone(),
                         account_id,
                         exchange_key.clone(),
                         needed_start.date_naive(),
@@ -864,7 +894,13 @@ impl ExchangeService {
             let cached_events = if range == ExchangeProfitRange::Day {
                 match self
                     .profit_store
-                    .load_events(account_id, exchange_key.clone(), needed_start, now)
+                    .load_events(
+                        owner_key.clone(),
+                        account_id,
+                        exchange_key.clone(),
+                        needed_start,
+                        now,
+                    )
                     .await
                 {
                     Ok(events) => events,
@@ -924,21 +960,31 @@ impl ExchangeService {
                         .collect();
                     if let Err(error) = self
                         .profit_store
-                        .save_events(account_id, exchange_key.clone(), recent_events.clone())
+                        .save_events(
+                            owner_key.clone(),
+                            account_id,
+                            exchange_key.clone(),
+                            recent_events.clone(),
+                        )
                         .await
                     {
                         tracing::warn!(error = %error, "failed to persist recent profit events");
                     }
                     if let Err(error) = self
                         .profit_store
-                        .save_daily_points(account_id, exchange_key.clone(), daily_points.clone())
+                        .save_daily_points(
+                            owner_key.clone(),
+                            account_id,
+                            exchange_key.clone(),
+                            daily_points.clone(),
+                        )
                         .await
                     {
                         tracing::warn!(error = %error, "failed to persist daily profit points");
                     }
                     if let Err(error) = self
                         .profit_store
-                        .save_synced_at(account_id, exchange_key.clone(), now)
+                        .save_synced_at(owner_key.clone(), account_id, exchange_key.clone(), now)
                         .await
                     {
                         tracing::warn!(error = %error, "failed to persist profit sync time");
@@ -947,7 +993,13 @@ impl ExchangeService {
                     if range == ExchangeProfitRange::Day {
                         let merged = self
                             .profit_store
-                            .load_events(account_id, exchange_key.clone(), needed_start, now)
+                            .load_events(
+                                owner_key.clone(),
+                                account_id,
+                                exchange_key.clone(),
+                                needed_start,
+                                now,
+                            )
                             .await
                             .unwrap_or(recent_events);
                         Ok(profit_history::build_profit_history(
@@ -960,6 +1012,7 @@ impl ExchangeService {
                         let daily = self
                             .profit_store
                             .load_daily_points(
+                                owner_key.clone(),
                                 account_id,
                                 exchange_key.clone(),
                                 needed_start.date_naive(),
@@ -1039,7 +1092,7 @@ impl ExchangeService {
         &self,
         query: ExchangeOrderBookQuery,
     ) -> Result<ExchangeOrderBook, crate::error::AppError> {
-        let symbol = super::market_service::normalize_symbol(&query.symbol)?;
+        let symbol = super::validation::normalize_symbol(&query.symbol)?;
         if !matches!(query.limit, 5 | 10 | 20 | 50 | 100 | 500 | 1000 | 5000) {
             return Err(crate::error::AppError::validation(
                 "limit",
@@ -1056,5 +1109,25 @@ impl ExchangeService {
             stream.subscribe_depth(&symbol);
         }
         self.source.depth(query.exchange, symbol, query.limit).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProfitHistoryOwner;
+
+    #[test]
+    fn owner_cache_keys_are_distinct_per_principal() {
+        let user_id = uuid::Uuid::from_u128(7);
+
+        assert_eq!(ProfitHistoryOwner::Service.cache_key(), "service");
+        assert_eq!(
+            ProfitHistoryOwner::User(user_id).cache_key(),
+            format!("user:{user_id}")
+        );
+        assert_ne!(
+            ProfitHistoryOwner::Service.cache_key(),
+            ProfitHistoryOwner::User(user_id).cache_key()
+        );
     }
 }

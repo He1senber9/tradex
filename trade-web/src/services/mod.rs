@@ -13,12 +13,14 @@ mod strategy_service;
 mod strategy_template_service;
 mod strategy_validation;
 mod user_service;
+mod validation;
 
 pub use auth_service::AuthService;
 pub use backtest_service::BacktestService;
 pub(crate) use exchange::{BinanceExchangeOptions, DEFAULT_EXCHANGE_PROXY_URL, ExchangeProxyState};
 pub use exchange::{
     ExchangeAccountSource, ExchangeLatencyProbe, ExchangeMarketSource, ExchangeService,
+    ProfitHistoryOwner,
 };
 pub use market_service::MarketQuoteService;
 pub use order_service::OrderService;

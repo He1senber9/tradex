@@ -225,3 +225,15 @@ Daily profit point storage per account:
 - `bus_klines`: cached historical OHLCV data keyed by exchange, symbol,
   interval and open time.
 - `bus_backtest_runs`: stored backtest request/result records.
+
+## `0017_scope_profit_history_cache_by_owner.sql`
+
+Scopes the profit history cache by caller identity:
+
+- Adds `owner_key` to `bus_account_profit_events`,
+  `bus_account_profit_syncs` and `bus_account_profit_daily_points`
+  (`service` for shared API tokens, `user:<uuid>` for user sessions).
+- Existing rows default to `service`.
+- Replaces the account-scoped unique and lookup indexes with indexes prefixed
+  by `owner_key` so different callers never read or overwrite each other's
+  cached profit history for the same client-supplied `account_id`.

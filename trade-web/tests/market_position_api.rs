@@ -2,17 +2,14 @@
 //!
 //! 测试通过内存仓储替换 PostgreSQL，覆盖 HTTP 契约、鉴权、校验和业务流程。
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 
 use axum::{
     Router,
     body::{Body, to_bytes},
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use futures::future::BoxFuture;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -20,24 +17,15 @@ use tower::ServiceExt;
 use trade_web::{
     app,
     error::AppError,
-    health::ReadinessCheck,
     models::{
-        auth::UserSession,
         binance::{BinancePosition, BinancePositionSide},
         market::{
             ExchangeKline, ExchangeLatency, ExchangeLatencyList, ExchangeOrderBook,
-            ExchangeOrderBookLevel, ExchangeTicker, KlineInterval, MarketQuote,
+            ExchangeOrderBookLevel, ExchangeTicker, KlineInterval,
         },
-        order::{Order, OrderStatus},
-        position::Position,
-        strategy::Strategy,
-        strategy_template::StrategyTemplate,
         user::User,
     },
-    repository::{
-        MarketQuoteRepository, OrderRepository, PositionRepository, RepositoryError,
-        StrategyRepository, StrategyTemplateRepository, UserRepository,
-    },
+    repository::MarketQuoteRepository,
     services::{
         AuthService, BacktestService, ExchangeAccountSource, ExchangeLatencyProbe,
         ExchangeMarketSource, ExchangeService, MarketQuoteService, OrderService, PositionService,
@@ -49,701 +37,13 @@ use uuid::Uuid;
 
 const API_TOKEN: &str = "test-token-with-at-least-32-characters";
 
-#[derive(Clone, Default)]
-struct ReadyCheck;
+mod common;
 
-impl ReadinessCheck for ReadyCheck {
-    fn check(&self) -> BoxFuture<'_, Result<(), String>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
-type InMemorySession = (Uuid, DateTime<Utc>, bool);
-
-#[derive(Clone, Default)]
-struct InMemoryUserRepository {
-    users: Arc<Mutex<HashMap<Uuid, User>>>,
-    password_hashes: Arc<Mutex<HashMap<Uuid, String>>>,
-    sessions: Arc<Mutex<HashMap<String, InMemorySession>>>,
-}
-
-impl InMemoryUserRepository {
-    fn seed(&self, user: User) {
-        self.users
-            .lock()
-            .expect("user repository lock poisoned")
-            .insert(user.id, user);
-    }
-}
-
-impl UserRepository for InMemoryUserRepository {
-    fn list(
-        &self,
-        limit: i64,
-        offset: i64,
-    ) -> BoxFuture<'_, Result<(Vec<User>, i64), RepositoryError>> {
-        let users = self.users.clone();
-        Box::pin(async move {
-            let guard = users.lock().expect("user repository lock poisoned");
-            let mut users: Vec<_> = guard.values().cloned().collect();
-            users.sort_by_key(|left| left.created_at);
-            let total = users.len() as i64;
-            let page = users
-                .into_iter()
-                .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-                .take(usize::try_from(limit).unwrap_or(0))
-                .collect();
-            Ok((page, total))
-        })
-    }
-
-    fn find_by_id(&self, id: Uuid) -> BoxFuture<'_, Result<Option<User>, RepositoryError>> {
-        let users = self.users.clone();
-        Box::pin(async move {
-            Ok(users
-                .lock()
-                .expect("user repository lock poisoned")
-                .get(&id)
-                .cloned())
-        })
-    }
-
-    fn find_credentials_by_email(
-        &self,
-        email: String,
-    ) -> BoxFuture<'_, Result<Option<(User, String)>, RepositoryError>> {
-        let users = self.users.clone();
-        let password_hashes = self.password_hashes.clone();
-        Box::pin(async move {
-            let user = users
-                .lock()
-                .expect("user repository lock poisoned")
-                .values()
-                .find(|user| user.email == email)
-                .cloned();
-            let Some(user) = user else {
-                return Ok(None);
-            };
-            let hash = password_hashes
-                .lock()
-                .expect("password hash lock poisoned")
-                .get(&user.id)
-                .cloned();
-            Ok(hash.map(|hash| (user, hash)))
-        })
-    }
-
-    fn create_session(
-        &self,
-        session: UserSession,
-    ) -> BoxFuture<'_, Result<UserSession, RepositoryError>> {
-        let sessions = self.sessions.clone();
-        Box::pin(async move {
-            sessions.lock().expect("session lock poisoned").insert(
-                session.token_hash.clone(),
-                (session.user_id, session.expires_at, false),
-            );
-            Ok(session)
-        })
-    }
-
-    fn find_active_session_user(
-        &self,
-        token_hash: String,
-        now: DateTime<Utc>,
-    ) -> BoxFuture<'_, Result<Option<Uuid>, RepositoryError>> {
-        let sessions = self.sessions.clone();
-        let users = self.users.clone();
-        Box::pin(async move {
-            let entry = sessions
-                .lock()
-                .expect("session lock poisoned")
-                .get(&token_hash)
-                .copied();
-            let Some((user_id, expires_at, revoked)) = entry else {
-                return Ok(None);
-            };
-            if revoked || expires_at <= now {
-                return Ok(None);
-            }
-            let exists = users
-                .lock()
-                .expect("user repository lock poisoned")
-                .contains_key(&user_id);
-            Ok(exists.then_some(user_id))
-        })
-    }
-
-    fn revoke_session(&self, token_hash: String) -> BoxFuture<'_, Result<bool, RepositoryError>> {
-        let sessions = self.sessions.clone();
-        Box::pin(async move {
-            let mut guard = sessions.lock().expect("session lock poisoned");
-            match guard.get_mut(&token_hash) {
-                Some((_, _, revoked)) if !*revoked => {
-                    *revoked = true;
-                    Ok(true)
-                }
-                _ => Ok(false),
-            }
-        })
-    }
-
-    fn create(&self, user: User) -> BoxFuture<'_, Result<User, RepositoryError>> {
-        let users = self.users.clone();
-        Box::pin(async move {
-            let mut guard = users.lock().expect("user repository lock poisoned");
-            if guard.values().any(|existing| existing.email == user.email) {
-                return Err(RepositoryError::Conflict);
-            }
-            guard.insert(user.id, user.clone());
-            Ok(user)
-        })
-    }
-
-    fn create_registered(
-        &self,
-        user: User,
-        password_hash: String,
-    ) -> BoxFuture<'_, Result<User, RepositoryError>> {
-        let users = self.users.clone();
-        let password_hashes = self.password_hashes.clone();
-        Box::pin(async move {
-            let mut guard = users.lock().expect("user repository lock poisoned");
-            if guard.values().any(|existing| existing.email == user.email) {
-                return Err(RepositoryError::Conflict);
-            }
-            guard.insert(user.id, user.clone());
-            password_hashes
-                .lock()
-                .expect("password hash lock poisoned")
-                .insert(user.id, password_hash);
-            Ok(user)
-        })
-    }
-
-    fn update(
-        &self,
-        _id: Uuid,
-        _name: Option<String>,
-        _email: Option<String>,
-    ) -> BoxFuture<'_, Result<Option<User>, RepositoryError>> {
-        Box::pin(async { Ok(None) })
-    }
-
-    fn delete(&self, id: Uuid) -> BoxFuture<'_, Result<bool, RepositoryError>> {
-        let users = self.users.clone();
-        Box::pin(async move {
-            Ok(users
-                .lock()
-                .expect("user repository lock poisoned")
-                .remove(&id)
-                .is_some())
-        })
-    }
-}
-
-#[derive(Clone, Default)]
-struct InMemoryMarketRepository {
-    quotes: Arc<Mutex<HashMap<Uuid, MarketQuote>>>,
-}
-
-impl MarketQuoteRepository for InMemoryMarketRepository {
-    fn list(
-        &self,
-        limit: i64,
-        offset: i64,
-    ) -> BoxFuture<'_, Result<(Vec<MarketQuote>, i64), RepositoryError>> {
-        let quotes = self.quotes.clone();
-        Box::pin(async move {
-            let guard = quotes.lock().expect("market repository lock poisoned");
-            let mut items: Vec<_> = guard.values().cloned().collect();
-            items.sort_by(|left, right| left.symbol.cmp(&right.symbol));
-            let total = items.len() as i64;
-            let page = items
-                .into_iter()
-                .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-                .take(usize::try_from(limit).unwrap_or(0))
-                .collect();
-            Ok((page, total))
-        })
-    }
-
-    fn find_by_id(&self, id: Uuid) -> BoxFuture<'_, Result<Option<MarketQuote>, RepositoryError>> {
-        let quotes = self.quotes.clone();
-        Box::pin(async move {
-            Ok(quotes
-                .lock()
-                .expect("market repository lock poisoned")
-                .get(&id)
-                .cloned())
-        })
-    }
-
-    fn find_by_symbols(
-        &self,
-        symbols: &[String],
-    ) -> BoxFuture<'_, Result<Vec<MarketQuote>, RepositoryError>> {
-        let quotes = self.quotes.clone();
-        let symbols = symbols.to_vec();
-        Box::pin(async move {
-            let guard = quotes.lock().expect("market repository lock poisoned");
-            Ok(guard
-                .values()
-                .filter(|quote| symbols.contains(&quote.symbol))
-                .cloned()
-                .collect())
-        })
-    }
-
-    fn create(&self, quote: MarketQuote) -> BoxFuture<'_, Result<MarketQuote, RepositoryError>> {
-        let quotes = self.quotes.clone();
-        Box::pin(async move {
-            let mut guard = quotes.lock().expect("market repository lock poisoned");
-            if guard
-                .values()
-                .any(|existing| existing.symbol == quote.symbol)
-            {
-                return Err(RepositoryError::Conflict);
-            }
-            guard.insert(quote.id, quote.clone());
-            Ok(quote)
-        })
-    }
-
-    fn update(
-        &self,
-        id: Uuid,
-        name: Option<String>,
-        price: Option<Decimal>,
-        change_percent: Option<Decimal>,
-    ) -> BoxFuture<'_, Result<Option<MarketQuote>, RepositoryError>> {
-        let quotes = self.quotes.clone();
-        Box::pin(async move {
-            let mut guard = quotes.lock().expect("market repository lock poisoned");
-            let Some(quote) = guard.get_mut(&id) else {
-                return Ok(None);
-            };
-            if let Some(name) = name {
-                quote.name = name;
-            }
-            if let Some(price) = price {
-                quote.price = price;
-            }
-            if let Some(change_percent) = change_percent {
-                quote.change_percent = change_percent;
-            }
-            quote.updated_at = Utc::now();
-            Ok(Some(quote.clone()))
-        })
-    }
-
-    fn delete(&self, id: Uuid) -> BoxFuture<'_, Result<bool, RepositoryError>> {
-        let quotes = self.quotes.clone();
-        Box::pin(async move {
-            Ok(quotes
-                .lock()
-                .expect("market repository lock poisoned")
-                .remove(&id)
-                .is_some())
-        })
-    }
-}
-
-#[derive(Clone, Default)]
-struct InMemoryPositionRepository {
-    positions: Arc<Mutex<HashMap<Uuid, Position>>>,
-}
-
-impl PositionRepository for InMemoryPositionRepository {
-    fn list(
-        &self,
-        limit: i64,
-        offset: i64,
-        user_id: Option<Uuid>,
-    ) -> BoxFuture<'_, Result<(Vec<Position>, i64), RepositoryError>> {
-        let positions = self.positions.clone();
-        Box::pin(async move {
-            let guard = positions.lock().expect("position repository lock poisoned");
-            let mut items: Vec<_> = guard
-                .values()
-                .filter(|position| user_id.is_none_or(|id| position.user_id == id))
-                .cloned()
-                .collect();
-            items.sort_by(|left, right| {
-                left.created_at
-                    .cmp(&right.created_at)
-                    .then_with(|| left.id.cmp(&right.id))
-            });
-            let total = items.len() as i64;
-            let page = items
-                .into_iter()
-                .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-                .take(usize::try_from(limit).unwrap_or(0))
-                .collect();
-            Ok((page, total))
-        })
-    }
-
-    fn find_by_id(&self, id: Uuid) -> BoxFuture<'_, Result<Option<Position>, RepositoryError>> {
-        let positions = self.positions.clone();
-        Box::pin(async move {
-            Ok(positions
-                .lock()
-                .expect("position repository lock poisoned")
-                .get(&id)
-                .cloned())
-        })
-    }
-
-    fn create(&self, position: Position) -> BoxFuture<'_, Result<Position, RepositoryError>> {
-        let positions = self.positions.clone();
-        Box::pin(async move {
-            let mut guard = positions.lock().expect("position repository lock poisoned");
-            if guard.values().any(|existing| {
-                existing.user_id == position.user_id && existing.symbol == position.symbol
-            }) {
-                return Err(RepositoryError::Conflict);
-            }
-            guard.insert(position.id, position.clone());
-            Ok(position)
-        })
-    }
-
-    fn update(
-        &self,
-        id: Uuid,
-        quantity: Option<i64>,
-        avg_cost: Option<Decimal>,
-    ) -> BoxFuture<'_, Result<Option<Position>, RepositoryError>> {
-        let positions = self.positions.clone();
-        Box::pin(async move {
-            let mut guard = positions.lock().expect("position repository lock poisoned");
-            let Some(position) = guard.get_mut(&id) else {
-                return Ok(None);
-            };
-            if let Some(quantity) = quantity {
-                position.quantity = quantity;
-            }
-            if let Some(avg_cost) = avg_cost {
-                position.avg_cost = avg_cost;
-            }
-            position.updated_at = Utc::now();
-            Ok(Some(position.clone()))
-        })
-    }
-
-    fn delete(&self, id: Uuid) -> BoxFuture<'_, Result<bool, RepositoryError>> {
-        let positions = self.positions.clone();
-        Box::pin(async move {
-            Ok(positions
-                .lock()
-                .expect("position repository lock poisoned")
-                .remove(&id)
-                .is_some())
-        })
-    }
-}
-
-#[derive(Clone, Default)]
-struct InMemoryOrderRepository {
-    orders: Arc<Mutex<HashMap<Uuid, Order>>>,
-}
-
-impl OrderRepository for InMemoryOrderRepository {
-    fn list(
-        &self,
-        limit: i64,
-        offset: i64,
-        user_id: Option<Uuid>,
-        status: Option<String>,
-    ) -> BoxFuture<'_, Result<(Vec<Order>, i64), RepositoryError>> {
-        let orders = self.orders.clone();
-        Box::pin(async move {
-            let guard = orders.lock().expect("order repository lock poisoned");
-            let mut items: Vec<_> = guard
-                .values()
-                .filter(|order| user_id.is_none_or(|id| order.user_id == id))
-                .filter(|order| {
-                    status
-                        .as_deref()
-                        .is_none_or(|value| order.status.as_str() == value)
-                })
-                .cloned()
-                .collect();
-            items.sort_by_key(|order| order.created_at);
-            let total = items.len() as i64;
-            let page = items
-                .into_iter()
-                .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-                .take(usize::try_from(limit).unwrap_or(0))
-                .collect();
-            Ok((page, total))
-        })
-    }
-
-    fn find_by_id(&self, id: Uuid) -> BoxFuture<'_, Result<Option<Order>, RepositoryError>> {
-        let orders = self.orders.clone();
-        Box::pin(async move {
-            Ok(orders
-                .lock()
-                .expect("order repository lock poisoned")
-                .get(&id)
-                .cloned())
-        })
-    }
-
-    fn create(&self, order: Order) -> BoxFuture<'_, Result<Order, RepositoryError>> {
-        let orders = self.orders.clone();
-        Box::pin(async move {
-            orders
-                .lock()
-                .expect("order repository lock poisoned")
-                .insert(order.id, order.clone());
-            Ok(order)
-        })
-    }
-
-    fn update_status(
-        &self,
-        id: Uuid,
-        status: OrderStatus,
-    ) -> BoxFuture<'_, Result<Option<Order>, RepositoryError>> {
-        let orders = self.orders.clone();
-        Box::pin(async move {
-            let mut guard = orders.lock().expect("order repository lock poisoned");
-            let Some(order) = guard.get_mut(&id) else {
-                return Ok(None);
-            };
-            order.status = status;
-            order.updated_at = Utc::now();
-            Ok(Some(order.clone()))
-        })
-    }
-
-    fn delete(&self, id: Uuid) -> BoxFuture<'_, Result<bool, RepositoryError>> {
-        let orders = self.orders.clone();
-        Box::pin(async move {
-            Ok(orders
-                .lock()
-                .expect("order repository lock poisoned")
-                .remove(&id)
-                .is_some())
-        })
-    }
-}
-
-#[derive(Clone, Default)]
-struct InMemoryStrategyRepository {
-    strategies: Arc<Mutex<HashMap<Uuid, Strategy>>>,
-}
-
-impl StrategyRepository for InMemoryStrategyRepository {
-    fn list(
-        &self,
-        limit: i64,
-        offset: i64,
-    ) -> BoxFuture<'_, Result<(Vec<Strategy>, i64), RepositoryError>> {
-        let strategies = self.strategies.clone();
-        Box::pin(async move {
-            let guard = strategies
-                .lock()
-                .expect("strategy repository lock poisoned");
-            let mut items: Vec<_> = guard.values().cloned().collect();
-            items.sort_by_key(|item| item.created_at);
-            let total = items.len() as i64;
-            let page = items
-                .into_iter()
-                .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-                .take(usize::try_from(limit).unwrap_or(0))
-                .collect();
-            Ok((page, total))
-        })
-    }
-
-    fn find_by_id(&self, id: Uuid) -> BoxFuture<'_, Result<Option<Strategy>, RepositoryError>> {
-        let strategies = self.strategies.clone();
-        Box::pin(async move {
-            Ok(strategies
-                .lock()
-                .expect("strategy repository lock poisoned")
-                .get(&id)
-                .cloned())
-        })
-    }
-
-    fn create(&self, strategy: Strategy) -> BoxFuture<'_, Result<Strategy, RepositoryError>> {
-        let strategies = self.strategies.clone();
-        Box::pin(async move {
-            let mut guard = strategies
-                .lock()
-                .expect("strategy repository lock poisoned");
-            if guard
-                .values()
-                .any(|existing| existing.name.eq_ignore_ascii_case(&strategy.name))
-            {
-                return Err(RepositoryError::Conflict);
-            }
-            guard.insert(strategy.id, strategy.clone());
-            Ok(strategy)
-        })
-    }
-
-    fn update(
-        &self,
-        id: Uuid,
-        name: Option<String>,
-        strategy_type: Option<String>,
-        symbol: Option<String>,
-        parameters: Option<Value>,
-    ) -> BoxFuture<'_, Result<Option<Strategy>, RepositoryError>> {
-        let strategies = self.strategies.clone();
-        Box::pin(async move {
-            let mut guard = strategies
-                .lock()
-                .expect("strategy repository lock poisoned");
-            if let Some(name) = &name
-                && guard
-                    .values()
-                    .any(|existing| existing.id != id && existing.name.eq_ignore_ascii_case(name))
-            {
-                return Err(RepositoryError::Conflict);
-            }
-            let Some(strategy) = guard.get_mut(&id) else {
-                return Ok(None);
-            };
-            if let Some(name) = name {
-                strategy.name = name;
-            }
-            if let Some(strategy_type) = strategy_type {
-                strategy.strategy_type = strategy_type;
-            }
-            if let Some(symbol) = symbol {
-                strategy.symbol = symbol;
-            }
-            if let Some(parameters) = parameters {
-                strategy.parameters = parameters;
-            }
-            strategy.updated_at = Utc::now();
-            Ok(Some(strategy.clone()))
-        })
-    }
-
-    fn delete(&self, id: Uuid) -> BoxFuture<'_, Result<bool, RepositoryError>> {
-        let strategies = self.strategies.clone();
-        Box::pin(async move {
-            Ok(strategies
-                .lock()
-                .expect("strategy repository lock poisoned")
-                .remove(&id)
-                .is_some())
-        })
-    }
-}
-
-#[derive(Clone, Default)]
-struct InMemoryStrategyTemplateRepository {
-    templates: Arc<Mutex<HashMap<Uuid, StrategyTemplate>>>,
-}
-
-impl StrategyTemplateRepository for InMemoryStrategyTemplateRepository {
-    fn list(
-        &self,
-        limit: i64,
-        offset: i64,
-    ) -> BoxFuture<'_, Result<(Vec<StrategyTemplate>, i64), RepositoryError>> {
-        let templates = self.templates.clone();
-        Box::pin(async move {
-            let guard = templates.lock().expect("template repository lock poisoned");
-            let mut items: Vec<_> = guard.values().cloned().collect();
-            items.sort_by_key(|item| item.created_at);
-            let total = items.len() as i64;
-            let page = items
-                .into_iter()
-                .skip(usize::try_from(offset).unwrap_or(usize::MAX))
-                .take(usize::try_from(limit).unwrap_or(0))
-                .collect();
-            Ok((page, total))
-        })
-    }
-
-    fn find_by_id(
-        &self,
-        id: Uuid,
-    ) -> BoxFuture<'_, Result<Option<StrategyTemplate>, RepositoryError>> {
-        let templates = self.templates.clone();
-        Box::pin(async move {
-            Ok(templates
-                .lock()
-                .expect("template repository lock poisoned")
-                .get(&id)
-                .cloned())
-        })
-    }
-
-    fn create(
-        &self,
-        template: StrategyTemplate,
-    ) -> BoxFuture<'_, Result<StrategyTemplate, RepositoryError>> {
-        let templates = self.templates.clone();
-        Box::pin(async move {
-            let mut guard = templates.lock().expect("template repository lock poisoned");
-            if guard
-                .values()
-                .any(|existing| existing.name.eq_ignore_ascii_case(&template.name))
-            {
-                return Err(RepositoryError::Conflict);
-            }
-            guard.insert(template.id, template.clone());
-            Ok(template)
-        })
-    }
-
-    fn update(
-        &self,
-        id: Uuid,
-        name: Option<String>,
-        strategy_type: Option<String>,
-        default_parameters: Option<String>,
-    ) -> BoxFuture<'_, Result<Option<StrategyTemplate>, RepositoryError>> {
-        let templates = self.templates.clone();
-        Box::pin(async move {
-            let mut guard = templates.lock().expect("template repository lock poisoned");
-            if let Some(name) = &name
-                && guard
-                    .values()
-                    .any(|existing| existing.id != id && existing.name.eq_ignore_ascii_case(name))
-            {
-                return Err(RepositoryError::Conflict);
-            }
-            let Some(template) = guard.get_mut(&id) else {
-                return Ok(None);
-            };
-            if let Some(name) = name {
-                template.name = name;
-            }
-            if let Some(strategy_type) = strategy_type {
-                template.strategy_type = strategy_type;
-            }
-            if let Some(default_parameters) = default_parameters {
-                template.default_parameters = serde_json::from_str(&default_parameters)
-                    .expect("default parameters must be valid JSON");
-            }
-            template.updated_at = Utc::now();
-            Ok(Some(template.clone()))
-        })
-    }
-
-    fn delete(&self, id: Uuid) -> BoxFuture<'_, Result<bool, RepositoryError>> {
-        let templates = self.templates.clone();
-        Box::pin(async move {
-            Ok(templates
-                .lock()
-                .expect("template repository lock poisoned")
-                .remove(&id)
-                .is_some())
-        })
-    }
-}
+use common::{
+    InMemoryMarketRepository, InMemoryOrderRepository, InMemoryPositionRepository,
+    InMemoryStrategyRepository, InMemoryStrategyTemplateRepository, InMemoryUserRepository,
+    ReadyCheck,
+};
 
 /// 返回固定行情快照的数据源，避免测试访问外部网络。
 struct StubExchangeSource;
@@ -1092,6 +392,169 @@ async fn market_and_position_routes_require_auth() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, _, _) = call(&app, Method::GET, "/api/v1/positions", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn all_protected_routes_require_bearer_token() {
+    let (app, _) = test_app();
+    let some_id = Uuid::new_v4();
+    let routes: Vec<(Method, String)> = vec![
+        (Method::GET, "/api/v1/users".to_owned()),
+        (Method::POST, "/api/v1/users".to_owned()),
+        (Method::GET, format!("/api/v1/users/{some_id}")),
+        (Method::PATCH, format!("/api/v1/users/{some_id}")),
+        (Method::DELETE, format!("/api/v1/users/{some_id}")),
+        (Method::GET, "/api/v1/market/quotes".to_owned()),
+        (Method::POST, "/api/v1/market/quotes".to_owned()),
+        (Method::GET, format!("/api/v1/market/quotes/{some_id}")),
+        (Method::PATCH, format!("/api/v1/market/quotes/{some_id}")),
+        (Method::DELETE, format!("/api/v1/market/quotes/{some_id}")),
+        (
+            Method::POST,
+            "/api/v1/market/exchange/binance/positions".to_owned(),
+        ),
+        (
+            Method::POST,
+            "/api/v1/market/exchange/subaccounts/overview".to_owned(),
+        ),
+        (
+            Method::POST,
+            "/api/v1/market/exchange/subaccounts/profit-history".to_owned(),
+        ),
+        (
+            Method::GET,
+            "/api/v1/market/exchange/proxy-setting".to_owned(),
+        ),
+        (
+            Method::PUT,
+            "/api/v1/market/exchange/proxy-setting".to_owned(),
+        ),
+        (Method::GET, "/api/v1/positions".to_owned()),
+        (Method::POST, "/api/v1/positions".to_owned()),
+        (Method::GET, format!("/api/v1/positions/{some_id}")),
+        (Method::PATCH, format!("/api/v1/positions/{some_id}")),
+        (Method::DELETE, format!("/api/v1/positions/{some_id}")),
+        (Method::GET, "/api/v1/orders".to_owned()),
+        (Method::POST, "/api/v1/orders".to_owned()),
+        (Method::GET, format!("/api/v1/orders/{some_id}")),
+        (Method::PATCH, format!("/api/v1/orders/{some_id}")),
+        (Method::DELETE, format!("/api/v1/orders/{some_id}")),
+        (Method::GET, "/api/v1/strategies".to_owned()),
+        (Method::POST, "/api/v1/strategies".to_owned()),
+        (Method::GET, format!("/api/v1/strategies/{some_id}")),
+        (Method::PATCH, format!("/api/v1/strategies/{some_id}")),
+        (Method::DELETE, format!("/api/v1/strategies/{some_id}")),
+        (Method::GET, "/api/v1/strategy-templates".to_owned()),
+        (Method::POST, "/api/v1/strategy-templates".to_owned()),
+        (Method::GET, format!("/api/v1/strategy-templates/{some_id}")),
+        (
+            Method::PATCH,
+            format!("/api/v1/strategy-templates/{some_id}"),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/v1/strategy-templates/{some_id}"),
+        ),
+        (Method::POST, "/api/v1/backtests".to_owned()),
+        (Method::POST, "/api/v1/auth/logout".to_owned()),
+        (Method::GET, "/api/v1/auth/me".to_owned()),
+    ];
+
+    for (method, uri) in routes {
+        let (status, _, body) = call(&app, method.clone(), &uri, None, None).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {uri} should require authentication, got {body}"
+        );
+        let (status, _, _) = call(&app, method.clone(), &uri, Some("invalid-token"), None).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {uri} should reject an invalid token"
+        );
+    }
+}
+
+#[tokio::test]
+async fn session_users_cannot_access_service_only_management_routes() {
+    let (app, seed_user_id) = test_app();
+
+    let (status, _, registered) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/register",
+        None,
+        Some(json!({
+            "name": "Carol",
+            "email": "carol@example.com",
+            "password": "correct horse battery staple"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let carol_id = registered["id"]
+        .as_str()
+        .expect("user id should be returned");
+
+    let (status, _, login) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        Some(json!({
+            "email": "carol@example.com",
+            "password": "correct horse battery staple"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let session = Some(login["token"].as_str().expect("token should be returned"));
+
+    for (method, uri) in [
+        (Method::GET, "/api/v1/users".to_owned()),
+        (Method::POST, "/api/v1/users".to_owned()),
+        (Method::GET, format!("/api/v1/users/{seed_user_id}")),
+        (Method::PATCH, format!("/api/v1/users/{seed_user_id}")),
+        (Method::DELETE, format!("/api/v1/users/{seed_user_id}")),
+        (Method::POST, "/api/v1/market/quotes".to_owned()),
+        (
+            Method::PATCH,
+            format!("/api/v1/market/quotes/{}", Uuid::new_v4()),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/v1/market/quotes/{}", Uuid::new_v4()),
+        ),
+    ] {
+        let (status, _, body) = call(&app, method.clone(), &uri, session, None).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{method} {uri} should be service-only, got {body}"
+        );
+    }
+
+    // 会话用户可以读取并更新自己的用户资料，但不能越权操作其他用户。
+    let (status, _, _) = call(
+        &app,
+        Method::GET,
+        &format!("/api/v1/users/{carol_id}"),
+        session,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, updated) = call(
+        &app,
+        Method::PATCH,
+        &format!("/api/v1/users/{carol_id}"),
+        session,
+        Some(json!({ "name": "Carol Updated" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(updated["name"], "Carol Updated");
 }
 
 #[tokio::test]

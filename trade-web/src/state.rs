@@ -17,7 +17,7 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 /// HTTP 层运行设置。
 pub struct AppSettings {
     // 这些字段只在 crate 内使用，避免外部调用方直接读取共享密钥。
@@ -31,6 +31,23 @@ pub struct AppSettings {
     pub(crate) request_body_limit: usize,
     /// 请求未指定 `Accept-Language` 时使用的默认响应语言。
     pub(crate) default_locale: Locale,
+}
+
+impl std::fmt::Debug for AppSettings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 共享 API Token 不应出现在任何日志或调试输出中。
+        formatter
+            .debug_struct("AppSettings")
+            .field(
+                "api_tokens",
+                &format_args!("<{} redacted>", self.api_tokens.len()),
+            )
+            .field("cors_allowed_origins", &self.cors_allowed_origins)
+            .field("request_timeout", &self.request_timeout)
+            .field("request_body_limit", &self.request_body_limit)
+            .field("default_locale", &self.default_locale)
+            .finish()
+    }
 }
 
 impl AppSettings {
@@ -202,4 +219,18 @@ pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
             difference | (left ^ right)
         })
         == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppSettings;
+
+    #[test]
+    fn debug_redacts_api_tokens() {
+        let settings = AppSettings::new("token-that-must-not-be-logged-123456");
+
+        let rendered = format!("{settings:?}");
+        assert!(!rendered.contains("token-that-must-not-be-logged"));
+        assert!(rendered.contains("redacted"));
+    }
 }

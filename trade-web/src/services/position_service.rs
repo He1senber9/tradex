@@ -13,11 +13,9 @@ use crate::{
         UpdatePositionRequest,
     },
     repository::{MarketQuoteRepository, PositionRepository, RepositoryError, UserRepository},
-    services::market_service::{normalize_symbol, validate_pagination},
+    services::validation::{normalize_symbol, validate_pagination, validate_quantity},
 };
 
-const MIN_QUANTITY: i64 = 1;
-const MAX_QUANTITY: i64 = 1_000_000_000_000;
 const MAX_AVG_COST: &str = "1000000000000";
 
 #[derive(Clone)]
@@ -207,19 +205,6 @@ impl PositionService {
     }
 }
 
-pub(crate) fn validate_quantity(quantity: i64) -> Result<i64, AppError> {
-    if !(MIN_QUANTITY..=MAX_QUANTITY).contains(&quantity) {
-        return Err(AppError::validation(
-            "quantity",
-            ValidationIssue::QuantityOutOfRange {
-                min: MIN_QUANTITY,
-                max: MAX_QUANTITY,
-            },
-        ));
-    }
-    Ok(quantity)
-}
-
 fn validate_avg_cost(avg_cost: Decimal) -> Result<Decimal, AppError> {
     let max = Decimal::from_str(MAX_AVG_COST).expect("static max average cost is valid");
     if avg_cost.is_sign_negative() || avg_cost.scale() > 4 || avg_cost > max {
@@ -246,7 +231,8 @@ fn map_position_repository_error(error: RepositoryError) -> AppError {
 mod tests {
     use rust_decimal::Decimal;
 
-    use super::{validate_avg_cost, validate_quantity};
+    use super::validate_avg_cost;
+    use crate::services::validation::validate_quantity;
 
     #[test]
     fn validates_position_fields() {
