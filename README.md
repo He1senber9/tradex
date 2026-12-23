@@ -10,6 +10,7 @@
 ├── trade-domain/          # 纯领域：实体、领域枚举与应用错误
 ├── trade-contract/        # 对外契约：请求/响应 DTO、分页、OpenAPI 与 i18n
 ├── trade-core/            # 兼容门面：按旧路径重新导出领域与契约层
+├── agent-team/            # 工具中立的 Agents Team 协议与 teamctl 控制平面
 ├── trade-web/             # Axum HTTP 服务、业务逻辑、PostgreSQL 适配器
 │   ├── migrations/        # 嵌入式 SQLx 数据库迁移
 │   ├── src/
@@ -48,6 +49,8 @@ cargo run
 - `trade-app` 的服务端分页表格统一使用 `ui/table.rs` 的 `PaginationState` 管理
   页码、总数和翻页边界。
 - 架构优化步骤与后续候选项见 [`docs/architecture-refactor-plan.md`](docs/architecture-refactor-plan.md)。
+- Agents Team 研发流程、`teamctl` 控制平面与工具适配说明见
+  [`agent-team/README.md`](agent-team/README.md) 与 [`AGENTS.md`](AGENTS.md)。
 
 ## 本地启动
 

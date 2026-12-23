@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tradex.local/schemas/tool-config.schema.json",
+  "title": "Agent Team Tool Adapter Config",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "program", "args"],
+  "properties": {
+    "name": { "type": "string", "pattern": "^[a-z0-9_-]+$" },
+    "program": { "type": "string", "minLength": 1 },
+    "args": {
+      "type": "array",
+      "items": { "type": "string" },
+      "contains": { "type": "string", "pattern": "\\{prompt\\}" }
+    },
+    "env": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "timeout_seconds": { "type": "integer", "minimum": 1 }
+  }
+}

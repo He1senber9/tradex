@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tradex.local/schemas/gate-result.schema.json",
+  "title": "Agent Team Gate Result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["gate", "status", "durationMs", "command", "log", "gitHead", "fingerprint", "executedAt"],
+  "properties": {
+    "gate": { "type": "string", "minLength": 1 },
+    "status": { "enum": ["passed", "failed"] },
+    "exitCode": { "type": ["integer", "null"] },
+    "timedOut": { "type": "boolean" },
+    "durationMs": { "type": "integer", "minimum": 0 },
+    "command": { "type": "string", "minLength": 1 },
+    "log": { "type": "string", "minLength": 1 },
+    "gitHead": { "type": "string" },
+    "fingerprint": { "type": "string" },
+    "executedAt": { "type": "string", "format": "date-time" }
+  }
+}

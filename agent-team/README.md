@@ -1,0 +1,86 @@
+# Agent Team Kit
+
+本目录提供与模型/工具无关的 Agent Team 研发流程，并实现 Rust 控制平面 `teamctl`。
+OpenCode、Codex 以及其他 Coding Agent CLI 都只是可替换的执行适配器。
+
+## 目录
+
+```text
+agent-team/
+  config/
+    team.yaml            # 状态机、角色 owner、审批与门禁引用
+    gates.yaml           # 可执行门禁与 profile
+    tools/opencode.yaml  # OpenCode CLI 适配配置
+    tools/codex.yaml     # Codex CLI 适配配置
+  roles/                 # 7 个角色职责与边界
+  templates/             # brief/design/test-plan/review/release/handoff
+  schemas/               # 任务状态、门禁、工具、交接 JSON Schema
+  src/                   # teamctl 控制平面实现
+  tests/                 # 配置、状态机与临时 Git 仓库集成测试
+docs/tasks/<task-id>/    # 任务状态、事件、产物、日志、交接
+```
+
+## 快速开始
+
+```bash
+# 校验配置、角色、模板与 Schema
+cargo run -p agent-team -- validate
+
+# 创建任务：自动创建分支、worktree、docs/tasks/<id>
+cargo run -p agent-team -- task new \
+  --type feature \
+  --title "收益曲线按周聚合"
+
+# 进入新 worktree 后查看当前阶段与建议操作
+cd <worktree>
+teamctl task next <task-id>
+
+# 直接调用工具执行角色会话
+teamctl run <task-id> --tool opencode --role product
+teamctl run <task-id> --tool codex --role architect
+
+# 执行并记录门禁
+teamctl gate run <task-id>
+
+# 人工审批并推进状态
+teamctl task approve <task-id> --gate design_review --by reviewer
+teamctl task advance <task-id>
+
+# 失败退回（最多 3 次，配置在 team.yaml）
+teamctl task retry <task-id> --reason "QA failed"
+
+# 同步 GitHub Issue/评论，并在可发布阶段或 --pr 时创建 PR
+teamctl github sync <task-id>
+teamctl github sync <task-id> --pr
+```
+
+## 状态机
+
+```text
+intake(product) -> planned(architect) -> approved(lead) -> implementing(implementer)
+  -> qa(qa) -> review(reviewer) -> ready_for_release(release) -> released(lead)
+```
+
+- `planned` 离开前必须有 `design.md` 和 `design_review` 审批。
+- `qa` 必须有 `test-plan.md` 且 `feature` profile 门禁对当前工作区指纹通过。
+- `review` 必须有 `review.md`；失败可退回 `implementing`。
+- `ready_for_release` 必须有 `release.md`、`release_review` 审批，且门禁通过。
+- 退回次数上限 `max_attempts: 3`，超过后转人工处理。
+
+## 工具适配
+
+- `agent-team/config/tools/<tool>.yaml` 定义可执行程序、参数模板和超时。
+- 参数模板占位符：`{prompt}`（必需）、`{role}`、`{task_id}`、`{worktree}`。
+- `teamctl run` 会把角色定义、任务产物和最近交接组装为提示词，写入任务日志目录，再直接调用目标 CLI。
+- 如果本机工具 CLI 名称/参数不同，只修改对应 YAML，不需要改 Rust 代码或角色文档。
+- 工具运行日志、提示词与退出状态记录在 `docs/tasks/<task-id>/logs/` 与 `events.jsonl`。
+- GitHub 同步依赖本机已安装并登录的 `gh` CLI；可用 `TEAMCTL_GH_BIN` 覆盖可执行文件路径。
+- 当前环境未安装 `opencode`/`codex`/`gh` 时可先完成配置与状态流程，安装后直接复用同一任务状态。
+
+## 工程约束
+
+- 状态修改使用任务级 `state.lock`，写入采用临时文件替换。
+- 每个门禁记录命令、退出码、耗时、日志、Git HEAD 与工作区指纹；代码变化后旧门禁结果自动失效。
+- `teamctl validate` 校验状态引用、角色文件、模板文件、Schema JSON 和工具占位符。
+- 集成测试在临时 Git 仓库中创建真实 worktree 并跑完整状态流转与重试上限。
+- 不直接推送 `main`；`github sync` 只推送任务分支并创建 PR。

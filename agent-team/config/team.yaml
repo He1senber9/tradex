@@ -1,0 +1,59 @@
+version: 1
+default_branch: main
+branch_prefixes:
+  feature: feat/
+  bugfix: fix/
+  refactor: refactor/
+  docs: docs/
+  chore: chore/
+
+states:
+  intake:
+    owner: product
+    required_artifacts:
+      - brief.md
+    next: planned
+
+  planned:
+    owner: architect
+    required_artifacts:
+      - design.md
+    approval: design_review
+    next: approved
+
+  approved:
+    owner: lead
+    next: implementing
+
+  implementing:
+    owner: implementer
+    next: qa
+
+  qa:
+    owner: qa
+    required_artifacts:
+      - test-plan.md
+    profile: feature
+    on_failure: implementing
+    max_attempts: 3
+    next: review
+
+  review:
+    owner: reviewer
+    required_artifacts:
+      - review.md
+    on_failure: implementing
+    max_attempts: 3
+    next: ready_for_release
+
+  ready_for_release:
+    owner: release
+    required_artifacts:
+      - release.md
+    approval: release_review
+    profile: feature
+    next: released
+
+  released:
+    owner: lead
+    terminal: true

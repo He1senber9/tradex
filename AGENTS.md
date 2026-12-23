@@ -1,0 +1,22 @@
+# Agents Team 通用规则
+
+本仓库使用工具中立的 Agents Team 研发协议，核心规范和可执行控制平面位于：
+
+- `agent-team/README.md`
+- `agent-team/config/team.yaml`
+- `agent-team/config/gates.yaml`
+- `agent-team/config/tools/opencode.yaml`
+- `agent-team/config/tools/codex.yaml`
+- `agent-team/roles/*.md`
+- `docs/tasks/<task-id>/state.json`
+
+硬性规则：
+
+1. 不在 `main` 直接开发或提交；每个任务使用独立分支和 git worktree。
+2. 使用 `teamctl` 推进流程，不手改 `state.json` 绕过门禁。
+3. 只有 Implementer 角色修改业务代码；QA 和 Reviewer 默认只读。
+4. 所有门禁结论必须来自实际命令与日志，不接受口头保证。
+5. 不输出或写入密钥、Token、凭证、`.env` 内容。
+6. 不推送 `main`、不 force push、不自动合并主干；合并需要人工审批。
+7. 提交使用 Conventional Commits，PR 描述与发布说明由 Release 角色生成。
+8. 任务状态与事件日志必须保留在任务目录，支持审计和换工具继续执行。

@@ -1,0 +1,6 @@
+name: opencode
+program: opencode
+args:
+  - run
+  - "{prompt}"
+timeout_seconds: 1800

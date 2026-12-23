@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tradex.local/schemas/handoff.schema.json",
+  "title": "Agent Team Handoff",
+  "type": "object",
+  "description": "交接文件使用 Markdown 模板；如后续需要机器解析，可按本结构约束字段。",
+  "required": ["role", "taskId", "phase", "branch", "decisions", "artifacts", "verification", "issues", "next"],
+  "properties": {
+    "role": { "type": "string" },
+    "nextRole": { "type": "string" },
+    "taskId": { "type": "string" },
+    "phase": { "type": "string" },
+    "branch": { "type": "string" },
+    "decisions": { "type": "array", "items": { "type": "string" } },
+    "artifacts": { "type": "array", "items": { "type": "string" } },
+    "verification": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["command", "result"],
+        "properties": {
+          "command": { "type": "string" },
+          "result": { "type": "string" }
+        }
+      }
+    },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["severity", "description"],
+        "properties": {
+          "severity": { "enum": ["P0", "P1", "P2", "P3"] },
+          "location": { "type": "string" },
+          "description": { "type": "string" }
+        }
+      }
+    },
+    "next": { "type": "string" }
+  }
+}

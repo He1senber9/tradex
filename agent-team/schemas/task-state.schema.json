@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tradex.local/schemas/task-state.schema.json",
+  "title": "Agent Team Task State",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "taskId",
+    "type",
+    "title",
+    "phase",
+    "branch",
+    "worktree",
+    "baseBranch",
+    "baseCommit",
+    "createdAt",
+    "updatedAt"
+  ],
+  "properties": {
+    "taskId": { "type": "string", "pattern": "^[A-Za-z0-9_-]+$" },
+    "type": { "type": "string" },
+    "title": { "type": "string", "minLength": 1 },
+    "phase": { "type": "string" },
+    "branch": { "type": "string" },
+    "worktree": { "type": "string" },
+    "baseBranch": { "type": "string" },
+    "baseCommit": { "type": "string" },
+    "createdAt": { "type": "string", "format": "date-time" },
+    "updatedAt": { "type": "string", "format": "date-time" },
+    "attempts": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+    "approvals": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["by", "approvedAt"],
+        "properties": {
+          "by": { "type": "string" },
+          "approvedAt": { "type": "string", "format": "date-time" },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "gates": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["gate", "status", "durationMs", "command", "log", "gitHead", "fingerprint", "executedAt"],
+        "properties": {
+          "gate": { "type": "string" },
+          "status": { "enum": ["passed", "failed"] },
+          "exitCode": { "type": ["integer", "null"] },
+          "timedOut": { "type": "boolean" },
+          "durationMs": { "type": "integer", "minimum": 0 },
+          "command": { "type": "string" },
+          "log": { "type": "string" },
+          "gitHead": { "type": "string" },
+          "fingerprint": { "type": "string" },
+          "executedAt": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "github": {
+      "type": "object",
+      "properties": {
+        "issueNumber": { "type": "integer" },
+        "issueUrl": { "type": "string" },
+        "prNumber": { "type": "integer" },
+        "prUrl": { "type": "string" }
+      }
+    },
+    "history": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["at", "from", "to", "actor"],
+        "properties": {
+          "at": { "type": "string", "format": "date-time" },
+          "from": { "type": "string" },
+          "to": { "type": "string" },
+          "actor": { "type": "string" },
+          "reason": { "type": "string" }
+        }
+      }
+    }
+  }
+}
