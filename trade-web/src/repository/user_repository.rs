@@ -26,6 +26,15 @@ pub enum RepositoryError {
     Database(#[from] sqlx::Error),
 }
 
+/// 用户局部更新命令；`None` 字段表示保持原值。
+#[derive(Debug, Clone, Default)]
+pub struct UserUpdate {
+    /// 新用户名称。
+    pub name: Option<String>,
+    /// 新规范化邮箱。
+    pub email: Option<String>,
+}
+
 /// 用户数据访问抽象。
 ///
 /// 方法返回 `BoxFuture`，使 trait 在 stable Rust 上可以安全地作为 trait object
@@ -121,8 +130,7 @@ pub trait UserRepository: Send + Sync {
     fn update(
         &self,
         id: Uuid,
-        name: Option<String>,
-        email: Option<String>,
+        update: UserUpdate,
     ) -> BoxFuture<'_, Result<Option<User>, RepositoryError>>;
 
     /// 软删除活跃用户。
@@ -370,9 +378,9 @@ impl UserRepository for PgUserRepository {
     fn update(
         &self,
         id: Uuid,
-        name: Option<String>,
-        email: Option<String>,
+        update: UserUpdate,
     ) -> BoxFuture<'_, Result<Option<User>, RepositoryError>> {
+        let UserUpdate { name, email } = update;
         Box::pin(async move {
             // COALESCE 实现局部更新：绑定值为 NULL 时沿用数据库中的原字段。
             let row = sqlx::query_as::<_, UserRow>(

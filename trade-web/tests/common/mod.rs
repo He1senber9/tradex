@@ -14,24 +14,19 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use rust_decimal::Decimal;
-use serde_json::Value;
 use uuid::Uuid;
 
 use trade_web::{
     health::ReadinessCheck,
     models::{
-        auth::UserSession,
-        market::MarketQuote,
-        order::{Order, OrderStatus},
-        position::Position,
-        strategy::Strategy,
-        strategy_template::StrategyTemplate,
-        user::User,
+        auth::UserSession, market::MarketQuote, order::Order, position::Position,
+        strategy::Strategy, strategy_template::StrategyTemplate, user::User,
     },
     repository::{
-        MarketQuoteRepository, OrderRepository, PositionRepository, RepositoryError,
-        StrategyRepository, StrategyTemplateRepository, UserRepository,
+        MarketQuoteRepository, MarketQuoteUpdate, OrderRepository, OrderStatusUpdate,
+        PositionRepository, PositionUpdate, RepositoryError, StrategyRepository,
+        StrategyTemplateRepository, StrategyTemplateUpdate, StrategyUpdate, UserRepository,
+        UserUpdate,
     },
 };
 
@@ -240,9 +235,9 @@ impl UserRepository for InMemoryUserRepository {
     fn update(
         &self,
         id: Uuid,
-        name: Option<String>,
-        email: Option<String>,
+        update: UserUpdate,
     ) -> BoxFuture<'_, Result<Option<User>, RepositoryError>> {
+        let UserUpdate { name, email } = update;
         let users = self.users.clone();
         Box::pin(async move {
             let mut guard = users.lock().expect("user repository lock poisoned");
@@ -364,10 +359,13 @@ impl MarketQuoteRepository for InMemoryMarketRepository {
     fn update(
         &self,
         id: Uuid,
-        name: Option<String>,
-        price: Option<Decimal>,
-        change_percent: Option<Decimal>,
+        update: MarketQuoteUpdate,
     ) -> BoxFuture<'_, Result<Option<MarketQuote>, RepositoryError>> {
+        let MarketQuoteUpdate {
+            name,
+            price,
+            change_percent,
+        } = update;
         let quotes = self.quotes.clone();
         Box::pin(async move {
             let mut guard = quotes.lock().expect("market repository lock poisoned");
@@ -463,9 +461,9 @@ impl PositionRepository for InMemoryPositionRepository {
     fn update(
         &self,
         id: Uuid,
-        quantity: Option<i64>,
-        avg_cost: Option<Decimal>,
+        update: PositionUpdate,
     ) -> BoxFuture<'_, Result<Option<Position>, RepositoryError>> {
+        let PositionUpdate { quantity, avg_cost } = update;
         let positions = self.positions.clone();
         Box::pin(async move {
             let mut guard = positions.lock().expect("position repository lock poisoned");
@@ -561,7 +559,7 @@ impl OrderRepository for InMemoryOrderRepository {
     fn update_status(
         &self,
         id: Uuid,
-        status: OrderStatus,
+        update: OrderStatusUpdate,
     ) -> BoxFuture<'_, Result<Option<Order>, RepositoryError>> {
         let orders = self.orders.clone();
         Box::pin(async move {
@@ -569,7 +567,7 @@ impl OrderRepository for InMemoryOrderRepository {
             let Some(order) = guard.get_mut(&id) else {
                 return Ok(None);
             };
-            order.status = status;
+            order.status = update.status;
             order.updated_at = Utc::now();
             Ok(Some(order.clone()))
         })
@@ -650,11 +648,14 @@ impl StrategyRepository for InMemoryStrategyRepository {
     fn update(
         &self,
         id: Uuid,
-        name: Option<String>,
-        strategy_type: Option<String>,
-        symbol: Option<String>,
-        parameters: Option<Value>,
+        update: StrategyUpdate,
     ) -> BoxFuture<'_, Result<Option<Strategy>, RepositoryError>> {
+        let StrategyUpdate {
+            name,
+            strategy_type,
+            symbol,
+            parameters,
+        } = update;
         let strategies = self.strategies.clone();
         Box::pin(async move {
             let mut guard = strategies
@@ -764,10 +765,13 @@ impl StrategyTemplateRepository for InMemoryStrategyTemplateRepository {
     fn update(
         &self,
         id: Uuid,
-        name: Option<String>,
-        strategy_type: Option<String>,
-        default_parameters: Option<String>,
+        update: StrategyTemplateUpdate,
     ) -> BoxFuture<'_, Result<Option<StrategyTemplate>, RepositoryError>> {
+        let StrategyTemplateUpdate {
+            name,
+            strategy_type,
+            default_parameters,
+        } = update;
         let templates = self.templates.clone();
         Box::pin(async move {
             let mut guard = templates.lock().expect("template repository lock poisoned");

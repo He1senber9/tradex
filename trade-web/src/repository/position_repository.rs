@@ -13,6 +13,15 @@ use super::RepositoryError;
 use super::user_repository::map_database_error;
 use crate::models::position::Position;
 
+/// 持仓局部更新命令；`None` 字段表示保持原值。
+#[derive(Debug, Clone, Default)]
+pub struct PositionUpdate {
+    /// 新持仓数量。
+    pub quantity: Option<i64>,
+    /// 新平均成本价。
+    pub avg_cost: Option<Decimal>,
+}
+
 /// 持仓数据访问抽象。
 ///
 /// 所有查询均排除已软删除持仓。
@@ -54,8 +63,7 @@ pub trait PositionRepository: Send + Sync {
     fn update(
         &self,
         id: Uuid,
-        quantity: Option<i64>,
-        avg_cost: Option<Decimal>,
+        update: PositionUpdate,
     ) -> BoxFuture<'_, Result<Option<Position>, RepositoryError>>;
 
     /// 软删除活跃持仓。
@@ -168,9 +176,9 @@ impl PositionRepository for PgPositionRepository {
     fn update(
         &self,
         id: Uuid,
-        quantity: Option<i64>,
-        avg_cost: Option<Decimal>,
+        update: PositionUpdate,
     ) -> BoxFuture<'_, Result<Option<Position>, RepositoryError>> {
+        let PositionUpdate { quantity, avg_cost } = update;
         Box::pin(async move {
             let row = sqlx::query_as::<_, PositionRow>(
                 r#"

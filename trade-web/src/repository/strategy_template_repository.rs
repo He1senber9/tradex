@@ -17,6 +17,17 @@ use super::{
 };
 use crate::models::strategy_template::StrategyTemplate;
 
+/// 策略模板局部更新命令；`None` 字段表示保持原值。
+#[derive(Debug, Clone, Default)]
+pub struct StrategyTemplateUpdate {
+    /// 新模板名称。
+    pub name: Option<String>,
+    /// 新适用策略类型。
+    pub strategy_type: Option<String>,
+    /// 新默认参数 JSON 文本。
+    pub default_parameters: Option<String>,
+}
+
 /// 策略模板数据访问抽象，所有查询均排除已软删除记录。
 pub trait StrategyTemplateRepository: Send + Sync {
     /// 按偏移量返回一页活跃策略模板，并返回总数。
@@ -60,9 +71,7 @@ pub trait StrategyTemplateRepository: Send + Sync {
     fn update(
         &self,
         id: Uuid,
-        name: Option<String>,
-        strategy_type: Option<String>,
-        default_parameters: Option<String>,
+        update: StrategyTemplateUpdate,
     ) -> BoxFuture<'_, Result<Option<StrategyTemplate>, RepositoryError>>;
 
     /// 软删除活跃策略模板。
@@ -185,10 +194,13 @@ impl StrategyTemplateRepository for PgStrategyTemplateRepository {
     fn update(
         &self,
         id: Uuid,
-        name: Option<String>,
-        strategy_type: Option<String>,
-        default_parameters: Option<String>,
+        update: StrategyTemplateUpdate,
     ) -> BoxFuture<'_, Result<Option<StrategyTemplate>, RepositoryError>> {
+        let StrategyTemplateUpdate {
+            name,
+            strategy_type,
+            default_parameters,
+        } = update;
         Box::pin(async move {
             let mut tx = self.pool.begin().await?;
             let current = sqlx::query_as::<_, CurrentTemplateRow>(

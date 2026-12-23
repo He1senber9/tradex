@@ -11,7 +11,7 @@ use crate::{
         CreateStrategyTemplateRequest, ListStrategyTemplatesQuery, StrategyTemplate,
         StrategyTemplatePage, StrategyTemplateResponse, UpdateStrategyTemplateRequest,
     },
-    repository::{RepositoryError, StrategyTemplateRepository},
+    repository::{RepositoryError, StrategyTemplateRepository, StrategyTemplateUpdate},
 };
 
 use super::{
@@ -142,7 +142,14 @@ impl StrategyTemplateService {
 
         let updated = self
             .repository
-            .update(id, name, strategy_type, default_parameters)
+            .update(
+                id,
+                StrategyTemplateUpdate {
+                    name,
+                    strategy_type,
+                    default_parameters,
+                },
+            )
             .await
             .map_err(map_repository_error)?
             .ok_or(AppError::StrategyTemplateNotFound)?;

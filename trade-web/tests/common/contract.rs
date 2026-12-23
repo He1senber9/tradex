@@ -19,8 +19,10 @@ use trade_web::{
         user::User,
     },
     repository::{
-        MarketQuoteRepository, OrderRepository, PositionRepository, RepositoryError,
-        StrategyRepository, StrategyTemplateRepository, UserRepository,
+        MarketQuoteRepository, MarketQuoteUpdate, OrderRepository, OrderStatusUpdate,
+        PositionRepository, PositionUpdate, RepositoryError, StrategyRepository,
+        StrategyTemplateRepository, StrategyTemplateUpdate, StrategyUpdate, UserRepository,
+        UserUpdate,
     },
 };
 
@@ -165,9 +167,11 @@ pub async fn assert_market_quote_repository_contract(
     let updated = repository
         .update(
             first.id,
-            Some("Updated Quote".to_owned()),
-            Some(Decimal::new(99999, 2)),
-            None,
+            MarketQuoteUpdate {
+                name: Some("Updated Quote".to_owned()),
+                price: Some(Decimal::new(99999, 2)),
+                change_percent: None,
+            },
         )
         .await
         .expect("market quote update should succeed")
@@ -216,7 +220,13 @@ pub async fn assert_market_quote_repository_contract(
     );
     assert!(
         repository
-            .update(first.id, Some("Missing".to_owned()), None, None)
+            .update(
+                first.id,
+                MarketQuoteUpdate {
+                    name: Some("Missing".to_owned()),
+                    ..MarketQuoteUpdate::default()
+                },
+            )
             .await
             .expect("update should work")
             .is_none()
@@ -298,7 +308,13 @@ pub async fn assert_position_repository_contract(repository: &dyn PositionReposi
     assert_eq!(page[0].id, first.id);
 
     let updated = repository
-        .update(first.id, Some(15), Some(Decimal::new(19000, 2)))
+        .update(
+            first.id,
+            PositionUpdate {
+                quantity: Some(15),
+                avg_cost: Some(Decimal::new(19000, 2)),
+            },
+        )
         .await
         .expect("position update should succeed")
         .expect("updated position should exist");
@@ -333,7 +349,13 @@ pub async fn assert_position_repository_contract(repository: &dyn PositionReposi
     assert!(empty.is_empty());
     assert!(
         repository
-            .update(first.id, Some(1), None)
+            .update(
+                first.id,
+                PositionUpdate {
+                    quantity: Some(1),
+                    avg_cost: None,
+                },
+            )
             .await
             .expect("update should work")
             .is_none()
@@ -378,7 +400,12 @@ pub async fn assert_order_repository_contract(repository: &dyn OrderRepository) 
     assert_eq!(loaded.side, OrderSide::Buy);
 
     let updated = repository
-        .update_status(first.id, OrderStatus::Filled)
+        .update_status(
+            first.id,
+            OrderStatusUpdate {
+                status: OrderStatus::Filled,
+            },
+        )
         .await
         .expect("order update should succeed")
         .expect("updated order should exist");
@@ -436,7 +463,12 @@ pub async fn assert_order_repository_contract(repository: &dyn OrderRepository) 
     );
     assert!(
         repository
-            .update_status(first.id, OrderStatus::Cancelled)
+            .update_status(
+                first.id,
+                OrderStatusUpdate {
+                    status: OrderStatus::Cancelled,
+                },
+            )
             .await
             .expect("update should work")
             .is_none()
@@ -492,10 +524,12 @@ pub async fn assert_strategy_repository_contract(repository: &dyn StrategyReposi
     let updated = repository
         .update(
             first.id,
-            Some(format!("Contract Strategy Updated {suffix}")),
-            Some("MA_CROSS".to_owned()),
-            Some("ETH/USDT".to_owned()),
-            Some(json!({ "fast": 10, "slow": 30 })),
+            StrategyUpdate {
+                name: Some(format!("Contract Strategy Updated {suffix}")),
+                strategy_type: Some("MA_CROSS".to_owned()),
+                symbol: Some("ETH/USDT".to_owned()),
+                parameters: Some(json!({ "fast": 10, "slow": 30 })),
+            },
         )
         .await
         .expect("strategy update should succeed")
@@ -507,7 +541,13 @@ pub async fn assert_strategy_repository_contract(repository: &dyn StrategyReposi
 
     assert!(matches!(
         repository
-            .update(first.id, Some(name_two.to_uppercase()), None, None, None)
+            .update(
+                first.id,
+                StrategyUpdate {
+                    name: Some(name_two.to_uppercase()),
+                    ..StrategyUpdate::default()
+                },
+            )
             .await,
         Err(RepositoryError::Conflict)
     ));
@@ -550,7 +590,13 @@ pub async fn assert_strategy_repository_contract(repository: &dyn StrategyReposi
     );
     assert!(
         repository
-            .update(first.id, Some("Missing".to_owned()), None, None, None)
+            .update(
+                first.id,
+                StrategyUpdate {
+                    name: Some("Missing".to_owned()),
+                    ..StrategyUpdate::default()
+                },
+            )
             .await
             .expect("update should work")
             .is_none()
@@ -607,9 +653,11 @@ pub async fn assert_strategy_template_repository_contract(
     let updated = repository
         .update(
             first.id,
-            Some(format!("Contract Template Updated {suffix}")),
-            Some("MA_CROSS".to_owned()),
-            Some(r#"{"fast":10,"slow":30}"#.to_owned()),
+            StrategyTemplateUpdate {
+                name: Some(format!("Contract Template Updated {suffix}")),
+                strategy_type: Some("MA_CROSS".to_owned()),
+                default_parameters: Some(r#"{"fast":10,"slow":30}"#.to_owned()),
+            },
         )
         .await
         .expect("template update should succeed")
@@ -623,7 +671,13 @@ pub async fn assert_strategy_template_repository_contract(
 
     assert!(matches!(
         repository
-            .update(first.id, Some(name_two.to_uppercase()), None, None)
+            .update(
+                first.id,
+                StrategyTemplateUpdate {
+                    name: Some(name_two.to_uppercase()),
+                    ..StrategyTemplateUpdate::default()
+                },
+            )
             .await,
         Err(RepositoryError::Conflict)
     ));
@@ -666,7 +720,13 @@ pub async fn assert_strategy_template_repository_contract(
     );
     assert!(
         repository
-            .update(first.id, Some("Missing".to_owned()), None, None)
+            .update(
+                first.id,
+                StrategyTemplateUpdate {
+                    name: Some("Missing".to_owned()),
+                    ..StrategyTemplateUpdate::default()
+                },
+            )
             .await
             .expect("update should work")
             .is_none()
@@ -728,7 +788,13 @@ pub async fn assert_user_repository_contract(repository: &dyn UserRepository) ->
         .expect("second user should be created");
 
     let updated = repository
-        .update(first.id, Some("Updated Contract User".to_owned()), None)
+        .update(
+            first.id,
+            UserUpdate {
+                name: Some("Updated Contract User".to_owned()),
+                email: None,
+            },
+        )
         .await
         .expect("user update should succeed")
         .expect("updated user should exist");
@@ -737,7 +803,13 @@ pub async fn assert_user_repository_contract(repository: &dyn UserRepository) ->
 
     assert!(matches!(
         repository
-            .update(first.id, None, Some(other_email.to_uppercase()))
+            .update(
+                first.id,
+                UserUpdate {
+                    name: None,
+                    email: Some(other_email.to_uppercase()),
+                },
+            )
             .await,
         Err(RepositoryError::Conflict)
     ));
@@ -837,7 +909,13 @@ pub async fn assert_user_repository_contract(repository: &dyn UserRepository) ->
     );
     assert!(
         repository
-            .update(first.id, Some("Missing".to_owned()), None)
+            .update(
+                first.id,
+                UserUpdate {
+                    name: Some("Missing".to_owned()),
+                    email: None,
+                },
+            )
             .await
             .expect("update should work")
             .is_none()

@@ -11,7 +11,7 @@ use crate::{
         CreateOrderRequest, ListOrdersQuery, Order, OrderPage, OrderResponse, OrderStatus,
         UpdateOrderRequest,
     },
-    repository::{OrderRepository, RepositoryError, UserRepository},
+    repository::{OrderRepository, OrderStatusUpdate, RepositoryError, UserRepository},
     services::validation::{
         normalize_symbol, validate_pagination, validate_price, validate_quantity,
     },
@@ -145,7 +145,12 @@ impl OrderService {
 
         let order = self
             .repository
-            .update_status(id, request.status)
+            .update_status(
+                id,
+                OrderStatusUpdate {
+                    status: request.status,
+                },
+            )
             .await
             .map_err(map_repository_error)?
             .ok_or(AppError::OrderNotFound)?;

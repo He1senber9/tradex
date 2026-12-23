@@ -15,9 +15,11 @@ mod strategy_template_repository;
 mod user_repository;
 
 pub(crate) use exchange_proxy_repository::{ExchangeProxyRepository, PgExchangeProxyRepository};
-pub use market_repository::{MarketQuoteRepository, PgMarketQuoteRepository};
-pub use order_repository::{OrderRepository, PgOrderRepository};
-pub use position_repository::{PgPositionRepository, PositionRepository};
-pub use strategy_repository::{PgStrategyRepository, StrategyRepository};
-pub use strategy_template_repository::{PgStrategyTemplateRepository, StrategyTemplateRepository};
-pub use user_repository::{PgUserRepository, RepositoryError, UserRepository, migrate};
+pub use market_repository::{MarketQuoteRepository, MarketQuoteUpdate, PgMarketQuoteRepository};
+pub use order_repository::{OrderRepository, OrderStatusUpdate, PgOrderRepository};
+pub use position_repository::{PgPositionRepository, PositionRepository, PositionUpdate};
+pub use strategy_repository::{PgStrategyRepository, StrategyRepository, StrategyUpdate};
+pub use strategy_template_repository::{
+    PgStrategyTemplateRepository, StrategyTemplateRepository, StrategyTemplateUpdate,
+};
+pub use user_repository::{PgUserRepository, RepositoryError, UserRepository, UserUpdate, migrate};

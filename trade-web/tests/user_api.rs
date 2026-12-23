@@ -20,14 +20,15 @@ use trade_web::{
     i18n::Locale,
     models::{
         market::{ExchangeTicker, MarketQuote},
-        order::{Order, OrderStatus},
+        order::Order,
         position::Position,
         strategy::Strategy,
         strategy_template::StrategyTemplate,
     },
     repository::{
-        MarketQuoteRepository, OrderRepository, PositionRepository, RepositoryError,
-        StrategyRepository, StrategyTemplateRepository, UserRepository,
+        MarketQuoteRepository, MarketQuoteUpdate, OrderRepository, OrderStatusUpdate,
+        PositionRepository, PositionUpdate, RepositoryError, StrategyRepository,
+        StrategyTemplateRepository, StrategyTemplateUpdate, StrategyUpdate, UserRepository,
     },
     services::{
         AuthService, BacktestService, ExchangeMarketSource, ExchangeService, MarketQuoteService,
@@ -76,9 +77,7 @@ impl MarketQuoteRepository for EmptyMarketRepository {
     fn update(
         &self,
         _id: Uuid,
-        _name: Option<String>,
-        _price: Option<rust_decimal::Decimal>,
-        _change_percent: Option<rust_decimal::Decimal>,
+        _update: MarketQuoteUpdate,
     ) -> BoxFuture<'_, Result<Option<MarketQuote>, RepositoryError>> {
         Box::pin(async { Ok(None) })
     }
@@ -113,8 +112,7 @@ impl PositionRepository for EmptyPositionRepository {
     fn update(
         &self,
         _id: Uuid,
-        _quantity: Option<i64>,
-        _avg_cost: Option<rust_decimal::Decimal>,
+        _update: PositionUpdate,
     ) -> BoxFuture<'_, Result<Option<Position>, RepositoryError>> {
         Box::pin(async { Ok(None) })
     }
@@ -150,7 +148,7 @@ impl OrderRepository for EmptyOrderRepository {
     fn update_status(
         &self,
         _id: Uuid,
-        _status: OrderStatus,
+        _update: OrderStatusUpdate,
     ) -> BoxFuture<'_, Result<Option<Order>, RepositoryError>> {
         Box::pin(async { Ok(None) })
     }
@@ -244,10 +242,7 @@ impl StrategyRepository for EmptyStrategyRepository {
     fn update(
         &self,
         _id: Uuid,
-        _name: Option<String>,
-        _strategy_type: Option<String>,
-        _symbol: Option<String>,
-        _parameters: Option<Value>,
+        _update: StrategyUpdate,
     ) -> BoxFuture<'_, Result<Option<Strategy>, RepositoryError>> {
         Box::pin(async { Ok(None) })
     }
@@ -289,9 +284,7 @@ impl StrategyTemplateRepository for EmptyStrategyTemplateRepository {
     fn update(
         &self,
         _id: Uuid,
-        _name: Option<String>,
-        _strategy_type: Option<String>,
-        _default_parameters: Option<String>,
+        _update: StrategyTemplateUpdate,
     ) -> BoxFuture<'_, Result<Option<StrategyTemplate>, RepositoryError>> {
         Box::pin(async { Ok(None) })
     }

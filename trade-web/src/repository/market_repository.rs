@@ -13,6 +13,17 @@ use super::RepositoryError;
 use super::user_repository::map_database_error;
 use crate::models::market::MarketQuote;
 
+/// 行情报价局部更新命令；`None` 字段表示保持原值。
+#[derive(Debug, Clone, Default)]
+pub struct MarketQuoteUpdate {
+    /// 新展示名称。
+    pub name: Option<String>,
+    /// 新价格。
+    pub price: Option<Decimal>,
+    /// 新涨跌幅百分比。
+    pub change_percent: Option<Decimal>,
+}
+
 /// 行情报价数据访问抽象。
 pub trait MarketQuoteRepository: Send + Sync {
     /// 按偏移量返回一页行情报价，并同时返回总数。
@@ -59,9 +70,7 @@ pub trait MarketQuoteRepository: Send + Sync {
     fn update(
         &self,
         id: Uuid,
-        name: Option<String>,
-        price: Option<Decimal>,
-        change_percent: Option<Decimal>,
+        update: MarketQuoteUpdate,
     ) -> BoxFuture<'_, Result<Option<MarketQuote>, RepositoryError>>;
 
     /// 删除行情报价。
@@ -185,10 +194,13 @@ impl MarketQuoteRepository for PgMarketQuoteRepository {
     fn update(
         &self,
         id: Uuid,
-        name: Option<String>,
-        price: Option<Decimal>,
-        change_percent: Option<Decimal>,
+        update: MarketQuoteUpdate,
     ) -> BoxFuture<'_, Result<Option<MarketQuote>, RepositoryError>> {
+        let MarketQuoteUpdate {
+            name,
+            price,
+            change_percent,
+        } = update;
         Box::pin(async move {
             let row = sqlx::query_as::<_, MarketQuoteRow>(
                 r#"

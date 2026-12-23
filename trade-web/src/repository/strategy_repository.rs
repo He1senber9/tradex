@@ -18,6 +18,19 @@ use super::{
 };
 use crate::models::strategy::Strategy;
 
+/// 策略配置局部更新命令；`None` 字段表示保持原值。
+#[derive(Debug, Clone, Default)]
+pub struct StrategyUpdate {
+    /// 新策略名称。
+    pub name: Option<String>,
+    /// 新策略类型。
+    pub strategy_type: Option<String>,
+    /// 新策略交易对。
+    pub symbol: Option<String>,
+    /// 新策略参数 JSON 对象。
+    pub parameters: Option<Value>,
+}
+
 /// 策略配置数据访问抽象，所有查询均排除已软删除记录。
 pub trait StrategyRepository: Send + Sync {
     /// 按偏移量返回一页活跃策略配置，并返回总数。
@@ -55,10 +68,7 @@ pub trait StrategyRepository: Send + Sync {
     fn update(
         &self,
         id: Uuid,
-        name: Option<String>,
-        strategy_type: Option<String>,
-        symbol: Option<String>,
-        parameters: Option<Value>,
+        update: StrategyUpdate,
     ) -> BoxFuture<'_, Result<Option<Strategy>, RepositoryError>>;
 
     /// 软删除活跃策略配置并清理其参数。
@@ -193,11 +203,14 @@ impl StrategyRepository for PgStrategyRepository {
     fn update(
         &self,
         id: Uuid,
-        name: Option<String>,
-        strategy_type: Option<String>,
-        symbol: Option<String>,
-        parameters: Option<Value>,
+        update: StrategyUpdate,
     ) -> BoxFuture<'_, Result<Option<Strategy>, RepositoryError>> {
+        let StrategyUpdate {
+            name,
+            strategy_type,
+            symbol,
+            parameters,
+        } = update;
         Box::pin(async move {
             let mut tx = self.pool.begin().await?;
             let current = sqlx::query_as::<_, CurrentStrategyRow>(

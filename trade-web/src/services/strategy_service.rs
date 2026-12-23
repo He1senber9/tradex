@@ -11,7 +11,7 @@ use crate::{
         CreateStrategyRequest, ListStrategiesQuery, Strategy, StrategyPage, StrategyResponse,
         UpdateStrategyRequest,
     },
-    repository::{RepositoryError, StrategyRepository},
+    repository::{RepositoryError, StrategyRepository, StrategyUpdate},
 };
 
 use super::{
@@ -138,7 +138,15 @@ impl StrategyService {
 
         let updated = self
             .repository
-            .update(id, name, strategy_type, symbol, parameters)
+            .update(
+                id,
+                StrategyUpdate {
+                    name,
+                    strategy_type,
+                    symbol,
+                    parameters,
+                },
+            )
             .await
             .map_err(map_repository_error)?
             .ok_or(AppError::StrategyNotFound)?;

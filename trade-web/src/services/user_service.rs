@@ -15,7 +15,7 @@ use crate::{
         CreateUserRequest, ListUsersQuery, RegisterUserRequest, UpdateUserRequest, User, UserPage,
         UserResponse,
     },
-    repository::{RepositoryError, UserRepository},
+    repository::{RepositoryError, UserRepository, UserUpdate},
 };
 
 // 这些限制与 OpenAPI 契约及数据库约束保持一致。
@@ -171,7 +171,7 @@ impl UserService {
         let email = request.email.as_deref().map(normalize_email).transpose()?;
         let user = self
             .repository
-            .update(id, name, email)
+            .update(id, UserUpdate { name, email })
             .await
             .map_err(map_repository_error)?
             .ok_or(AppError::UserNotFound)?;

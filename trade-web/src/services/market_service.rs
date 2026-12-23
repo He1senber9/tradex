@@ -11,7 +11,7 @@ use crate::{
         CreateMarketQuoteRequest, ListMarketQuotesQuery, MarketQuote, MarketQuotePage,
         MarketQuoteResponse, UpdateMarketQuoteRequest,
     },
-    repository::{MarketQuoteRepository, RepositoryError},
+    repository::{MarketQuoteRepository, MarketQuoteUpdate, RepositoryError},
 };
 
 use super::validation::{
@@ -125,7 +125,14 @@ impl MarketQuoteService {
 
         let quote = self
             .repository
-            .update(id, name, price, change_percent)
+            .update(
+                id,
+                MarketQuoteUpdate {
+                    name,
+                    price,
+                    change_percent,
+                },
+            )
             .await
             .map_err(map_repository_error)?
             .ok_or(AppError::MarketQuoteNotFound)?;

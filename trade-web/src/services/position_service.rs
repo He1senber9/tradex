@@ -12,7 +12,9 @@ use crate::{
         CreatePositionRequest, ListPositionsQuery, Position, PositionPage, PositionResponse,
         UpdatePositionRequest,
     },
-    repository::{MarketQuoteRepository, PositionRepository, RepositoryError, UserRepository},
+    repository::{
+        MarketQuoteRepository, PositionRepository, PositionUpdate, RepositoryError, UserRepository,
+    },
     services::validation::{normalize_symbol, validate_pagination, validate_quantity},
 };
 
@@ -138,7 +140,7 @@ impl PositionService {
         let avg_cost = request.avg_cost.map(validate_avg_cost).transpose()?;
         let position = self
             .repository
-            .update(id, quantity, avg_cost)
+            .update(id, PositionUpdate { quantity, avg_cost })
             .await
             .map_err(map_position_repository_error)?
             .ok_or(AppError::PositionNotFound)?;

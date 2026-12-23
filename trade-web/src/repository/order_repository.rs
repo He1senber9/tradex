@@ -12,6 +12,13 @@ use uuid::Uuid;
 use super::RepositoryError;
 use crate::models::order::{Order, OrderSide, OrderStatus};
 
+/// 委托单状态更新命令。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderStatusUpdate {
+    /// 目标状态。
+    pub status: OrderStatus,
+}
+
 /// 委托单数据访问抽象。
 ///
 /// 所有查询均排除已软删除委托单。
@@ -53,7 +60,7 @@ pub trait OrderRepository: Send + Sync {
     fn update_status(
         &self,
         id: Uuid,
-        status: OrderStatus,
+        update: OrderStatusUpdate,
     ) -> BoxFuture<'_, Result<Option<Order>, RepositoryError>>;
 
     /// 软删除活跃委托单。
@@ -175,7 +182,7 @@ impl OrderRepository for PgOrderRepository {
     fn update_status(
         &self,
         id: Uuid,
-        status: OrderStatus,
+        update: OrderStatusUpdate,
     ) -> BoxFuture<'_, Result<Option<Order>, RepositoryError>> {
         Box::pin(async move {
             let row = sqlx::query_as::<_, OrderRow>(
@@ -187,7 +194,7 @@ impl OrderRepository for PgOrderRepository {
                 "#,
             )
             .bind(id)
-            .bind(status.as_str())
+            .bind(update.status.as_str())
             .fetch_optional(&self.pool)
             .await?;
 
