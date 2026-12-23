@@ -58,6 +58,9 @@ teamctl github sync <task-id> --pr
 teamctl review pr 123 --tool opencode
 teamctl review pr 123 --tool codex --task <task-id>
 
+# 需求讨论后校验标准需求文档
+teamctl requirement check <task-id>
+
 # 自动维护 PR：评审 -> 原分支修复 -> 复评 -> 检查通过后合并
 teamctl pr auto --pr 123 --tool opencode
 teamctl pr auto --all --tool opencode
@@ -71,6 +74,17 @@ teamctl agents assign 456 --agent Mira
 `github.auto_pr_on_complete: true`，`teamctl task advance` 会自动执行 GitHub
 同步：创建/更新 Issue、评论进度、推送任务分支并创建 PR。自动创建失败不影响
 状态推进，修复 `gh`/网络后执行 `teamctl github sync <task-id> --pr` 补建即可。
+
+## 需求讨论与规范化
+
+Product Agent（**Nova**，ID: `product`）负责与用户多轮讨论并维护标准需求文档：
+
+- 角色提示：`agent-team/roles/product.md`
+- 流程说明：`agent-team/workflows/requirement-intake.md`
+- 需求模板：`agent-team/templates/brief.md`
+- 校验命令：`teamctl requirement check <task-id>`
+
+`brief.md` 必须包含背景、目标、用户场景、范围与非目标、业务规则与异常、可编号验收标准、兼容性与跨平台、风险与依赖、待确认问题、需求确认等章节。`intake` 阶段推进到 `planned` 前，`teamctl` 会强制校验需求文档；模板占位符、空 AC 或未关闭的待确认问题都会被拒绝。
 
 ## PR 自动评审与 Issue 指派
 

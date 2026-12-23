@@ -198,6 +198,20 @@ pub fn advance_task(
             state.task_id
         ));
     }
+    if current == "intake" {
+        let brief_path = store.artifact_path("brief.md")?;
+        if brief_path.is_file() {
+            let check = crate::requirement::check_brief_file(&brief_path)?;
+            if !check.valid {
+                errors.extend(
+                    check
+                        .issues
+                        .into_iter()
+                        .map(|issue| format!("需求文档不规范: {issue}")),
+                );
+            }
+        }
+    }
     let worktree = git::resolve_worktree(&store.repo_root, &state.worktree);
     errors.extend(gates::verify_state_gates(
         &state,
