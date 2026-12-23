@@ -54,6 +54,11 @@ teamctl github sync <task-id>
 teamctl github sync <task-id> --pr
 ```
 
+流程到达终止状态 `released` 时，如果 `team.yaml` 中
+`github.auto_pr_on_complete: true`，`teamctl task advance` 会自动执行 GitHub
+同步：创建/更新 Issue、评论进度、推送任务分支并创建 PR。自动创建失败不影响
+状态推进，修复 `gh`/网络后执行 `teamctl github sync <task-id> --pr` 补建即可。
+
 ## 状态机
 
 ```text

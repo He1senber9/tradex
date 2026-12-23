@@ -261,8 +261,10 @@ fn cmd_task_advance(parsed: &Parsed) -> Result<()> {
     let id = require_id(parsed, 2)?;
     let config = load_config()?;
     let store = TaskStore::open(&config.repo_root, id)?;
-    let _lock = store.lock()?;
-    let state = task::advance_task(&store, &config, parsed.option("to").as_deref())?;
+    let state = {
+        let _lock = store.lock()?;
+        task::advance_task(&store, &config, parsed.option("to").as_deref())?
+    };
     let owner = config
         .team
         .states
@@ -273,6 +275,25 @@ fn cmd_task_advance(parsed: &Parsed) -> Result<()> {
         "状态已推进: {} -> {}（owner: {owner}）",
         state.task_id, state.phase
     );
+    let terminal = config
+        .team
+        .states
+        .get(&state.phase)
+        .is_some_and(|value| value.terminal);
+    if terminal && config.team.github.auto_pr_on_complete {
+        let synced = github::sync_github(&store, &config, true).map_err(|error| {
+            error.context(format!(
+                "流程已到达终止状态，但自动创建 PR 失败；修复 GitHub/gh 环境后执行 `teamctl github sync {} --pr`",
+                state.task_id
+            ))
+        })?;
+        if let Some(url) = &synced.github.issue_url {
+            println!("Issue 已同步: {url}");
+        }
+        if let Some(url) = &synced.github.pr_url {
+            println!("PR 已创建: {url}");
+        }
+    }
     Ok(())
 }
 

@@ -13,19 +13,31 @@ use crate::{
 /// `gh` 调用客户端。
 pub struct GhClient {
     program: String,
+    prefix_args: Vec<String>,
 }
 
 impl GhClient {
-    /// 从环境变量 `TEAMCTL_GH_BIN` 或默认 `gh` 创建客户端。
+    /// 从环境变量 `TEAMCTL_GH_BIN` / `TEAMCTL_GH_PREFIX_ARGS` 或默认 `gh` 创建客户端。
     pub fn from_env() -> Self {
         let program = std::env::var("TEAMCTL_GH_BIN").unwrap_or_else(|_| "gh".to_owned());
-        Self { program }
+        let prefix_args = std::env::var("TEAMCTL_GH_PREFIX_ARGS")
+            .map(|value| {
+                value
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        Self {
+            program,
+            prefix_args,
+        }
     }
 
     fn run(&self, cwd: &Path, args: &[&str]) -> Result<String> {
-        let output = Command::new(&self.program)
-            .args(args)
-            .current_dir(cwd)
+        let mut command = Command::new(&self.program);
+        command.args(&self.prefix_args).args(args).current_dir(cwd);
+        let output = command
             .output()
             .with_context(|| format!("执行 {} 失败: cwd={}", self.program, cwd.display()))?;
         if !output.status.success() {
@@ -100,6 +112,12 @@ pub fn sync_github(store: &TaskStore, config: &ConfigBundle, create_pr: bool) ->
     let should_create_pr =
         create_pr || matches!(state.phase.as_str(), "ready_for_release" | "released");
     if should_create_pr && state.github.pr_number.is_none() {
+        if state.branch == config.team.default_branch {
+            bail!(
+                "安全保护：禁止为默认分支 `{}` 创建 PR",
+                config.team.default_branch
+            );
+        }
         git::run_git(&worktree, &["push", "-u", "origin", &state.branch])
             .with_context(|| format!("推送任务分支失败: {}", state.branch))?;
         let release_file = store.task_dir.join("release.md");

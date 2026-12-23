@@ -1,5 +1,7 @@
 version: 1
 default_branch: main
+github:
+  auto_pr_on_complete: true
 branch_prefixes:
   feature: feat/
   bugfix: fix/

@@ -44,15 +44,32 @@ fn run_git(cwd: &Path, args: &[&str]) {
 }
 
 fn run_teamctl(cwd: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_teamctl"))
-        .args(args)
-        .current_dir(cwd)
-        .output()
-        .expect("run teamctl")
+    run_teamctl_env(cwd, args, &[])
 }
 
 fn run_teamctl_ok(cwd: &Path, args: &[&str]) -> String {
     let output = run_teamctl(cwd, args);
+    assert!(
+        output.status.success(),
+        "teamctl {:?} failed: {}\n{}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn run_teamctl_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_teamctl"));
+    command.args(args).current_dir(cwd);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("run teamctl")
+}
+
+fn run_teamctl_ok_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> String {
+    let output = run_teamctl_env(cwd, args, envs);
     assert!(
         output.status.success(),
         "teamctl {:?} failed: {}\n{}",
@@ -90,6 +107,34 @@ profiles:
     run_git(&repo, &["checkout", "-b", "main"]);
     run_git(&repo, &["add", "-A"]);
     run_git(&repo, &["commit", "-m", "init"]);
+
+    // 本地 bare remote + fake gh，用于验证流程结束自动创建 Issue/PR。
+    let remote = temp_root.join("remote.git");
+    let remote_arg = remote.to_string_lossy().into_owned();
+    run_git(&temp_root, &["init", "--bare", &remote_arg]);
+    run_git(&repo, &["remote", "add", "origin", &remote_arg]);
+    let fake_gh = temp_root.join("fake-gh.js");
+    fs::write(
+        &fake_gh,
+        r#"const args = process.argv.slice(2);
+if (args[0] === 'issue' && args[1] === 'create') {
+  console.log('https://github.com/example/repo/issues/7');
+} else if (args[0] === 'issue' && args[1] === 'comment') {
+  process.exit(0);
+} else if (args[0] === 'pr' && args[1] === 'create') {
+  console.log('https://github.com/example/repo/pull/9');
+} else {
+  console.error('unexpected gh args: ' + args.join(' '));
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake gh");
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_env = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+    ];
 
     let validation = run_teamctl_ok(&repo, &["validate"]);
     assert!(validation.contains("配置有效"));
@@ -202,13 +247,23 @@ profiles:
         ],
     );
     run_teamctl_ok(&worktree, &["gate", "run", "feature-test"]);
-    run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
+    let final_output = run_teamctl_ok_env(&worktree, &["task", "advance", "feature-test"], &gh_env);
+    assert!(final_output.contains("Issue 已同步"));
+    assert!(final_output.contains("PR 已创建"));
     let final_state: serde_json::Value = serde_json::from_str(&run_teamctl_ok(
         &worktree,
         &["task", "status", "feature-test", "--json"],
     ))
     .expect("final state");
     assert_eq!(final_state["phase"], "released");
+    assert_eq!(
+        final_state["github"]["issueUrl"],
+        "https://github.com/example/repo/issues/7"
+    );
+    assert_eq!(
+        final_state["github"]["prUrl"],
+        "https://github.com/example/repo/pull/9"
+    );
 
     let _ = fs::remove_dir_all(&temp_root);
 }

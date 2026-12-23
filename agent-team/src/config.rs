@@ -26,6 +26,30 @@ pub struct TeamConfig {
     pub branch_prefixes: BTreeMap<String, String>,
     /// 状态定义。
     pub states: BTreeMap<String, StateConfig>,
+    /// GitHub 集成策略。
+    #[serde(default)]
+    pub github: GithubConfig,
+}
+
+/// GitHub 集成开关。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubConfig {
+    /// 流程到达终止状态时是否自动同步 Issue/评论并创建 PR。
+    #[serde(default = "default_true")]
+    pub auto_pr_on_complete: bool,
+}
+
+impl Default for GithubConfig {
+    fn default() -> Self {
+        Self {
+            auto_pr_on_complete: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// 单个流程状态定义。
