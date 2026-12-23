@@ -79,7 +79,8 @@ teamctl agents assign 456 --agent Mira
      `REQUEST_CHANGES` / `APPROVE` / `COMMENT`；
   4. 对 `issue_routing.issue_severities` 中的严重问题（默认 `P0`/`P1`）创建跟踪
      Issue，按文件路径匹配 `areas` 路由给具名开发者 Agent，并指派其配置的
-     GitHub 账号；
+     GitHub 账号；Issue 中记录所在 PR 分支，要求直接在同一分支继续修复并推送，
+     不创建新分支或新 worktree；
   5. 将 prompt、diff、findings、review payload、日志与结果保存在
      `docs/tasks/pr-<number>-review/` 或指定 `--task` 的 `reviews/pr-<number>/`。
 - `teamctl agents assign <issue> --agent <id|name>` 可人工改派 Issue。

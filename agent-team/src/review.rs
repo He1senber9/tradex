@@ -227,13 +227,17 @@ pub fn run_pr_review(
             .get("url")
             .and_then(|value| value.as_str())
             .unwrap_or("");
+        let pr_branch = meta
+            .get("headRefName")
+            .and_then(|value| value.as_str())
+            .unwrap_or("未知分支");
         let location = match (&finding.file, finding.line) {
             (Some(file), Some(line)) => format!("`{file}:{line}`"),
             (Some(file), None) => format!("`{file}`"),
             _ => "（未指定文件）".to_owned(),
         };
         let body = format!(
-            "## PR Review Finding\n\n- PR: [#{pr_number}]({pr_url})\n- 严重级别: `{}`\n- 位置: {location}\n- 负责人: {} (`{}`)\n\n## 问题描述\n\n{}\n\n---\n由 Reviewer Agent {} (`{}`) 自动生成。\n",
+            "## PR Review Finding\n\n- PR: [#{pr_number}]({pr_url})\n- 所在分支: `{pr_branch}`\n- 严重级别: `{}`\n- 位置: {location}\n- 负责人: {} (`{}`)\n- 处理要求: 直接在 PR 当前分支 `{pr_branch}` 继续修复并推送，不创建新分支、不新建 worktree；修复提交会自动更新该 PR。\n\n## 问题描述\n\n{}\n\n---\n由 Reviewer Agent {} (`{}`) 自动生成。\n",
             finding.severity, agent.name, agent.id, finding.body, reviewer.name, reviewer.id
         );
         fs::write(&body_file, body)?;
@@ -431,6 +435,10 @@ fn build_review_prompt(
         .get("url")
         .and_then(|value| value.as_str())
         .unwrap_or("");
+    let pr_branch = meta
+        .get("headRefName")
+        .and_then(|value| value.as_str())
+        .unwrap_or("unknown");
     let relative = |path: &Path| -> String {
         path.strip_prefix(repo_root)
             .unwrap_or(path)
@@ -450,6 +458,9 @@ fn build_review_prompt(
         meta.get("headRefOid")
             .and_then(|value| value.as_str())
             .unwrap_or("unknown")
+    ));
+    prompt.push_str(&format!(
+        "- PR 分支: `{pr_branch}`（问题修复必须继续在同一分支，不创建新分支）\n",
     ));
     if let Some(task_id) = task_id {
         prompt.push_str(&format!("- 关联任务: `{task_id}`\n"));

@@ -399,5 +399,10 @@ fs.writeFileSync(path.join(dir, 'review-findings.json'), JSON.stringify({
     assert!(gh_calls.contains("--assignee He1senber9"));
     assert!(gh_calls.contains("api --method POST repos/{owner}/{repo}/pulls/77/reviews"));
 
+    let issue_body = fs::read_to_string(repo.join("docs/tasks/pr-77-review/issue-1.md"))
+        .expect("read issue body");
+    assert!(issue_body.contains("所在分支: `feat/test`"));
+    assert!(issue_body.contains("不创建新分支"));
+
     let _ = fs::remove_dir_all(&temp_root);
 }
