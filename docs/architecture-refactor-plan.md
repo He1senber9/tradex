@@ -90,11 +90,31 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 | 步骤 3：统一桌面端分页状态与表格子视图 | 已完成 | `2819826` |
 | 步骤 4：同步架构文档与最终门禁复核 | 已完成 | 当前文档提交 |
 
+## 第二阶段：`trade-core` 领域与契约分层
+
+第二阶段从 `refactor/architecture-phase2` 独立分支和 git worktree 开展，不直接向
+`main` 提交；每个步骤完成后推送功能分支，合并前通过评审或 PR 流程进入主干。
+
+### 步骤 5：拆分 `trade-domain` 与 `trade-contract`
+
+- 新增 `trade-domain` crate，承载数据库实体、领域枚举、内部收益事件等纯领域模型
+  以及 `error` 应用错误。
+- 新增 `trade-contract` crate，承载 HTTP 请求/响应 DTO、分页模型、OpenAPI 契约与
+  `i18n` 错误文案；仅依赖 `trade-domain`，不依赖 Axum/SQLx。
+- `trade-core` 保留为兼容门面，将两个 crate 按原 `models::*`、`error`、`i18n` 路径
+  重新导出，避免一次性破坏调用方。
+- 验收：workspace 编译、clippy、测试与文档门禁全部通过，现有 API/桌面端行为不变。
+
+### 步骤 6：切换消费方直接依赖分层 crate
+
+- 为 `trade-web`、`trade-app` 增加对 `trade-domain`、`trade-contract` 的直接依赖，
+  将仓储、服务、桌面端对实体与 DTO 的引用逐步改为直接来自对应 crate。
+- 保留 `trade-core` 兼容门面用于旧路径，验证新分层不产生循环依赖。
+- 验收：`cargo tree` / `cargo check --workspace` 确认依赖方向为
+  `trade-contract -> trade-domain`、`trade-web/trade-app -> trade-domain + trade-contract`。
+
 ## 后续候选（本轮暂不执行）
 
-- `trade-core` 拆分为独立 `trade-domain` / `trade-contract` crate：当前模型模块已
-  按文件区分实体与 DTO，拆分新 crate 会波及全部调用方路径，建议在命令结构稳定后
-  单独迭代并保留兼容门面。
 - 领域类型 ID 全面 newtype 化：需要同步调整 serde/OpenAPI/桌面端字段类型，改动面
   大于本轮范围，后续以兼容反序列化为前提逐步推进。
 - 真实 PostgreSQL 迁移与契约测试：`0017` 迁移和 `repository_contract` 的 PostgreSQL
