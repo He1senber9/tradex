@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// 配置目录相对仓库根目录的路径。
 pub const CONFIG_DIR: &str = "agent-team/config";
@@ -130,6 +130,104 @@ pub struct ToolConfig {
     pub timeout_seconds: Option<u64>,
 }
 
+/// 已配置名称的 Agent 定义与 Issue 路由配置。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsConfig {
+    /// 具名 Agent 列表。
+    pub agents: Vec<AgentConfig>,
+    /// Issue 路由策略。
+    #[serde(default)]
+    pub issue_routing: IssueRoutingConfig,
+}
+
+/// 具名 Agent 定义。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentConfig {
+    /// Agent 唯一标识。
+    pub id: String,
+    /// Agent 展示名称。
+    pub name: String,
+    /// 对应流程角色名称。
+    pub role: String,
+    /// 可选 GitHub 账号名，用于 Issue 指派。
+    #[serde(default)]
+    pub github_login: Option<String>,
+    /// 负责的代码路径前缀。
+    #[serde(default)]
+    pub areas: Vec<String>,
+}
+
+/// Issue 自动路由配置。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssueRoutingConfig {
+    /// 没有匹配到 area 时默认指派的 Agent ID。
+    #[serde(default = "default_routing_agent")]
+    pub default_agent: String,
+    /// 自动创建 Issue 的评审级别。
+    #[serde(default = "default_issue_severities")]
+    pub issue_severities: Vec<String>,
+}
+
+impl Default for IssueRoutingConfig {
+    fn default() -> Self {
+        Self {
+            default_agent: default_routing_agent(),
+            issue_severities: default_issue_severities(),
+        }
+    }
+}
+
+fn default_routing_agent() -> String {
+    "implementer".to_owned()
+}
+
+fn default_issue_severities() -> Vec<String> {
+    vec!["P0".to_owned(), "P1".to_owned()]
+}
+
+impl AgentsConfig {
+    /// 按 ID 查询具名 Agent。
+    pub fn by_id(&self, id: &str) -> Option<&AgentConfig> {
+        self.agents.iter().find(|agent| agent.id == id)
+    }
+
+    /// 按 ID 或展示名称（大小写不敏感）查询具名 Agent。
+    pub fn find(&self, key: &str) -> Option<&AgentConfig> {
+        self.by_id(key).or_else(|| {
+            self.agents
+                .iter()
+                .find(|agent| agent.name.eq_ignore_ascii_case(key))
+        })
+    }
+
+    /// 按流程角色查询第一个具名 Agent。
+    pub fn first_by_role(&self, role: &str) -> Option<&AgentConfig> {
+        self.agents.iter().find(|agent| agent.role == role)
+    }
+
+    /// 根据文件路径匹配负责的开发者 Agent，未命中时使用默认 Agent。
+    pub fn route_for_file(&self, file: Option<&str>) -> Option<&AgentConfig> {
+        if let Some(file) = file {
+            let normalized = file.replace('\\', "/");
+            for agent in &self.agents {
+                if agent.role != "implementer" {
+                    continue;
+                }
+                if agent.areas.iter().any(|area| {
+                    let area = area.trim_end_matches('/');
+                    normalized == area || normalized.starts_with(&format!("{area}/"))
+                }) {
+                    return Some(agent);
+                }
+            }
+        }
+        self.by_id(&self.issue_routing.default_agent)
+    }
+}
+
 /// 已加载并解析的全部团队配置。
 #[derive(Debug, Clone)]
 pub struct ConfigBundle {
@@ -139,6 +237,8 @@ pub struct ConfigBundle {
     pub team: TeamConfig,
     /// 门禁配置。
     pub gates: GatesConfig,
+    /// 具名 Agent 与 Issue 路由配置。
+    pub agents: AgentsConfig,
     /// 可用工具配置。
     pub tools: BTreeMap<String, ToolConfig>,
 }
@@ -149,6 +249,7 @@ impl ConfigBundle {
         let config_dir = repo_root.join(CONFIG_DIR);
         let team: TeamConfig = load_yaml(&config_dir.join("team.yaml"))?;
         let gates: GatesConfig = load_yaml(&config_dir.join("gates.yaml"))?;
+        let agents: AgentsConfig = load_yaml(&config_dir.join("agents.yaml"))?;
         let tools_dir = config_dir.join("tools");
         let mut tools = BTreeMap::new();
         if tools_dir.exists() {
@@ -172,6 +273,7 @@ impl ConfigBundle {
             repo_root: repo_root.to_path_buf(),
             team,
             gates,
+            agents,
             tools,
         })
     }
@@ -247,6 +349,7 @@ impl ConfigBundle {
                 bail!("工具 {name} 的 args 必须包含 {{prompt}} 占位符");
             }
         }
+        self.validate_agents()?;
         let team_dir = self.repo_root.join(TEAM_DIR);
         for state in self.team.states.values() {
             let role_path = team_dir.join("roles").join(format!("{}.md", state.owner));
@@ -281,6 +384,58 @@ impl ConfigBundle {
                 .with_context(|| format!("读取 Schema 失败: {}", path.display()))?;
             serde_json::from_str::<serde_json::Value>(&content)
                 .with_context(|| format!("Schema 不是合法 JSON: {}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    fn validate_agents(&self) -> Result<()> {
+        let mut ids = BTreeSet::new();
+        for agent in &self.agents.agents {
+            if agent.id.trim().is_empty()
+                || !agent
+                    .id
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            {
+                bail!("非法 Agent ID: {}", agent.id);
+            }
+            if !ids.insert(agent.id.clone()) {
+                bail!("Agent ID 重复: {}", agent.id);
+            }
+            if agent.name.trim().is_empty() {
+                bail!("Agent {} 的 name 不能为空", agent.id);
+            }
+            let role_path = self
+                .repo_root
+                .join(TEAM_DIR)
+                .join("roles")
+                .join(format!("{}.md", agent.role));
+            if !role_path.is_file() {
+                bail!("Agent {} 引用了不存在的角色: {}", agent.id, agent.role);
+            }
+            if let Some(login) = &agent.github_login
+                && login.trim().is_empty()
+            {
+                bail!("Agent {} 的 github_login 不能为空字符串", agent.id);
+            }
+        }
+        if self.agents.first_by_role("reviewer").is_none() {
+            bail!("agents.yaml 必须至少配置一个 reviewer 角色 Agent");
+        }
+        if self
+            .agents
+            .by_id(&self.agents.issue_routing.default_agent)
+            .is_none()
+        {
+            bail!(
+                "issue_routing.default_agent 不存在: {}",
+                self.agents.issue_routing.default_agent
+            );
+        }
+        for severity in &self.agents.issue_routing.issue_severities {
+            if !matches!(severity.as_str(), "P0" | "P1" | "P2" | "P3") {
+                bail!("issue_routing.issue_severities 包含非法级别: {severity}");
+            }
         }
         Ok(())
     }
@@ -365,6 +520,20 @@ mod tests {
         assert!(config.team.states.contains_key("qa"));
         assert!(config.tools.contains_key("opencode"));
         assert!(config.tools.contains_key("codex"));
+        assert_eq!(
+            config
+                .agents
+                .first_by_role("reviewer")
+                .map(|agent| agent.name.as_str()),
+            Some("Critic")
+        );
+        assert_eq!(
+            config
+                .agents
+                .route_for_file(Some("trade-app/src/main.rs"))
+                .map(|agent| agent.id.as_str()),
+            Some("implementer-desktop")
+        );
         assert!(repo_root.join(TEAM_DIR).join("roles/product.md").is_file());
     }
 }

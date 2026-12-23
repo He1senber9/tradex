@@ -34,7 +34,8 @@ impl GhClient {
         }
     }
 
-    fn run(&self, cwd: &Path, args: &[&str]) -> Result<String> {
+    /// 执行 `gh` 命令并返回裁剪后的标准输出。
+    pub fn run(&self, cwd: &Path, args: &[&str]) -> Result<String> {
         let mut command = Command::new(&self.program);
         command.args(&self.prefix_args).args(args).current_dir(cwd);
         let output = command
@@ -53,6 +54,94 @@ impl GhClient {
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     }
+
+    /// 从 `gh issue create` 输出中解析 Issue URL。
+    pub fn create_issue(
+        &self,
+        cwd: &Path,
+        title: &str,
+        body_file: &Path,
+        assignee: Option<&str>,
+    ) -> Result<(u64, String)> {
+        let body_file_arg = body_file.to_string_lossy().into_owned();
+        let mut args = vec![
+            "issue".to_owned(),
+            "create".to_owned(),
+            "--title".to_owned(),
+            title.to_owned(),
+            "--body-file".to_owned(),
+            body_file_arg,
+        ];
+        if let Some(login) = assignee.map(str::trim).filter(|login| !login.is_empty()) {
+            args.push("--assignee".to_owned());
+            args.push(login.to_owned());
+        }
+        let arg_refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+        let output = self.run(cwd, &arg_refs)?;
+        let url = extract_url(&output)
+            .with_context(|| format!("无法从 gh issue create 输出解析 Issue URL: {output}"))?;
+        let number = parse_url_number(&url)?;
+        Ok((number, url))
+    }
+
+    /// 给 Issue 添加评论。
+    pub fn comment_issue(&self, cwd: &Path, issue_number: &str, body: &str) -> Result<()> {
+        self.run(cwd, &["issue", "comment", issue_number, "--body", body])?;
+        Ok(())
+    }
+
+    /// 将 Issue 指派给指定 GitHub 账号。
+    pub fn assign_issue(&self, cwd: &Path, issue_number: &str, login: &str) -> Result<()> {
+        self.run(
+            cwd,
+            &["issue", "edit", issue_number, "--add-assignee", login],
+        )?;
+        Ok(())
+    }
+
+    /// 读取 PR 元数据 JSON。
+    pub fn pr_view(&self, cwd: &Path, pr_number: u64) -> Result<String> {
+        let number = pr_number.to_string();
+        self.run(
+            cwd,
+            &[
+                "pr",
+                "view",
+                &number,
+                "--json",
+                "number,title,body,headRefName,baseRefName,headRefOid,url,files",
+            ],
+        )
+    }
+
+    /// 读取 PR diff 文本。
+    pub fn pr_diff(&self, cwd: &Path, pr_number: u64) -> Result<String> {
+        let number = pr_number.to_string();
+        self.run(cwd, &["pr", "diff", &number])
+    }
+
+    /// 提交带行内评论的 PR Review。
+    pub fn submit_pr_review(
+        &self,
+        cwd: &Path,
+        pr_number: u64,
+        payload_file: &Path,
+    ) -> Result<String> {
+        let number = pr_number.to_string();
+        let payload_arg = payload_file.to_string_lossy().into_owned();
+        let endpoint = format!("repos/{{owner}}/{{repo}}/pulls/{number}/reviews");
+        self.run(
+            cwd,
+            &[
+                "api",
+                "--method",
+                "POST",
+                &endpoint,
+                "--input",
+                &payload_arg,
+            ],
+        )
+    }
 }
 
 /// 同步 Issue、状态评论，并在需要时创建 PR。
@@ -67,21 +156,7 @@ pub fn sync_github(store: &TaskStore, config: &ConfigBundle, create_pr: bool) ->
 
     if state.github.issue_number.is_none() {
         let brief = store.task_dir.join("brief.md");
-        let body_file = brief.to_string_lossy().into_owned();
-        let output = client.run(
-            &worktree,
-            &[
-                "issue",
-                "create",
-                "--title",
-                &state.title,
-                "--body-file",
-                &body_file,
-            ],
-        )?;
-        let url = extract_url(&output)
-            .with_context(|| format!("无法从 gh issue create 输出解析 Issue URL: {output}"))?;
-        let number = parse_url_number(&url)?;
+        let (number, url) = client.create_issue(&worktree, &state.title, &brief, None)?;
         state.github.issue_number = Some(number);
         state.github.issue_url = Some(url.clone());
         state.updated_at = now_string();
@@ -99,10 +174,7 @@ pub fn sync_github(store: &TaskStore, config: &ConfigBundle, create_pr: bool) ->
         .context("GitHub Issue 尚未创建")?
         .to_string();
     let comment = build_progress_comment(&state);
-    client.run(
-        &worktree,
-        &["issue", "comment", &issue_number, "--body", &comment],
-    )?;
+    client.comment_issue(&worktree, &issue_number, &comment)?;
     store.append_event(&store.state_event(
         "github_issue_synced",
         "teamctl",

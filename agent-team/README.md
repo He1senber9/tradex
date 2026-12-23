@@ -10,6 +10,7 @@ agent-team/
   config/
     team.yaml            # 状态机、角色 owner、审批与门禁引用
     gates.yaml           # 可执行门禁与 profile
+    agents.yaml          # 具名 Agent、负责路径与 Issue 路由/指派账号
     tools/opencode.yaml  # OpenCode CLI 适配配置
     tools/codex.yaml     # Codex CLI 适配配置
   roles/                 # 7 个角色职责与边界
@@ -52,12 +53,38 @@ teamctl task retry <task-id> --reason "QA failed"
 # 同步 GitHub Issue/评论，并在可发布阶段或 --pr 时创建 PR
 teamctl github sync <task-id>
 teamctl github sync <task-id> --pr
+
+# 自动评审 PR：提交行内评论、变更请求并为严重问题创建/指派 Issue
+teamctl review pr 123 --tool opencode
+teamctl review pr 123 --tool codex --task <task-id>
+
+# 查看/指派具名 Agent
+teamctl agents list
+teamctl agents assign 456 --agent Mira
 ```
 
 流程到达终止状态 `released` 时，如果 `team.yaml` 中
 `github.auto_pr_on_complete: true`，`teamctl task advance` 会自动执行 GitHub
 同步：创建/更新 Issue、评论进度、推送任务分支并创建 PR。自动创建失败不影响
 状态推进，修复 `gh`/网络后执行 `teamctl github sync <task-id> --pr` 补建即可。
+
+## PR 自动评审与 Issue 指派
+
+- `agents.yaml` 为角色配置具名 Agent（如 `Critic` 负责评审、`Forge`/`Mira` 负责
+  不同代码区域的实现），并记录可选 `github_login` 与负责路径 `areas`。
+- `teamctl review pr <number> --tool <tool>` 会：
+  1. 通过 `gh pr view/diff` 拉取 PR 元数据和 diff；
+  2. 运行 Reviewer Agent，要求输出结构化 findings JSON；
+  3. 提交 PR 行内评论（渲染失败时降级为评审正文），按严重级别提交
+     `REQUEST_CHANGES` / `APPROVE` / `COMMENT`；
+  4. 对 `issue_routing.issue_severities` 中的严重问题（默认 `P0`/`P1`）创建跟踪
+     Issue，按文件路径匹配 `areas` 路由给具名开发者 Agent，并指派其配置的
+     GitHub 账号；
+  5. 将 prompt、diff、findings、review payload、日志与结果保存在
+     `docs/tasks/pr-<number>-review/` 或指定 `--task` 的 `reviews/pr-<number>/`。
+- `teamctl agents assign <issue> --agent <id|name>` 可人工改派 Issue。
+- `agents.yaml` 默认 GitHub 指派账号为仓库管理员，接入真实开发者或 Agent 账号后
+  修改对应 `github_login` 即可。
 
 ## 状态机
 

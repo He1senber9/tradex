@@ -10,7 +10,9 @@ use anyhow::{Context, Result, bail};
 use crate::{
     adapter,
     config::ConfigBundle,
-    gates, git, github,
+    gates, git,
+    github::{self, GhClient},
+    review,
     state::TaskStore,
     task::{self, CreateTaskOptions},
 };
@@ -77,6 +79,29 @@ pub fn run() -> Result<()> {
             match action {
                 "sync" => cmd_github_sync(&parsed),
                 _ => bail!("未知 github 子命令: {action}"),
+            }
+        }
+        "review" => {
+            let action = parsed
+                .positionals
+                .get(1)
+                .context("缺少 review 子命令（pr）")?
+                .as_str();
+            match action {
+                "pr" => cmd_review_pr(&parsed),
+                _ => bail!("未知 review 子命令: {action}"),
+            }
+        }
+        "agents" => {
+            let action = parsed
+                .positionals
+                .get(1)
+                .context("缺少 agents 子命令（list/assign）")?
+                .as_str();
+            match action {
+                "list" => cmd_agents_list(&parsed),
+                "assign" => cmd_agents_assign(&parsed),
+                _ => bail!("未知 agents 子命令: {action}"),
             }
         }
         _ => bail!("未知命令: {command}（使用 --help 查看用法）"),
@@ -387,6 +412,111 @@ fn cmd_run(parsed: &Parsed) -> Result<()> {
     Ok(())
 }
 
+fn cmd_review_pr(parsed: &Parsed) -> Result<()> {
+    parsed.reject_unknown(&["tool", "agent", "task"], &[])?;
+    if parsed.positionals.len() != 3 {
+        bail!(
+            "用法: teamctl review pr <number> --tool <opencode|codex> [--agent <id|name>] [--task <id>]"
+        );
+    }
+    let pr_raw = parsed.positionals.get(2).context("缺少 PR 编号")?;
+    let pr_number: u64 = pr_raw
+        .parse()
+        .with_context(|| format!("非法 PR 编号: {pr_raw}"))?;
+    let tool = parsed.require("tool")?;
+    let agent = parsed.option("agent");
+    let task = parsed.option("task");
+    let config = load_config()?;
+    let outcome = review::run_pr_review(
+        &config.repo_root,
+        &config,
+        pr_number,
+        &tool,
+        agent.as_deref(),
+        task.as_deref(),
+    )?;
+    println!(
+        "PR #{} 评审完成: event={}，摘要: {}",
+        pr_number, outcome.event, outcome.summary
+    );
+    println!("评审产物: {}", outcome.artifact_dir.display());
+    if !outcome.issues.is_empty() {
+        println!("已创建跟踪 Issue:");
+        for issue in &outcome.issues {
+            println!(
+                "  #{} [{}] -> {} (`{}`, assigned_to={}) {}",
+                issue.number,
+                issue.severity,
+                issue.agent_name,
+                issue.agent_id,
+                issue.assigned_to.as_deref().unwrap_or("未配置"),
+                issue.url
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_agents_list(parsed: &Parsed) -> Result<()> {
+    parsed.reject_unknown(&[], &["json"])?;
+    if parsed.positionals.len() != 2 {
+        bail!("用法: teamctl agents list [--json]");
+    }
+    let config = load_config()?;
+    if parsed.has_switch("json") {
+        println!("{}", serde_json::to_string_pretty(&config.agents)?);
+        return Ok(());
+    }
+    println!("具名 Agent 列表:");
+    for agent in &config.agents.agents {
+        let login = agent.github_login.as_deref().unwrap_or("-");
+        let areas = if agent.areas.is_empty() {
+            "-".to_owned()
+        } else {
+            agent.areas.join(", ")
+        };
+        println!(
+            "  - {} ({}) role={} github={} areas=[{}]",
+            agent.id, agent.name, agent.role, login, areas
+        );
+    }
+    println!(
+        "Issue 路由: default={} severities=[{}]",
+        config.agents.issue_routing.default_agent,
+        config.agents.issue_routing.issue_severities.join(", ")
+    );
+    Ok(())
+}
+
+fn cmd_agents_assign(parsed: &Parsed) -> Result<()> {
+    parsed.reject_unknown(&["agent"], &[])?;
+    if parsed.positionals.len() != 3 {
+        bail!("用法: teamctl agents assign <issue-number> --agent <id|name>");
+    }
+    let issue_raw = parsed.positionals.get(2).context("缺少 Issue 编号")?;
+    let issue_number: u64 = issue_raw
+        .parse()
+        .with_context(|| format!("非法 Issue 编号: {issue_raw}"))?;
+    let agent_key = parsed.require("agent")?;
+    let config = load_config()?;
+    let agent = config
+        .agents
+        .find(&agent_key)
+        .with_context(|| format!("未找到具名 Agent: {agent_key}"))?;
+    let login = agent.github_login.as_deref().with_context(|| {
+        format!(
+            "Agent {} ({}) 未配置 github_login，无法指派 GitHub Issue",
+            agent.id, agent.name
+        )
+    })?;
+    GhClient::from_env().assign_issue(&config.repo_root, &issue_number.to_string(), login)?;
+    println!(
+        "Issue #{} 已指派给 {} (`{}`, GitHub: {})",
+        issue_number, agent.name, agent.id, login
+    );
+    Ok(())
+}
+
 fn cmd_github_sync(parsed: &Parsed) -> Result<()> {
     parsed.reject_unknown(&[], &["pr"])?;
     if parsed.positionals.len() != 3 {
@@ -408,7 +538,7 @@ fn cmd_github_sync(parsed: &Parsed) -> Result<()> {
 fn print_help() {
     println!(
         "teamctl - 工具中立的 Agent Team 控制平面\n\n\
-用法:\n  teamctl validate\n  teamctl task new --type <type> --title <title> [--id <id>] [--base <branch>] [--worktree <path>]\n  teamctl task status <id> [--json]\n  teamctl task next <id> [--json]\n  teamctl task advance <id> [--to <state>]\n  teamctl task retry <id> [--reason <text>]\n  teamctl task approve <id> --gate <name> --by <name> [--note <text>]\n  teamctl gate run <id> [--gate <name>] [--profile <name>]\n  teamctl run <id> --tool <opencode|codex> --role <role>\n  teamctl github sync <id> [--pr]\n\n任务状态保存在 docs/tasks/<id>/state.json，配置位于 agent-team/config/。"
+用法:\n  teamctl validate\n  teamctl task new --type <type> --title <title> [--id <id>] [--base <branch>] [--worktree <path>]\n  teamctl task status <id> [--json]\n  teamctl task next <id> [--json]\n  teamctl task advance <id> [--to <state>]\n  teamctl task retry <id> [--reason <text>]\n  teamctl task approve <id> --gate <name> --by <name> [--note <text>]\n  teamctl gate run <id> [--gate <name>] [--profile <name>]\n  teamctl run <id> --tool <opencode|codex> --role <role>\n  teamctl github sync <id> [--pr]\n  teamctl review pr <number> --tool <opencode|codex> [--agent <id|name>] [--task <id>]\n  teamctl agents list [--json]\n  teamctl agents assign <issue-number> --agent <id|name>\n\n任务状态保存在 docs/tasks/<id>/state.json，配置位于 agent-team/config/。"
     );
 }
 
