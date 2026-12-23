@@ -1,0 +1,635 @@
+//! PR 自动评审：调用 Reviewer Agent CLI、解析 findings、提交行内评论与创建可指派 Issue。
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    config::ConfigBundle,
+    github::GhClient,
+    process::{format_command, run_logged_process},
+    state::{TaskState, TaskStore},
+};
+
+/// 评审 Agent 输出的 findings 文档。
+#[derive(Debug, Clone, Deserialize)]
+struct ReviewDocument {
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    verdict: Option<String>,
+    #[serde(default)]
+    findings: Vec<ReviewFinding>,
+}
+
+/// 单条评审问题。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct ReviewFinding {
+    pub(crate) severity: String,
+    #[serde(default)]
+    pub(crate) file: Option<String>,
+    #[serde(default)]
+    pub(crate) line: Option<u32>,
+    pub(crate) title: String,
+    pub(crate) body: String,
+}
+
+/// GitHub PR Review 提交载荷。
+#[derive(Debug, Serialize)]
+struct ReviewPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit_id: Option<String>,
+    body: String,
+    event: String,
+    comments: Vec<ReviewComment>,
+}
+
+/// PR 行内评审评论。
+#[derive(Debug, Clone, Serialize)]
+struct ReviewComment {
+    path: String,
+    line: u32,
+    side: &'static str,
+    body: String,
+}
+
+/// 评审过程中创建的跟踪 Issue。
+#[derive(Debug, Clone, Serialize)]
+pub struct CreatedReviewIssue {
+    /// Issue 编号。
+    pub number: u64,
+    /// Issue URL。
+    pub url: String,
+    /// 严重级别。
+    pub severity: String,
+    /// 负责 Agent ID。
+    pub agent_id: String,
+    /// 负责 Agent 名称。
+    pub agent_name: String,
+    /// 实际 GitHub 指派账号。
+    pub assigned_to: Option<String>,
+}
+
+/// PR 评审结果摘要。
+#[derive(Debug, Clone, Serialize)]
+pub struct ReviewOutcome {
+    /// 提交给 GitHub 的评审事件。
+    pub event: String,
+    /// 评审摘要。
+    pub summary: String,
+    /// 严重问题生成的跟踪 Issue。
+    pub issues: Vec<CreatedReviewIssue>,
+    /// 评审产物目录。
+    pub artifact_dir: PathBuf,
+}
+
+/// 执行 PR 自动评审。
+pub fn run_pr_review(
+    repo_root: &Path,
+    config: &ConfigBundle,
+    pr_number: u64,
+    tool_name: &str,
+    agent_key: Option<&str>,
+    task_id: Option<&str>,
+    create_issues: bool,
+) -> Result<ReviewOutcome> {
+    let reviewer = match agent_key {
+        Some(key) => config
+            .agents
+            .find(key)
+            .with_context(|| format!("未找到具名 Agent: {key}"))?,
+        None => config
+            .agents
+            .first_by_role("reviewer")
+            .context("agents.yaml 未配置 reviewer 角色 Agent")?,
+    };
+    if reviewer.role != "reviewer" {
+        bail!(
+            "Agent {} 的角色是 {}，只有 reviewer 角色可执行 PR 评审",
+            reviewer.name,
+            reviewer.role
+        );
+    }
+    let tool = config
+        .tools
+        .get(tool_name)
+        .with_context(|| format!("未找到工具适配器: {tool_name}"))?;
+    let client = GhClient::from_env();
+
+    let meta_raw = client.pr_view(repo_root, pr_number)?;
+    let meta: serde_json::Value =
+        serde_json::from_str(&meta_raw).context("解析 gh pr view 输出失败")?;
+    let diff = client.pr_diff(repo_root, pr_number)?;
+
+    let artifact_dir = match task_id {
+        Some(task_id) => {
+            let store = TaskStore::open(repo_root, task_id)?;
+            store
+                .task_dir
+                .join("reviews")
+                .join(format!("pr-{pr_number}"))
+        }
+        None => repo_root
+            .join("docs")
+            .join("tasks")
+            .join(format!("pr-{pr_number}-review")),
+    };
+    fs::create_dir_all(&artifact_dir)
+        .with_context(|| format!("创建评审产物目录失败: {}", artifact_dir.display()))?;
+    let meta_path = artifact_dir.join("pr-meta.json");
+    let diff_path = artifact_dir.join("pr.diff");
+    let findings_path = artifact_dir.join("review-findings.json");
+    fs::write(&meta_path, serde_json::to_string_pretty(&meta)?)?;
+    fs::write(&diff_path, &diff)?;
+    if findings_path.exists() {
+        fs::remove_file(&findings_path)?;
+    }
+
+    let prompt = build_review_prompt(
+        repo_root,
+        config,
+        task_id,
+        pr_number,
+        reviewer.name.as_str(),
+        reviewer.id.as_str(),
+        &meta,
+        &artifact_dir,
+        &meta_path,
+        &diff_path,
+        &findings_path,
+    )?;
+    let prompt_path = artifact_dir.join("prompt.md");
+    fs::write(&prompt_path, &prompt)?;
+    let timestamp = Utc::now().timestamp_millis();
+    let log_path = artifact_dir.join(format!("tool-{tool_name}-review-{timestamp}.log"));
+    let args = tool
+        .args
+        .iter()
+        .map(|arg| {
+            arg.replace("{prompt}", &prompt)
+                .replace("{role}", "reviewer")
+                .replace("{agent_id}", &reviewer.id)
+                .replace("{task_id}", task_id.unwrap_or(""))
+        })
+        .collect::<Vec<_>>();
+    eprintln!(
+        "[review] pr=#{} reviewer={} ({}) tool={tool_name}",
+        pr_number, reviewer.name, reviewer.id
+    );
+    let run = run_logged_process(
+        &tool.program,
+        &args,
+        repo_root,
+        &tool.env,
+        tool.timeout_seconds,
+        &log_path,
+    )
+    .with_context(|| format!("启动评审工具 {tool_name} 失败"))?;
+    if !run.success {
+        bail!(
+            "评审工具 {tool_name} 执行失败（exit={:?}, timeout={}, log={}）",
+            run.exit_code,
+            run.timed_out,
+            log_path.display()
+        );
+    }
+    let findings_raw = fs::read_to_string(&findings_path).with_context(|| {
+        format!(
+            "评审 Agent 未生成 findings 文件: {}",
+            findings_path.display()
+        )
+    })?;
+    let mut document: ReviewDocument = serde_json::from_str(&findings_raw)
+        .with_context(|| format!("解析评审 findings JSON 失败: {}", findings_path.display()))?;
+    normalize_and_validate(&mut document)?;
+
+    let severe_levels = &config.agents.issue_routing.issue_severities;
+    let mut created_issues = Vec::new();
+    for (index, finding) in document.findings.iter().enumerate() {
+        if !create_issues || !severe_levels.contains(&finding.severity) {
+            continue;
+        }
+        let agent = config
+            .agents
+            .route_for_file(finding.file.as_deref())
+            .with_context(|| {
+                format!(
+                    "无法为 {} 问题路由负责人（检查 agents.yaml 的 areas/default_agent）",
+                    finding.severity
+                )
+            })?;
+        let body_file = artifact_dir.join(format!("issue-{}.md", index + 1));
+        let pr_url = meta
+            .get("url")
+            .and_then(|value| value.as_str())
+            .unwrap_or("");
+        let pr_branch = meta
+            .get("headRefName")
+            .and_then(|value| value.as_str())
+            .unwrap_or("未知分支");
+        let location = match (&finding.file, finding.line) {
+            (Some(file), Some(line)) => format!("`{file}:{line}`"),
+            (Some(file), None) => format!("`{file}`"),
+            _ => "（未指定文件）".to_owned(),
+        };
+        let body = format!(
+            "## PR Review Finding\n\n- PR: [#{pr_number}]({pr_url})\n- 所在分支: `{pr_branch}`\n- 严重级别: `{}`\n- 位置: {location}\n- 负责人: {} (`{}`)\n- 处理要求: 直接在 PR 当前分支 `{pr_branch}` 继续修复并推送，不创建新分支、不新建 worktree；修复提交会自动更新该 PR。\n\n## 问题描述\n\n{}\n\n---\n由 Reviewer Agent {} (`{}`) 自动生成。\n",
+            finding.severity, agent.name, agent.id, finding.body, reviewer.name, reviewer.id
+        );
+        fs::write(&body_file, body)?;
+        let title = format!("[PR #{pr_number}][{}] {}", finding.severity, finding.title);
+        let (number, url) =
+            client.create_issue(repo_root, &title, &body_file, agent.github_login.as_deref())?;
+        created_issues.push(CreatedReviewIssue {
+            number,
+            url,
+            severity: finding.severity.clone(),
+            agent_id: agent.id.clone(),
+            agent_name: agent.name.clone(),
+            assigned_to: agent.github_login.clone(),
+        });
+    }
+
+    let has_blocking = document
+        .findings
+        .iter()
+        .any(|finding| matches!(finding.severity.as_str(), "P0" | "P1"));
+    let event = if has_blocking || document.verdict.as_deref() == Some("request_changes") {
+        "REQUEST_CHANGES"
+    } else if document.findings.is_empty() && document.verdict.as_deref() == Some("approve") {
+        "APPROVE"
+    } else {
+        "COMMENT"
+    };
+    let body = build_review_body(
+        &document,
+        reviewer.name.as_str(),
+        reviewer.id.as_str(),
+        &created_issues,
+    );
+    let commit_id = meta
+        .get("headRefOid")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned);
+    let comments = document
+        .findings
+        .iter()
+        .filter_map(|finding| {
+            let file = finding.file.as_ref()?;
+            let line = finding.line?;
+            Some(ReviewComment {
+                path: file.clone(),
+                line,
+                side: "RIGHT",
+                body: format!(
+                    "**[{}] {}**\n\n{}\n\n— {} (`{}`)\n\n<!-- agent-team-review:{} -->",
+                    finding.severity,
+                    finding.title,
+                    finding.body,
+                    reviewer.name,
+                    reviewer.id,
+                    reviewer.id
+                ),
+            })
+        })
+        .collect::<Vec<_>>();
+    let payload_path = artifact_dir.join("review-payload.json");
+    let payload = ReviewPayload {
+        commit_id: commit_id.clone(),
+        body: body.clone(),
+        event: event.to_owned(),
+        comments: comments.clone(),
+    };
+    fs::write(&payload_path, serde_json::to_string_pretty(&payload)?)?;
+    let response = match client.submit_pr_review(repo_root, pr_number, &payload_path) {
+        Ok(response) => response,
+        Err(error) if !comments.is_empty() => {
+            eprintln!("[review] 行内评论提交失败，降级为仅评审正文提交: {error:#}");
+            let fallback = ReviewPayload {
+                commit_id,
+                body,
+                event: event.to_owned(),
+                comments: Vec::new(),
+            };
+            let fallback_path = artifact_dir.join("review-payload-fallback.json");
+            fs::write(&fallback_path, serde_json::to_string_pretty(&fallback)?)?;
+            client.submit_pr_review(repo_root, pr_number, &fallback_path)?
+        }
+        Err(error) => return Err(error),
+    };
+    let outcome = ReviewOutcome {
+        event: event.to_owned(),
+        summary: document.summary.clone(),
+        issues: created_issues,
+        artifact_dir: artifact_dir.clone(),
+    };
+    fs::write(
+        artifact_dir.join("review-result.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "reviewer": { "id": reviewer.id, "name": reviewer.name },
+            "event": outcome.event,
+            "summary": outcome.summary,
+            "issues": outcome.issues,
+            "githubResponse": response,
+            "toolLog": log_path,
+            "command": format_command(&tool.program, &args),
+            "completedAt": Utc::now().to_rfc3339(),
+        }))?,
+    )?;
+    Ok(outcome)
+}
+
+/// 读取并校验评审 findings 文件。
+pub(crate) fn load_findings(path: &Path) -> Result<Vec<ReviewFinding>> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("读取评审 findings 失败: {}", path.display()))?;
+    let mut document: ReviewDocument = serde_json::from_str(&raw)
+        .with_context(|| format!("解析评审 findings JSON 失败: {}", path.display()))?;
+    normalize_and_validate(&mut document)?;
+    Ok(document.findings)
+}
+
+/// 解析并关闭指定 Reviewer Agent 创建的未解决评审线程。
+pub(crate) fn resolve_bot_review_threads(
+    client: &GhClient,
+    repo_root: &Path,
+    pr_number: u64,
+    reviewer_id: &str,
+) -> Result<usize> {
+    let (owner, name) = client.repo_name_with_owner(repo_root)?;
+    let query = "query($owner:String!,$name:String!,$number:Int!){ repository(owner:$owner,name:$name){ pullRequest(number:$number){ reviewThreads(first:100){ nodes{ id isResolved comments(first:1){ nodes{ body } } } } } } }";
+    let owner_arg = format!("owner={owner}");
+    let name_arg = format!("name={name}");
+    let number_arg = format!("number={pr_number}");
+    let query_arg = format!("query={query}");
+    let output = client.run(
+        repo_root,
+        &[
+            "api",
+            "graphql",
+            "-f",
+            &query_arg,
+            "-f",
+            &owner_arg,
+            "-f",
+            &name_arg,
+            "-F",
+            &number_arg,
+        ],
+    )?;
+    let value: serde_json::Value =
+        serde_json::from_str(&output).context("解析 GitHub reviewThreads 查询失败")?;
+    let nodes = value["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let marker = format!("<!-- agent-team-review:{reviewer_id} -->");
+    let mutation = "mutation($threadId:ID!){ resolveReviewThread(input:{threadId:$threadId}){ thread{ isResolved } } }";
+    let mutation_arg = format!("query={mutation}");
+    let mut resolved = 0;
+    for node in nodes {
+        if node["isResolved"].as_bool() == Some(true) {
+            continue;
+        }
+        let body = node["comments"]["nodes"][0]["body"].as_str().unwrap_or("");
+        if !body.contains(&marker) {
+            continue;
+        }
+        let Some(thread_id) = node["id"].as_str() else {
+            continue;
+        };
+        let thread_arg = format!("threadId={thread_id}");
+        client.run(
+            repo_root,
+            &["api", "graphql", "-f", &mutation_arg, "-f", &thread_arg],
+        )?;
+        resolved += 1;
+    }
+    Ok(resolved)
+}
+
+fn normalize_and_validate(document: &mut ReviewDocument) -> Result<()> {
+    for finding in &mut document.findings {
+        if !matches!(finding.severity.as_str(), "P0" | "P1" | "P2" | "P3") {
+            bail!(
+                "评审 findings 包含非法严重级别 `{}`（必须为 P0/P1/P2/P3）",
+                finding.severity
+            );
+        }
+        if finding.title.trim().is_empty() || finding.body.trim().is_empty() {
+            bail!("评审 findings 的 title/body 不能为空");
+        }
+        if let Some(file) = &finding.file {
+            let normalized = file.trim().trim_start_matches("./").replace('\\', "/");
+            if normalized.is_empty() {
+                finding.file = None;
+            } else {
+                finding.file = Some(normalized);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn build_review_body(
+    document: &ReviewDocument,
+    reviewer_name: &str,
+    reviewer_id: &str,
+    issues: &[CreatedReviewIssue],
+) -> String {
+    let mut body = String::from("## 自动评审摘要\n\n");
+    if document.summary.trim().is_empty() {
+        body.push_str("Reviewer Agent 未提供额外摘要。\n");
+    } else {
+        body.push_str(document.summary.trim());
+        body.push('\n');
+    }
+    body.push_str(&format!(
+        "\n评审 Agent：{} (`{}`)\n",
+        reviewer_name, reviewer_id
+    ));
+    if document.findings.is_empty() {
+        body.push_str("\n未发现需要标记的问题。\n");
+    } else {
+        body.push_str("\n## Findings\n\n");
+        for finding in &document.findings {
+            let location = match (&finding.file, finding.line) {
+                (Some(file), Some(line)) => format!(" `{file}:{line}`"),
+                (Some(file), None) => format!(" `{file}`"),
+                _ => String::new(),
+            };
+            body.push_str(&format!(
+                "- **[{}]** {}{}: {}\n",
+                finding.severity, finding.title, location, finding.body
+            ));
+        }
+    }
+    if !issues.is_empty() {
+        body.push_str("\n## 跟踪 Issue\n\n");
+        for issue in issues {
+            body.push_str(&format!(
+                "- #{} [{}] 已路由给 {} (`{}`, assignee={})\n",
+                issue.number,
+                issue.severity,
+                issue.agent_name,
+                issue.agent_id,
+                issue.assigned_to.as_deref().unwrap_or("未配置 GitHub 账号")
+            ));
+        }
+    }
+    body
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_review_prompt(
+    repo_root: &Path,
+    config: &ConfigBundle,
+    task_id: Option<&str>,
+    pr_number: u64,
+    reviewer_name: &str,
+    reviewer_id: &str,
+    meta: &serde_json::Value,
+    artifact_dir: &Path,
+    meta_path: &Path,
+    diff_path: &Path,
+    findings_path: &Path,
+) -> Result<String> {
+    let role_path = repo_root.join("agent-team/roles/reviewer.md");
+    let role_text = fs::read_to_string(&role_path)
+        .with_context(|| format!("读取 Reviewer 角色失败: {}", role_path.display()))?;
+    let title = meta
+        .get("title")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let pr_url = meta
+        .get("url")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let pr_branch = meta
+        .get("headRefName")
+        .and_then(|value| value.as_str())
+        .unwrap_or("unknown");
+    let relative = |path: &Path| -> String {
+        path.strip_prefix(repo_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let mut prompt = String::new();
+    prompt.push_str(role_text.trim());
+    prompt.push_str("\n\n---\n\n# PR Review Session\n\n");
+    prompt.push_str(&format!(
+        "- Reviewer Agent: {} (`{}`)\n- PR: [#{} {}]({})\n- PR head commit: {}\n",
+        reviewer_name,
+        reviewer_id,
+        pr_number,
+        title,
+        pr_url,
+        meta.get("headRefOid")
+            .and_then(|value| value.as_str())
+            .unwrap_or("unknown")
+    ));
+    prompt.push_str(&format!(
+        "- PR 分支: `{pr_branch}`（问题修复必须继续在同一分支，不创建新分支）\n",
+    ));
+    if let Some(task_id) = task_id {
+        prompt.push_str(&format!("- 关联任务: `{task_id}`\n"));
+        let task_dir = repo_root.join("docs/tasks").join(task_id);
+        for artifact in ["brief.md", "design.md", "test-plan.md", "release.md"] {
+            let path = task_dir.join(artifact);
+            if path.is_file() {
+                prompt.push_str(&format!("- 任务上下文: `{}`\n", relative(&path)));
+            }
+        }
+        if let Ok(store) = TaskStore::open(repo_root, task_id)
+            && let Ok(state) = store.load()
+        {
+            prompt.push_str(&format_task_line(&state));
+        }
+    }
+    prompt.push_str("\n## 评审输入文件\n\n");
+    prompt.push_str(&format!(
+        "- PR 元数据: `{}`\n- PR diff: `{}`\n",
+        relative(meta_path),
+        relative(diff_path)
+    ));
+    prompt.push_str("\n请读取上述文件，基于 diff 做独立代码评审，不要修改任何业务代码。\n\n");
+    prompt.push_str("## 输出契约\n\n");
+    prompt.push_str(&format!(
+        "必须将合法 JSON 写入 `{}`，结构如下（不要写额外文本）：\n\n\
+```json\n\
+{{\n\
+  \"summary\": \"简短评审摘要\",\n\
+  \"verdict\": \"request_changes | approve | comment\",\n\
+  \"findings\": [\n\
+    {{\n\
+      \"severity\": \"P0 | P1 | P2 | P3\",\n\
+      \"file\": \"相对仓库路径，可为空\",\n\
+      \"line\": 123,\n\
+      \"title\": \"问题标题\",\n\
+      \"body\": \"问题原因、影响与修复建议\"\n\
+    }}\n\
+  ]\n\
+}}\n\
+```\n\n\
+规则：\n\
+1. 每个 finding 必须使用 P0/P1/P2/P3 之一；\n\
+2. 能定位到代码行时必须填写 file 和 line；\n\
+3. findings 只报告真实问题，并引用 diff 中的证据；\n\
+4. 不要修改业务代码，只写评审 JSON 文件和必要的评审临时文件。\n",
+        relative(findings_path)
+    ));
+    if let Some(agent) = config.agents.first_by_role("reviewer") {
+        prompt.push_str(&format!(
+            "\n评审 Agent 名称: {} (`{}`)，如发现问题请在 JSON 中保持明确、可执行。\n",
+            agent.name, agent.id
+        ));
+    }
+    let _ = artifact_dir;
+    Ok(prompt)
+}
+
+fn format_task_line(state: &TaskState) -> String {
+    format!(
+        "- 任务状态: phase=`{}`, branch=`{}`, worktree=`{}`\n",
+        state.phase, state.branch, state.worktree
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ReviewDocument, build_review_body, normalize_and_validate};
+
+    #[test]
+    fn normalizes_and_rejects_invalid_review_findings() {
+        let mut document: ReviewDocument = serde_json::from_str(
+            r#"{
+                "summary":"found bug",
+                "verdict":"request_changes",
+                "findings":[{
+                    "severity":"P1",
+                    "file":"./trade-web/src/lib.rs",
+                    "line":12,
+                    "title":"Bug",
+                    "body":"Fix it"
+                }]
+            }"#,
+        )
+        .expect("parse document");
+        normalize_and_validate(&mut document).expect("validate");
+        assert_eq!(
+            document.findings[0].file.as_deref(),
+            Some("trade-web/src/lib.rs")
+        );
+        let body = build_review_body(&document, "Critic", "reviewer", &[]);
+        assert!(body.contains("P1"));
+        assert!(body.contains("Critic"));
+        document.findings[0].severity = "BAD".to_owned();
+        assert!(normalize_and_validate(&mut document).is_err());
+    }
+}

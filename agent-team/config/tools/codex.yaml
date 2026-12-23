@@ -1,0 +1,6 @@
+name: codex
+program: codex
+args:
+  - exec
+  - "{prompt}"
+timeout_seconds: 1800

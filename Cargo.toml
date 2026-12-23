@@ -1,5 +1,5 @@
 [workspace]
-members = ["trade-domain", "trade-contract", "trade-core", "trade-web", "trade-app"]
+members = ["agent-team", "trade-domain", "trade-contract", "trade-core", "trade-web", "trade-app"]
 default-members = ["trade-web"]
 resolver = "3"
 

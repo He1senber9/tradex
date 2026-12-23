@@ -1,0 +1,575 @@
+//! `teamctl` 集成测试：在临时 Git 仓库中验证任务全生命周期。
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use uuid::Uuid;
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    fs::create_dir_all(to).expect("create dir");
+    for entry in fs::read_dir(from).expect("read dir") {
+        let entry = entry.expect("dir entry");
+        let target = to.join(entry.file_name());
+        if entry.path().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).expect("copy file");
+        }
+    }
+}
+
+fn run_git(cwd: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}\n{}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn run_teamctl(cwd: &Path, args: &[&str]) -> Output {
+    run_teamctl_env(cwd, args, &[])
+}
+
+fn run_teamctl_ok(cwd: &Path, args: &[&str]) -> String {
+    let output = run_teamctl(cwd, args);
+    assert!(
+        output.status.success(),
+        "teamctl {:?} failed: {}\n{}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn run_teamctl_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_teamctl"));
+    command.args(args).current_dir(cwd);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("run teamctl")
+}
+
+fn run_teamctl_ok_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> String {
+    let output = run_teamctl_env(cwd, args, envs);
+    assert!(
+        output.status.success(),
+        "teamctl {:?} failed: {}\n{}",
+        args,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn task_workflow_lifecycle_and_retry_limit() {
+    let temp_root =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("teamctl-it-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    fs::create_dir_all(&repo).expect("create temp repo");
+    copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
+    // 使用可通过的执行命令，避免测试依赖网络或真实工具。
+    fs::write(
+        repo.join("agent-team/config/gates.yaml"),
+        r#"gates:
+  noop:
+    program: git
+    args: ["status", "--porcelain"]
+profiles:
+  feature:
+    - noop
+"#,
+    )
+    .expect("write test gates");
+
+    run_git(&repo, &["init"]);
+    run_git(&repo, &["config", "user.email", "teamctl@example.com"]);
+    run_git(&repo, &["config", "user.name", "teamctl test"]);
+    run_git(&repo, &["checkout", "-b", "main"]);
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    // 本地 bare remote + fake gh，用于验证流程结束自动创建 Issue/PR。
+    let remote = temp_root.join("remote.git");
+    let remote_arg = remote.to_string_lossy().into_owned();
+    run_git(&temp_root, &["init", "--bare", &remote_arg]);
+    run_git(&repo, &["remote", "add", "origin", &remote_arg]);
+    let fake_gh = temp_root.join("fake-gh.js");
+    fs::write(
+        &fake_gh,
+        r#"const args = process.argv.slice(2);
+if (args[0] === 'issue' && args[1] === 'create') {
+  console.log('https://github.com/example/repo/issues/7');
+} else if (args[0] === 'issue' && args[1] === 'comment') {
+  process.exit(0);
+} else if (args[0] === 'pr' && args[1] === 'create') {
+  console.log('https://github.com/example/repo/pull/9');
+} else {
+  console.error('unexpected gh args: ' + args.join(' '));
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake gh");
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_env = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+    ];
+
+    let validation = run_teamctl_ok(&repo, &["validate"]);
+    assert!(validation.contains("配置有效"));
+
+    let worktree = temp_root.join("wt").join("feature-test");
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    let created = run_teamctl_ok(
+        &repo,
+        &[
+            "task",
+            "new",
+            "--type",
+            "feature",
+            "--title",
+            "Test Feature",
+            "--id",
+            "feature-test",
+            "--worktree",
+            &worktree_arg,
+        ],
+    );
+    assert!(created.contains("feature-test"));
+    let task_dir = worktree.join("docs/tasks/feature-test");
+    assert!(task_dir.join("state.json").is_file());
+    assert!(task_dir.join("brief.md").is_file());
+
+    // intake -> planned
+    run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
+    // planned 需要设计文档与人工审批
+    let missing_design = run_teamctl(&worktree, &["task", "advance", "feature-test"]);
+    assert!(!missing_design.status.success());
+    fs::write(
+        task_dir.join("design.md"),
+        "# design\n\n## 实施步骤\n1. test\n",
+    )
+    .expect("write design");
+    let missing_approval = run_teamctl(&worktree, &["task", "advance", "feature-test"]);
+    assert!(!missing_approval.status.success());
+    run_teamctl_ok(
+        &worktree,
+        &[
+            "task",
+            "approve",
+            "feature-test",
+            "--gate",
+            "design_review",
+            "--by",
+            "tester",
+        ],
+    );
+    run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
+    run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
+    run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
+    let status = run_teamctl_ok(&worktree, &["task", "status", "feature-test", "--json"]);
+    let state: serde_json::Value = serde_json::from_str(&status).expect("state json");
+    assert_eq!(state["phase"], "qa");
+
+    // qa: 先缺 test-plan，再补产物与门禁
+    let missing_plan = run_teamctl(&worktree, &["task", "advance", "feature-test"]);
+    assert!(!missing_plan.status.success());
+    fs::write(task_dir.join("test-plan.md"), "# test plan\n").expect("write test plan");
+    run_teamctl_ok(&worktree, &["gate", "run", "feature-test"]);
+    run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
+
+    // review 失败退回 implementing，并验证最多 3 次重试
+    for attempt in 1..=3 {
+        run_teamctl_ok(
+            &worktree,
+            &[
+                "task",
+                "retry",
+                "feature-test",
+                "--reason",
+                &format!("retry {attempt}"),
+            ],
+        );
+        let state = serde_json::from_str::<serde_json::Value>(&run_teamctl_ok(
+            &worktree,
+            &["task", "status", "feature-test", "--json"],
+        ))
+        .expect("state");
+        assert_eq!(state["phase"], "implementing");
+        assert_eq!(state["attempts"]["review"], attempt);
+        // implementing -> qa -> review 以继续下一次退回
+        run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
+        run_teamctl_ok(&worktree, &["gate", "run", "feature-test"]);
+        run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
+    }
+    let limited = run_teamctl(&worktree, &["task", "retry", "feature-test"]);
+    assert!(!limited.status.success());
+    let stderr = String::from_utf8_lossy(&limited.stderr);
+    assert!(stderr.contains("最大重试次数"));
+
+    // review 通过并进入发布前审批
+    fs::write(task_dir.join("review.md"), "# review\n\n结论：通过\n").expect("write review");
+    run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
+    fs::write(task_dir.join("release.md"), "# release\n").expect("write release");
+    let no_approval = run_teamctl(&worktree, &["task", "advance", "feature-test"]);
+    assert!(!no_approval.status.success());
+    run_teamctl_ok(
+        &worktree,
+        &[
+            "task",
+            "approve",
+            "feature-test",
+            "--gate",
+            "release_review",
+            "--by",
+            "tester",
+        ],
+    );
+    run_teamctl_ok(&worktree, &["gate", "run", "feature-test"]);
+    let final_output = run_teamctl_ok_env(&worktree, &["task", "advance", "feature-test"], &gh_env);
+    assert!(final_output.contains("Issue 已同步"));
+    assert!(final_output.contains("PR 已创建"));
+    let final_state: serde_json::Value = serde_json::from_str(&run_teamctl_ok(
+        &worktree,
+        &["task", "status", "feature-test", "--json"],
+    ))
+    .expect("final state");
+    assert_eq!(final_state["phase"], "released");
+    assert_eq!(
+        final_state["github"]["issueUrl"],
+        "https://github.com/example/repo/issues/7"
+    );
+    assert_eq!(
+        final_state["github"]["prUrl"],
+        "https://github.com/example/repo/pull/9"
+    );
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn pr_review_posts_inline_findings_and_assigns_issue_to_named_agent() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-review-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    fs::create_dir_all(&repo).expect("create repo");
+    copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
+    run_git(&repo, &["init"]);
+    run_git(&repo, &["checkout", "-b", "main"]);
+
+    let fake_gh = temp_root.join("fake-gh.js");
+    let gh_log = temp_root.join("gh.log");
+    fs::write(
+        &fake_gh,
+        r#"const fs = require('fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_GH_LOG) {
+  fs.appendFileSync(process.env.FAKE_GH_LOG, args.join(' ') + '\n');
+}
+if (args[0] === 'pr' && args[1] === 'view') {
+  console.log(JSON.stringify({
+    number: 77,
+    title: 'Test PR',
+    body: 'PR body',
+    headRefName: 'feat/test',
+    baseRefName: 'main',
+    headRefOid: 'abc123',
+    url: 'https://github.com/example/repo/pull/77',
+    files: []
+  }));
+} else if (args[0] === 'pr' && args[1] === 'diff') {
+  console.log('diff --git a/trade-app/src/main.rs b/trade-app/src/main.rs\n+let x = 1;');
+} else if (args[0] === 'issue' && args[1] === 'create') {
+  console.log('https://github.com/example/repo/issues/101');
+} else if (args[0] === 'api') {
+  console.log(JSON.stringify({ id: 9, state: 'COMMENTED' }));
+} else if (args[0] === 'issue' && args[1] === 'comment') {
+  console.log('https://github.com/example/repo/issues/101#issuecomment-1');
+} else {
+  console.error('unexpected gh args: ' + args.join(' '));
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake gh");
+
+    let fake_tool = temp_root.join("fake-review-tool.js");
+    fs::write(
+        &fake_tool,
+        r#"const fs = require('fs');
+const path = require('path');
+const dir = path.join(process.cwd(), 'docs', 'tasks', 'pr-77-review');
+fs.mkdirSync(dir, { recursive: true });
+fs.writeFileSync(path.join(dir, 'review-findings.json'), JSON.stringify({
+  summary: '发现一个阻塞问题和一个小问题',
+  verdict: 'request_changes',
+  findings: [
+    {
+      severity: 'P1',
+      file: 'trade-app/src/main.rs',
+      line: 12,
+      title: '缺少判空',
+      body: '这里存在空指针风险，需要补充判空。'
+    },
+    {
+      severity: 'P2',
+      file: 'trade-web/src/lib.rs',
+      line: 4,
+      title: '命名不清晰',
+      body: '建议使用更具描述性的名称。'
+    }
+  ]
+}, null, 2));
+"#,
+    )
+    .expect("write fake review tool");
+    fs::write(
+        repo.join("agent-team/config/tools/opencode.yaml"),
+        format!(
+            "name: opencode\nprogram: node\nargs:\n  - \"{}\"\n  - \"{{prompt}}\"\ntimeout_seconds: 60\n",
+            fake_tool.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .expect("write fake tool config");
+
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_log_arg = gh_log.to_string_lossy().into_owned();
+    let envs = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+        ("FAKE_GH_LOG", gh_log_arg.as_str()),
+    ];
+    let output = run_teamctl_ok_env(&repo, &["review", "pr", "77", "--tool", "opencode"], &envs);
+    assert!(output.contains("event=REQUEST_CHANGES"));
+    assert!(output.contains("Mira"));
+    assert!(output.contains("#101"));
+
+    let payload: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo.join("docs/tasks/pr-77-review/review-payload.json"))
+            .expect("read payload"),
+    )
+    .expect("parse payload");
+    assert_eq!(payload["event"], "REQUEST_CHANGES");
+    let comments = payload["comments"].as_array().expect("comments");
+    assert_eq!(comments.len(), 2);
+    assert_eq!(comments[0]["path"], "trade-app/src/main.rs");
+    assert_eq!(comments[0]["line"], 12);
+    assert!(
+        comments[0]["body"]
+            .as_str()
+            .expect("body")
+            .contains("Critic")
+    );
+
+    let result: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo.join("docs/tasks/pr-77-review/review-result.json"))
+            .expect("read result"),
+    )
+    .expect("parse result");
+    let issues = result["issues"].as_array().expect("issues");
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0]["severity"], "P1");
+    assert_eq!(issues[0]["agent_id"], "implementer-desktop");
+    assert_eq!(issues[0]["agent_name"], "Mira");
+    assert_eq!(issues[0]["assigned_to"], "He1senber9");
+
+    let gh_calls = fs::read_to_string(&gh_log).expect("read gh log");
+    assert!(gh_calls.contains("issue create"));
+    assert!(gh_calls.contains("--assignee He1senber9"));
+    assert!(gh_calls.contains("api --method POST repos/{owner}/{repo}/pulls/77/reviews"));
+
+    let issue_body = fs::read_to_string(repo.join("docs/tasks/pr-77-review/issue-1.md"))
+        .expect("read issue body");
+    assert!(issue_body.contains("所在分支: `feat/test`"));
+    assert!(issue_body.contains("不创建新分支"));
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn pr_auto_fixes_in_place_reviews_and_merges_same_branch() {
+    let temp_root =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("teamctl-auto-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    fs::create_dir_all(&repo).expect("create repo");
+    copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
+
+    let fake_gh = temp_root.join("fake-gh.js");
+    let gh_log = temp_root.join("gh.log");
+    fs::write(
+        &fake_gh,
+        r#"const fs = require('fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_GH_LOG) {
+  fs.appendFileSync(process.env.FAKE_GH_LOG, args.join(' ') + '\n');
+}
+if (args[0] === 'pr' && args[1] === 'view') {
+  console.log(JSON.stringify({
+    number: 88,
+    title: 'Auto PR',
+    body: '',
+    state: 'OPEN',
+    isDraft: false,
+    mergeable: 'MERGEABLE',
+    headRefName: 'feat/auto',
+    baseRefName: 'main',
+    headRefOid: 'deadbeef',
+    url: 'https://github.com/example/repo/pull/88',
+    files: []
+  }));
+} else if (args[0] === 'pr' && args[1] === 'diff') {
+  console.log('diff --git a/trade-app/src/fixed.txt b/trade-app/src/fixed.txt\n+fixed');
+} else if (args[0] === 'pr' && args[1] === 'checks') {
+  console.log(JSON.stringify([{ name: 'test', state: 'SUCCESS', bucket: 'pass' }]));
+} else if (args[0] === 'pr' && args[1] === 'merge') {
+  console.log('Merged pull request #88');
+} else if (args[0] === 'pr' && args[1] === 'list') {
+  console.log(JSON.stringify([{ number: 88 }]));
+} else if (args[0] === 'repo' && args[1] === 'view') {
+  console.log('example/repo');
+} else if (args[0] === 'api' && args[1] === 'graphql') {
+  console.log(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } }));
+} else if (args[0] === 'api') {
+  console.log(JSON.stringify({ id: 1 }));
+} else if (args[0] === 'issue' && args[1] === 'create') {
+  console.log('https://github.com/example/repo/issues/301');
+} else if (args[0] === 'issue' && args[1] === 'comment') {
+  console.log('ok');
+} else {
+  console.error('unexpected gh args: ' + args.join(' '));
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake gh");
+
+    let fake_tool = temp_root.join("fake-tool.js");
+    fs::write(
+        &fake_tool,
+        r#"const fs = require('fs');
+const path = require('path');
+const prompt = process.argv[2] || '';
+if (prompt.includes('PR Review Session')) {
+  const marker = path.join(process.cwd(), '.review-called');
+  const dir = path.join(process.cwd(), 'docs', 'tasks', 'pr-88-review');
+  fs.mkdirSync(dir, { recursive: true });
+  let findings = [];
+  if (!fs.existsSync(marker)) {
+    fs.writeFileSync(marker, '1');
+    findings = [{
+      severity: 'P2',
+      file: 'trade-app/src/fixed.txt',
+      line: 1,
+      title: '缺少修复',
+      body: '需要在同一 PR 分支修复'
+    }];
+  }
+  fs.writeFileSync(path.join(dir, 'review-findings.json'), JSON.stringify({
+    summary: findings.length ? '发现问题' : '通过',
+    verdict: findings.length ? 'request_changes' : 'approve',
+    findings
+  }, null, 2));
+} else if (prompt.includes('PR Auto-Fix Session')) {
+  fs.mkdirSync(path.join(process.cwd(), 'trade-app', 'src'), { recursive: true });
+  fs.writeFileSync(path.join(process.cwd(), 'trade-app', 'src', 'fixed.txt'), 'fixed on same branch\n');
+} else {
+  console.error('unexpected tool prompt');
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake tool");
+    fs::write(
+        repo.join("agent-team/config/tools/opencode.yaml"),
+        format!(
+            "name: opencode\nprogram: node\nargs:\n  - \"{}\"\n  - \"{{prompt}}\"\ntimeout_seconds: 60\n",
+            fake_tool.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .expect("write fake tool config");
+
+    run_git(&repo, &["init"]);
+    run_git(&repo, &["config", "user.email", "teamctl@example.com"]);
+    run_git(&repo, &["config", "user.name", "teamctl test"]);
+    run_git(&repo, &["checkout", "-b", "main"]);
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    let remote = temp_root.join("remote.git");
+    let remote_arg = remote.to_string_lossy().into_owned();
+    run_git(&temp_root, &["init", "--bare", &remote_arg]);
+    run_git(&repo, &["remote", "add", "origin", &remote_arg]);
+    run_git(&repo, &["branch", "feat/auto"]);
+    let worktree = temp_root.join("wt-auto");
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    run_git(&repo, &["worktree", "add", &worktree_arg, "feat/auto"]);
+
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_log_arg = gh_log.to_string_lossy().into_owned();
+    let envs = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+        ("FAKE_GH_LOG", gh_log_arg.as_str()),
+    ];
+    let output = run_teamctl_ok_env(
+        &repo,
+        &["pr", "auto", "--pr", "88", "--tool", "opencode"],
+        &envs,
+    );
+    assert!(output.contains("status=merged"));
+    assert!(output.contains("rounds=2"));
+
+    let fixed = worktree.join("trade-app/src/fixed.txt");
+    assert!(
+        fixed.is_file(),
+        "fix should be written on the existing PR worktree"
+    );
+    let log = run_git_output(&worktree, &["log", "-1", "--pretty=%s"]);
+    assert!(log.contains("fix: address PR #88 review findings (round 1)"));
+
+    let gh_calls = fs::read_to_string(&gh_log).expect("read gh log");
+    assert!(gh_calls.contains("pr merge 88 --squash --delete-branch"));
+    assert!(gh_calls.contains("--match-head-commit deadbeef"));
+
+    let review_result = fs::read_to_string(repo.join("docs/tasks/pr-88-review/review-result.json"))
+        .expect("read review result");
+    assert!(review_result.contains("APPROVE"));
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+fn run_git_output(cwd: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}

@@ -1,0 +1,49 @@
+agents:
+  - id: lead
+    name: Atlas
+    role: lead
+
+  - id: product
+    name: Nova
+    role: product
+
+  - id: architect
+    name: Orion
+    role: architect
+
+  - id: implementer
+    name: Forge
+    role: implementer
+    github_login: He1senber9
+    areas:
+      - agent-team
+      - docs
+      - trade-web
+      - trade-core
+
+  - id: implementer-desktop
+    name: Mira
+    role: implementer
+    github_login: He1senber9
+    areas:
+      - trade-app
+
+  - id: qa
+    name: Sentinel
+    role: qa
+    github_login: He1senber9
+
+  - id: reviewer
+    name: Critic
+    role: reviewer
+    github_login: He1senber9
+
+  - id: release
+    name: Harbor
+    role: release
+
+issue_routing:
+  default_agent: implementer
+  issue_severities:
+    - P0
+    - P1

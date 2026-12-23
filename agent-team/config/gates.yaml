@@ -1,0 +1,48 @@
+gates:
+  format:
+    program: cargo
+    args: ["fmt", "--all", "--", "--check"]
+    timeout_seconds: 120
+
+  check:
+    program: cargo
+    args: ["check", "--workspace", "--all-targets"]
+    timeout_seconds: 600
+
+  clippy:
+    program: cargo
+    args: ["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]
+    timeout_seconds: 600
+
+  tests:
+    program: cargo
+    args: ["test", "-p", "trade-web"]
+    timeout_seconds: 900
+
+  docs:
+    program: cargo
+    args: ["doc", "--workspace", "--no-deps"]
+    env:
+      RUSTDOCFLAGS: "-D warnings"
+    timeout_seconds: 300
+
+  postgres-migration:
+    program: cargo
+    args: ["test", "-p", "trade-web", "--test", "postgres_user_service", "--", "--ignored"]
+    timeout_seconds: 600
+
+  postgres-contract:
+    program: cargo
+    args: ["test", "-p", "trade-web", "--test", "repository_contract", "--", "--ignored"]
+    timeout_seconds: 600
+
+profiles:
+  feature:
+    - format
+    - check
+    - clippy
+    - tests
+    - docs
+  database:
+    - postgres-migration
+    - postgres-contract

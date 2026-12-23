@@ -1,0 +1,171 @@
+# Agent Team Kit
+
+本目录提供与模型/工具无关的 Agent Team 研发流程，并实现 Rust 控制平面 `teamctl`。
+OpenCode、Codex 以及其他 Coding Agent CLI 都只是可替换的执行适配器。
+
+## 目录
+
+```text
+agent-team/
+  config/
+    team.yaml            # 状态机、角色 owner、审批与门禁引用
+    gates.yaml           # 可执行门禁与 profile
+    agents.yaml          # 具名 Agent、负责路径与 Issue 路由/指派账号
+    tools/opencode.yaml  # OpenCode CLI 适配配置
+    tools/codex.yaml     # Codex CLI 适配配置
+  roles/                 # 7 个角色职责与边界
+  templates/             # brief/design/test-plan/review/release/handoff
+  schemas/               # 任务状态、门禁、工具、交接 JSON Schema
+  src/                   # teamctl 控制平面实现
+  tests/                 # 配置、状态机与临时 Git 仓库集成测试
+docs/tasks/<task-id>/    # 任务状态、事件、产物、日志、交接
+```
+
+## 快速开始
+
+```bash
+# 校验配置、角色、模板与 Schema
+cargo run -p agent-team -- validate
+
+# 创建任务：自动创建分支、worktree、docs/tasks/<id>
+cargo run -p agent-team -- task new \
+  --type feature \
+  --title "收益曲线按周聚合"
+
+# 进入新 worktree 后查看当前阶段与建议操作
+cd <worktree>
+teamctl task next <task-id>
+
+# 直接调用工具执行角色会话
+teamctl run <task-id> --tool opencode --role product
+teamctl run <task-id> --tool codex --role architect
+
+# 执行并记录门禁
+teamctl gate run <task-id>
+
+# 人工审批并推进状态
+teamctl task approve <task-id> --gate design_review --by reviewer
+teamctl task advance <task-id>
+
+# 失败退回（最多 3 次，配置在 team.yaml）
+teamctl task retry <task-id> --reason "QA failed"
+
+# 同步 GitHub Issue/评论，并在可发布阶段或 --pr 时创建 PR
+teamctl github sync <task-id>
+teamctl github sync <task-id> --pr
+
+# 自动评审 PR：提交行内评论、变更请求并为严重问题创建/指派 Issue
+teamctl review pr 123 --tool opencode
+teamctl review pr 123 --tool codex --task <task-id>
+
+# 自动维护 PR：评审 -> 原分支修复 -> 复评 -> 检查通过后合并
+teamctl pr auto --pr 123 --tool opencode
+teamctl pr auto --all --tool opencode
+
+# 查看/指派具名 Agent
+teamctl agents list
+teamctl agents assign 456 --agent Mira
+```
+
+流程到达终止状态 `released` 时，如果 `team.yaml` 中
+`github.auto_pr_on_complete: true`，`teamctl task advance` 会自动执行 GitHub
+同步：创建/更新 Issue、评论进度、推送任务分支并创建 PR。自动创建失败不影响
+状态推进，修复 `gh`/网络后执行 `teamctl github sync <task-id> --pr` 补建即可。
+
+## PR 自动评审与 Issue 指派
+
+- `agents.yaml` 为角色配置具名 Agent（如 `Critic` 负责评审、`Forge`/`Mira` 负责
+  不同代码区域的实现），并记录可选 `github_login` 与负责路径 `areas`。
+- `teamctl review pr <number> --tool <tool>` 会：
+  1. 通过 `gh pr view/diff` 拉取 PR 元数据和 diff；
+  2. 运行 Reviewer Agent，要求输出结构化 findings JSON；
+  3. 提交 PR 行内评论（渲染失败时降级为评审正文），按严重级别提交
+     `REQUEST_CHANGES` / `APPROVE` / `COMMENT`；
+  4. 对 `issue_routing.issue_severities` 中的严重问题（默认 `P0`/`P1`）创建跟踪
+     Issue，按文件路径匹配 `areas` 路由给具名开发者 Agent，并指派其配置的
+     GitHub 账号；Issue 中记录所在 PR 分支，要求直接在同一分支继续修复并推送，
+     不创建新分支或新 worktree；
+  5. 将 prompt、diff、findings、review payload、日志与结果保存在
+     `docs/tasks/pr-<number>-review/` 或指定 `--task` 的 `reviews/pr-<number>/`。
+- `teamctl agents assign <issue> --agent <id|name>` 可人工改派 Issue。
+- `agents.yaml` 默认 GitHub 指派账号为仓库管理员，接入真实开发者或 Agent 账号后
+  修改对应 `github_login` 即可。
+
+## PR 自动修复与定期合并
+
+`teamctl pr auto` 把评审、修复、复评和合并串成可重复执行的单次维护循环，适合由
+cron、任务计划程序或 OpenCode automation 定期调用：
+
+```bash
+teamctl pr auto --pr 123 --tool opencode
+teamctl pr auto --all --tool opencode
+teamctl pr auto --all --tool opencode --no-merge   # 只评审和修复，不合并
+```
+
+单次循环流程：
+
+1. 读取 PR 元数据；跳过非 OPEN、Draft 或存在合并冲突的 PR。
+2. 查找 PR 分支对应的本地 worktree，确认工作区干净；修复始终在现有 PR 分支
+   完成，不创建新分支。
+3. 执行 Reviewer Agent 评审；若发现问题，按 `agents.yaml` 的 `areas` 分组路由
+   给具名开发者 Agent，在同一 worktree 中调用工具修复。
+4. 由 `teamctl` 统一执行 `git add/commit/push`（Agent 不直接提交或推送），然后
+   自动进入下一轮评审。
+5. 评审无问题后检查 `gh pr checks`：有 pending/failed 时保持 PR 打开，等待下次
+   定期运行；全部通过后关闭 Agent 创建的评审线程，并执行
+   `gh pr merge --<method> --delete-branch --match-head-commit <sha>`。
+6. 超过 `auto_merge.max_rounds`（默认 3）仍未修复则退出并提示人工处理。
+
+`team.yaml` 配置：
+
+```yaml
+auto_merge:
+  enabled: true
+  merge_method: squash   # squash / merge / rebase
+  delete_branch: true
+  max_rounds: 3
+```
+
+定期执行示例：
+
+```bash
+# Linux cron：每 30 分钟维护所有打开的 PR
+*/30 * * * * cd /path/to/tradex && teamctl pr auto --all --tool opencode >> /var/log/teamctl.log 2>&1
+
+# Windows 任务计划程序：运行 PowerShell 命令
+cd E:\Work\Vann\tradex; teamctl pr auto --all --tool opencode
+```
+
+也可以由 OpenCode automation 定时发送同等 prompt，或将该命令接入 GitHub Actions
+`schedule` workflow（需在 runner 中安装并登录所选 Agent CLI）。
+
+## 状态机
+
+```text
+intake(product) -> planned(architect) -> approved(lead) -> implementing(implementer)
+  -> qa(qa) -> review(reviewer) -> ready_for_release(release) -> released(lead)
+```
+
+- `planned` 离开前必须有 `design.md` 和 `design_review` 审批。
+- `qa` 必须有 `test-plan.md` 且 `feature` profile 门禁对当前工作区指纹通过。
+- `review` 必须有 `review.md`；失败可退回 `implementing`。
+- `ready_for_release` 必须有 `release.md`、`release_review` 审批，且门禁通过。
+- 退回次数上限 `max_attempts: 3`，超过后转人工处理。
+
+## 工具适配
+
+- `agent-team/config/tools/<tool>.yaml` 定义可执行程序、参数模板和超时。
+- 参数模板占位符：`{prompt}`（必需）、`{role}`、`{task_id}`、`{worktree}`。
+- `teamctl run` 会把角色定义、任务产物和最近交接组装为提示词，写入任务日志目录，再直接调用目标 CLI。
+- 如果本机工具 CLI 名称/参数不同，只修改对应 YAML，不需要改 Rust 代码或角色文档。
+- 工具运行日志、提示词与退出状态记录在 `docs/tasks/<task-id>/logs/` 与 `events.jsonl`。
+- GitHub 同步依赖本机已安装并登录的 `gh` CLI；可用 `TEAMCTL_GH_BIN` 覆盖可执行文件路径。
+- 当前环境未安装 `opencode`/`codex`/`gh` 时可先完成配置与状态流程，安装后直接复用同一任务状态。
+
+## 工程约束
+
+- 状态修改使用任务级 `state.lock`，写入采用临时文件替换。
+- 每个门禁记录命令、退出码、耗时、日志、Git HEAD 与工作区指纹；代码变化后旧门禁结果自动失效。
+- `teamctl validate` 校验状态引用、角色文件、模板文件、Schema JSON 和工具占位符。
+- 集成测试在临时 Git 仓库中创建真实 worktree 并跑完整状态流转与重试上限。
+- 不直接推送 `main`；`github sync` 只推送任务分支并创建 PR。
