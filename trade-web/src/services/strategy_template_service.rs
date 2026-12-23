@@ -7,12 +7,13 @@ use uuid::Uuid;
 
 use crate::{
     error::{AppError, ConflictIssue, ValidationIssue},
-    models::strategy_template::{
-        CreateStrategyTemplateRequest, ListStrategyTemplatesQuery, StrategyTemplate,
-        StrategyTemplatePage, StrategyTemplateResponse, UpdateStrategyTemplateRequest,
-    },
     repository::{RepositoryError, StrategyTemplateRepository, StrategyTemplateUpdate},
 };
+use trade_contract::models::strategy_template::{
+    CreateStrategyTemplateRequest, ListStrategyTemplatesQuery, StrategyTemplatePage,
+    StrategyTemplateResponse, UpdateStrategyTemplateRequest,
+};
+use trade_domain::models::strategy_template::StrategyTemplate;
 
 use super::{
     strategy_validation::{

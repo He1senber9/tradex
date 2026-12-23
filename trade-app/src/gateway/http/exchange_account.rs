@@ -1,6 +1,6 @@
 //! 交易所子账户概览网关实现。
 
-use trade_core::models::exchange_account::{
+use trade_contract::models::exchange_account::{
     ExchangeAccountOverview, ExchangeAccountOverviewRequest, ExchangeProfitHistory,
     ExchangeProfitHistoryRequest, ExchangeProxySetting, UpdateExchangeProxySettingRequest,
 };

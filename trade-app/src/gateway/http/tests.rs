@@ -6,12 +6,11 @@ use std::{
 
 use uuid::Uuid;
 
-use trade_core::models::{
-    auth::LoginRequest,
-    binance::BinanceAccountPositionsRequest,
-    market::{CreateMarketQuoteRequest, ExchangeMarket, KlineInterval},
+use trade_contract::models::{
+    auth::LoginRequest, binance::BinanceAccountPositionsRequest, market::CreateMarketQuoteRequest,
     position::CreatePositionRequest,
 };
+use trade_domain::models::market::{ExchangeMarket, KlineInterval};
 
 use crate::gateway::{
     AuthGateway, GatewayError, HttpGateway, MarketGateway, PositionGateway, StrategyGateway,

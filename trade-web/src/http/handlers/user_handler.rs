@@ -24,8 +24,10 @@ use crate::{
         },
     },
     i18n::Locale,
-    models::user::{CreateUserRequest, ListUsersQuery, UpdateUserRequest, UserPage, UserResponse},
     state::AppState,
+};
+use trade_contract::models::user::{
+    CreateUserRequest, ListUsersQuery, UpdateUserRequest, UserPage, UserResponse,
 };
 
 /// 处理 `GET /api/v1/users`。

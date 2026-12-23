@@ -19,11 +19,11 @@ use crate::{
         },
     },
     i18n::Locale,
-    models::{
-        auth::{LoginRequest, LoginResponse},
-        user::{RegisterUserRequest, UserResponse},
-    },
     state::AppState,
+};
+use trade_contract::models::{
+    auth::{LoginRequest, LoginResponse},
+    user::{RegisterUserRequest, UserResponse},
 };
 
 /// 处理 `POST /api/v1/auth/register`。

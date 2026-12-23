@@ -23,24 +23,29 @@ use futures::future::BoxFuture;
 
 use crate::{
     error::AppError,
-    models::{
-        binance::{BinanceAccountPositionsRequest, BinancePosition, BinancePositionList},
-        exchange_account::{
-            ExchangeAccountKind, ExchangeAccountOverview, ExchangeAccountOverviewRequest,
-            ExchangeAccountProvider, ExchangeEgressIp, ExchangeProfitDailyPoint,
-            ExchangeProfitEvent, ExchangeProfitHistory, ExchangeProfitHistoryRequest,
-            ExchangeProxySetting, UpdateExchangeProxySettingRequest,
-        },
-        market::{
-            ExchangeKline, ExchangeKlineQuery, ExchangeKlineSeries, ExchangeLatencyList,
-            ExchangeMarket, ExchangeOrderBook, ExchangeOrderBookQuery, ExchangeTicker,
-            ExchangeTickerQuery, KlineInterval,
-        },
-    },
     repository::{
         exchange_proxy_repository::ExchangeProxyRepository,
         profit_history_repository::{ProfitHistoryStore, SERVICE_OWNER_KEY},
     },
+};
+use trade_contract::models::{
+    binance::{BinanceAccountPositionsRequest, BinancePositionList},
+    exchange_account::{
+        ExchangeAccountOverview, ExchangeAccountOverviewRequest, ExchangeEgressIp,
+        ExchangeProfitHistory, ExchangeProfitHistoryRequest, ExchangeProxySetting,
+        UpdateExchangeProxySettingRequest,
+    },
+    market::{
+        ExchangeKlineQuery, ExchangeKlineSeries, ExchangeLatencyList, ExchangeOrderBook,
+        ExchangeOrderBookQuery, ExchangeTicker, ExchangeTickerQuery,
+    },
+};
+use trade_domain::models::{
+    binance::BinancePosition,
+    exchange_account::{
+        ExchangeAccountKind, ExchangeAccountProvider, ExchangeProfitDailyPoint, ExchangeProfitEvent,
+    },
+    market::{ExchangeKline, ExchangeMarket, KlineInterval},
 };
 
 use account_proxy::AccountProxyService;

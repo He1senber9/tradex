@@ -13,15 +13,17 @@ use chrono::Utc;
 
 use crate::{
     error::{AppError, ValidationIssue},
-    models::{
-        binance::{BinanceAccountPositionsRequest, BinancePositionList},
-        exchange_account::{
-            ExchangeAccountOverview, ExchangeAccountOverviewRequest, ExchangeAccountProvider,
-            ExchangeEgressIp, ExchangeProfitDailyPoint, ExchangeProfitEvent, ExchangeProfitHistory,
-            ExchangeProfitHistoryRequest, ExchangeProfitRange,
-        },
-    },
     repository::profit_history_repository::ProfitHistoryStore,
+};
+use trade_contract::models::{
+    binance::{BinanceAccountPositionsRequest, BinancePositionList},
+    exchange_account::{
+        ExchangeAccountOverview, ExchangeAccountOverviewRequest, ExchangeEgressIp,
+        ExchangeProfitHistory, ExchangeProfitHistoryRequest,
+    },
+};
+use trade_domain::models::exchange_account::{
+    ExchangeAccountProvider, ExchangeProfitDailyPoint, ExchangeProfitEvent, ExchangeProfitRange,
 };
 
 use super::{

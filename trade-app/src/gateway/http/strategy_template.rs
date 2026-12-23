@@ -2,7 +2,7 @@
 
 use uuid::Uuid;
 
-use trade_core::models::strategy_template::{
+use trade_contract::models::strategy_template::{
     CreateStrategyTemplateRequest, StrategyTemplatePage, StrategyTemplateResponse,
     UpdateStrategyTemplateRequest,
 };

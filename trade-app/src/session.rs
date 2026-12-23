@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use gpui_kit::*;
 
-use trade_core::models::auth::LoginRequest;
-use trade_core::models::user::UserResponse;
+use trade_contract::models::auth::LoginRequest;
+use trade_contract::models::user::UserResponse;
 
 use crate::app::{AccountTab, DEFAULT_BASE_URL, Page, TradeApp};
 use crate::gateway::{

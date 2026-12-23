@@ -21,21 +21,21 @@ use crate::{
         },
     },
     i18n::Locale,
-    models::{
-        binance::{BinanceAccountPositionsRequest, BinancePositionList},
-        exchange_account::{
-            ExchangeAccountOverview, ExchangeAccountOverviewRequest, ExchangeEgressIp,
-            ExchangeProfitHistory, ExchangeProfitHistoryRequest, ExchangeProxySetting,
-            UpdateExchangeProxySettingRequest,
-        },
-        market::{
-            CreateMarketQuoteRequest, ExchangeKlineQuery, ExchangeKlineSeries, ExchangeLatencyList,
-            ExchangeOrderBook, ExchangeOrderBookQuery, ExchangeTicker, ExchangeTickerQuery,
-            ListMarketQuotesQuery, MarketQuotePage, MarketQuoteResponse, UpdateMarketQuoteRequest,
-        },
-    },
     services::ProfitHistoryOwner,
     state::AppState,
+};
+use trade_contract::models::{
+    binance::{BinanceAccountPositionsRequest, BinancePositionList},
+    exchange_account::{
+        ExchangeAccountOverview, ExchangeAccountOverviewRequest, ExchangeEgressIp,
+        ExchangeProfitHistory, ExchangeProfitHistoryRequest, ExchangeProxySetting,
+        UpdateExchangeProxySettingRequest,
+    },
+    market::{
+        CreateMarketQuoteRequest, ExchangeKlineQuery, ExchangeKlineSeries, ExchangeLatencyList,
+        ExchangeOrderBook, ExchangeOrderBookQuery, ExchangeTicker, ExchangeTickerQuery,
+        ListMarketQuotesQuery, MarketQuotePage, MarketQuoteResponse, UpdateMarketQuoteRequest,
+    },
 };
 
 /// 处理 `GET /api/v1/market/quotes`。

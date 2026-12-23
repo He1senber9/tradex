@@ -7,7 +7,7 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use super::RepositoryError;
-use crate::models::exchange_account::{ExchangeProfitDailyPoint, ExchangeProfitEvent};
+use trade_domain::models::exchange_account::{ExchangeProfitDailyPoint, ExchangeProfitEvent};
 
 /// 收益缓存键的归属前缀，隔离共享 Token 与登录用户的缓存数据。
 pub(crate) const SERVICE_OWNER_KEY: &str = "service";

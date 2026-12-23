@@ -12,7 +12,7 @@ use sqlx::{
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::models::{auth::UserSession, user::User};
+use trade_domain::models::{auth::UserSession, user::User};
 
 #[derive(Debug, Error)]
 /// 仓储层向业务层暴露的受控错误集合。

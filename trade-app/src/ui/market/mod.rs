@@ -20,10 +20,11 @@ use gpui_kit::*;
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
-use trade_core::models::market::{
-    CreateMarketQuoteRequest, ExchangeKlineSeries, ExchangeMarket, ExchangeOrderBook,
-    ExchangeOrderBookLevel, ExchangeTicker, KlineInterval, UpdateMarketQuoteRequest,
+use trade_contract::models::market::{
+    CreateMarketQuoteRequest, ExchangeKlineSeries, ExchangeOrderBook, ExchangeOrderBookLevel,
+    ExchangeTicker, UpdateMarketQuoteRequest,
 };
+use trade_domain::models::market::{ExchangeMarket, KlineInterval};
 
 use crate::gateway::MarketGateway;
 use crate::ui::PanelStatus;
@@ -1600,7 +1601,7 @@ impl Render for MarketPanel {
 #[cfg(test)]
 mod tests {
     use super::{TickerBanner, ticker_banner};
-    use trade_core::models::market::ExchangeTicker;
+    use trade_contract::models::market::ExchangeTicker;
 
     fn sample_ticker() -> ExchangeTicker {
         serde_json::from_str(

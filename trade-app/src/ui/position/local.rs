@@ -14,7 +14,7 @@ use gpui_kit::*;
 use rust_decimal::Decimal;
 use uuid::Uuid;
 
-use trade_core::models::position::{
+use trade_contract::models::position::{
     CreatePositionRequest, PositionResponse, UpdatePositionRequest,
 };
 

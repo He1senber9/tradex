@@ -8,7 +8,7 @@ use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use super::RepositoryError;
-use crate::models::market::ExchangeKline;
+use trade_domain::models::market::ExchangeKline;
 
 pub(crate) trait BacktestRepository: Send + Sync {
     fn load_klines(

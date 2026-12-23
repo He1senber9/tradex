@@ -7,15 +7,13 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 
-use crate::{
-    error::{AppError, ValidationIssue},
-    models::market::{
-        ExchangeKline, ExchangeKlineQuery, ExchangeKlineSeries, ExchangeLatencyList,
-        ExchangeMarket, ExchangeOrderBook, ExchangeOrderBookQuery, ExchangeTicker,
-        ExchangeTickerQuery, KlineInterval,
-    },
-    services::validation,
+use crate::error::{AppError, ValidationIssue};
+use crate::services::validation;
+use trade_contract::models::market::{
+    ExchangeKlineQuery, ExchangeKlineSeries, ExchangeLatencyList, ExchangeOrderBook,
+    ExchangeOrderBookQuery, ExchangeTicker, ExchangeTickerQuery,
 };
+use trade_domain::models::market::{ExchangeKline, ExchangeMarket, KlineInterval};
 
 use super::{
     ExchangeLatencyProbe, ExchangeMarketSource, ExchangeProxyState, MAX_KLINE_LIMIT,

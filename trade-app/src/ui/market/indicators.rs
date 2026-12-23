@@ -2,7 +2,7 @@
 //!
 //! 指标只依赖 K 线收盘价序列，与绘制和网络完全解耦。
 
-use trade_core::models::market::ExchangeKline;
+use trade_domain::models::market::ExchangeKline;
 
 use super::chart::kline_price;
 
@@ -136,7 +136,7 @@ mod tests {
     use rust_decimal::Decimal;
 
     use super::{MacdSeries, RsiSeries, ema};
-    use trade_core::models::market::ExchangeKline;
+    use trade_domain::models::market::ExchangeKline;
 
     fn kline(close: &str) -> ExchangeKline {
         let value = close.parse::<Decimal>().expect("valid decimal");

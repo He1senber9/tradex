@@ -7663,7 +7663,8 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "trade-core",
+ "trade-contract",
+ "trade-domain",
  "uuid",
 ]
 
@@ -7728,7 +7729,9 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "trade-contract",
  "trade-core",
+ "trade-domain",
  "utoipa",
  "uuid",
 ]

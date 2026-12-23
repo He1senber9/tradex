@@ -7,7 +7,7 @@ use gpui_kit::component::table::{Column, TableDelegate, TableState};
 use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::*;
 
-use trade_core::models::market::MarketQuoteResponse;
+use trade_contract::models::market::MarketQuoteResponse;
 
 use super::MarketPanel;
 

@@ -24,9 +24,8 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::models::market::{
-    ExchangeKline, ExchangeOrderBook, ExchangeOrderBookLevel, ExchangeTicker, KlineInterval,
-};
+use trade_contract::models::market::{ExchangeOrderBook, ExchangeOrderBookLevel, ExchangeTicker};
+use trade_domain::models::market::{ExchangeKline, KlineInterval};
 
 use super::{BINANCE_EXCHANGE, proxy::ExchangeProxyState};
 
@@ -593,7 +592,7 @@ mod tests {
     use super::{
         apply_kline_update, pair_key, parse_depth, parse_kline, parse_ticker, websocket_target,
     };
-    use crate::models::market::{ExchangeKline, KlineInterval};
+    use trade_domain::models::market::{ExchangeKline, KlineInterval};
 
     #[test]
     fn pair_key_normalizes_symbol() {

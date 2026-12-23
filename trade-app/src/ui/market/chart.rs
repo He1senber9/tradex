@@ -7,7 +7,7 @@ use gpui_kit::*;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive as _;
 
-use trade_core::models::market::{ExchangeKline, KlineInterval};
+use trade_domain::models::market::{ExchangeKline, KlineInterval};
 
 use super::indicators::{MacdSeries, RsiSeries};
 
@@ -1221,7 +1221,7 @@ mod tests {
     };
     use chrono::DateTime;
     use rust_decimal::Decimal;
-    use trade_core::models::market::{ExchangeKline, KlineInterval};
+    use trade_domain::models::market::{ExchangeKline, KlineInterval};
 
     #[test]
     fn formats_kline_axis_labels_by_interval() {

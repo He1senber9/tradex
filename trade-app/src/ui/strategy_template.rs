@@ -14,7 +14,7 @@ use gpui_kit::*;
 use serde_json::Value;
 use uuid::Uuid;
 
-use trade_core::models::strategy_template::{
+use trade_contract::models::strategy_template::{
     CreateStrategyTemplateRequest, StrategyTemplateResponse, UpdateStrategyTemplateRequest,
 };
 

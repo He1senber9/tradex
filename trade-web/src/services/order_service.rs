@@ -7,15 +7,15 @@ use uuid::Uuid;
 
 use crate::{
     error::{AppError, ValidationIssue},
-    models::order::{
-        CreateOrderRequest, ListOrdersQuery, Order, OrderPage, OrderResponse, OrderStatus,
-        UpdateOrderRequest,
-    },
     repository::{OrderRepository, OrderStatusUpdate, RepositoryError, UserRepository},
     services::validation::{
         normalize_symbol, validate_pagination, validate_price, validate_quantity,
     },
 };
+use trade_contract::models::order::{
+    CreateOrderRequest, ListOrdersQuery, OrderPage, OrderResponse, UpdateOrderRequest,
+};
+use trade_domain::models::order::{Order, OrderStatus};
 
 #[derive(Clone)]
 /// 委托单领域服务。

@@ -8,13 +8,9 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{
-    error::AppError,
-    models::market::{
-        ExchangeKline, ExchangeMarket, ExchangeOrderBook, ExchangeOrderBookLevel, ExchangeTicker,
-        KlineInterval,
-    },
-};
+use crate::error::AppError;
+use trade_contract::models::market::{ExchangeOrderBook, ExchangeOrderBookLevel, ExchangeTicker};
+use trade_domain::models::market::{ExchangeKline, ExchangeMarket, KlineInterval};
 
 use super::{BINANCE_EXCHANGE, ExchangeMarketSource, proxy::ExchangeHttpClient};
 
@@ -22,7 +18,7 @@ use super::{BINANCE_EXCHANGE, ExchangeMarketSource, proxy::ExchangeHttpClient};
 const BINANCE_KLINES_PATH: &str = "/api/v3/klines";
 /// 币安现货盘口接口路径。
 const BINANCE_DEPTH_PATH: &str = "/api/v3/depth";
-/// 对外暴露的金额与涨跌幅最多保留 4 位小数，与 [`crate::models::market::MarketQuote`]
+/// 对外暴露的金额与涨跌幅最多保留 4 位小数，与 [`trade_domain::models::market::MarketQuote`]
 /// 保持一致。
 const AMOUNT_SCALE: u32 = 4;
 /// K 线成交量最多保留 8 位小数，覆盖小数位较多的交易对。

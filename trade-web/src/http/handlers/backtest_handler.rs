@@ -11,9 +11,9 @@ use crate::{
         error_responses::{AuthFailed, InternalFailure, InvalidRequestBody},
     },
     i18n::Locale,
-    models::backtest::{BacktestResponse, CreateBacktestRequest},
     state::AppState,
 };
+use trade_contract::models::backtest::{BacktestResponse, CreateBacktestRequest};
 
 /// 处理 `POST /api/v1/backtests`。
 ///

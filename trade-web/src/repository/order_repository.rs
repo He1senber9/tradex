@@ -10,7 +10,7 @@ use sqlx::{
 use uuid::Uuid;
 
 use super::RepositoryError;
-use crate::models::order::{Order, OrderSide, OrderStatus};
+use trade_domain::models::order::{Order, OrderSide, OrderStatus};
 
 /// 委托单状态更新命令。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

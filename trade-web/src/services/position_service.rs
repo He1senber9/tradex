@@ -8,15 +8,16 @@ use uuid::Uuid;
 
 use crate::{
     error::{AppError, ConflictIssue, ValidationIssue},
-    models::position::{
-        CreatePositionRequest, ListPositionsQuery, Position, PositionPage, PositionResponse,
-        UpdatePositionRequest,
-    },
     repository::{
         MarketQuoteRepository, PositionRepository, PositionUpdate, RepositoryError, UserRepository,
     },
     services::validation::{normalize_symbol, validate_pagination, validate_quantity},
 };
+use trade_contract::models::position::{
+    CreatePositionRequest, ListPositionsQuery, PositionPage, PositionResponse,
+    UpdatePositionRequest,
+};
+use trade_domain::models::position::Position;
 
 const MAX_AVG_COST: &str = "1000000000000";
 

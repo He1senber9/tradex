@@ -19,11 +19,11 @@ use rust_decimal::prelude::ToPrimitive as _;
 use serde_json::Value;
 use uuid::Uuid;
 
-use trade_core::models::{
-    backtest::{BacktestResponse, CreateBacktestRequest},
-    market::KlineInterval,
-    strategy::{CreateStrategyRequest, StrategyResponse, UpdateStrategyRequest},
+use trade_contract::models::backtest::{BacktestResponse, CreateBacktestRequest};
+use trade_contract::models::strategy::{
+    CreateStrategyRequest, StrategyResponse, UpdateStrategyRequest,
 };
+use trade_domain::models::market::KlineInterval;
 
 use crate::gateway::StrategyGateway;
 use crate::ui::PanelStatus;

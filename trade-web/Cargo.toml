@@ -9,6 +9,8 @@ workspace = true
 
 [dependencies]
 trade-core = { path = "../trade-core" }
+trade-contract = { path = "../trade-contract" }
+trade-domain = { path = "../trade-domain" }
 anyhow.workspace = true
 argon2.workspace = true
 axum.workspace = true
