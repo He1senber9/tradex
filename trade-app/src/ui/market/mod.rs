@@ -27,7 +27,7 @@ use trade_core::models::market::{
 
 use crate::gateway::MarketGateway;
 use crate::ui::PanelStatus;
-use crate::ui::table::{paginated_table, pagination_controls};
+use crate::ui::table::{PaginationState, paginated_table, pagination_controls};
 use chart::{
     CANDLE_SLOT_WIDTH, CandlePalette, CandlePlot, KLINE_RIGHT_GUTTER_RATIO, MACD_DEA_COLOR,
     MACD_DIF_COLOR, RSI_COLOR, build_intraday_points, kline_axis_label, kline_plot_width,
@@ -176,8 +176,7 @@ pub struct MarketPanel {
     /// 交易所行情网关；未登录时也可访问公开的实时报价与 K 线代理接口。
     exchange_gateway: Option<Arc<dyn MarketGateway>>,
     table: Entity<TableState<MarketRows>>,
-    page: u32,
-    total: i64,
+    pagination: PaginationState,
     editing: Option<Uuid>,
     status: PanelStatus,
     /// 最近一次拉取到的交易所实时行情。
@@ -281,8 +280,7 @@ impl MarketPanel {
             gateway: None,
             exchange_gateway: None,
             table,
-            page: 1,
-            total: 0,
+            pagination: PaginationState::new(),
             editing: None,
             status: PanelStatus::Disconnected,
             ticker: None,
@@ -300,8 +298,7 @@ impl MarketPanel {
     /// 接收根视图建立或清除的已鉴权网关连接。
     pub fn set_gateway(&mut self, gateway: Option<Arc<dyn MarketGateway>>, cx: &mut Context<Self>) {
         self.gateway = gateway.clone();
-        self.page = 1;
-        self.total = 0;
+        self.pagination.reset();
         self.editing = None;
         self.table.update(cx, |table, cx| {
             table.delegate_mut().rows.clear();
@@ -1259,7 +1256,7 @@ impl MarketPanel {
             return;
         };
         self.status = PanelStatus::Loading;
-        self.page = page;
+        self.pagination.set_page(page);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1271,7 +1268,7 @@ impl MarketPanel {
                 this.update(cx, |panel, cx| {
                     match result {
                         Ok(quote_page) => {
-                            panel.total = quote_page.total;
+                            panel.pagination.set_total(quote_page.total);
                             panel.table.update(cx, |table, cx| {
                                 table.delegate_mut().rows = quote_page.items;
                                 cx.notify();
@@ -1362,7 +1359,7 @@ impl MarketPanel {
                     this.update(cx, |panel, cx| match result {
                         Ok(_) => {
                             panel.editing = None;
-                            panel.load_page(panel.page, cx);
+                            panel.load_page(panel.pagination.page(), cx);
                         }
                         Err(error) => {
                             panel.status = PanelStatus::Error(error.to_string());
@@ -1393,7 +1390,7 @@ impl MarketPanel {
                 .await;
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| match result {
-                    Ok(_) => panel.load_page(panel.page, cx),
+                    Ok(_) => panel.load_page(panel.pagination.page(), cx),
                     Err(error) => {
                         panel.status = PanelStatus::Error(error.to_string());
                         cx.notify();
@@ -1415,7 +1412,7 @@ impl MarketPanel {
                 .await;
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| match result {
-                    Ok(()) => panel.load_page(panel.page, cx),
+                    Ok(()) => panel.load_page(panel.pagination.page(), cx),
                     Err(error) => {
                         panel.status = PanelStatus::Error(error.to_string());
                         cx.notify();
@@ -1476,20 +1473,21 @@ impl MarketPanel {
     }
 
     fn pagination_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pagination = self.pagination;
         pagination_controls(
             "market",
-            self.page,
-            self.total,
+            pagination.page(),
+            pagination.total(),
             PAGE_SIZE,
-            cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
-                if this.page > 1 {
-                    let page = this.page - 1;
+            cx.listener(move |this, _: &ClickEvent, _: &mut Window, cx| {
+                if let Some(page) = this.pagination.prev_page() {
                     this.load_page(page, cx);
                 }
             }),
-            cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
-                let page = this.page + 1;
-                this.load_page(page, cx);
+            cx.listener(move |this, _: &ClickEvent, _: &mut Window, cx| {
+                if let Some(page) = this.pagination.next_page(PAGE_SIZE) {
+                    this.load_page(page, cx);
+                }
             }),
         )
     }

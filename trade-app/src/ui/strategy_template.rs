@@ -20,7 +20,7 @@ use trade_core::models::strategy_template::{
 
 use crate::gateway::StrategyTemplateGateway;
 use crate::ui::PanelStatus;
-use crate::ui::table::{paginated_table, pagination_controls};
+use crate::ui::table::{PaginationState, paginated_table, pagination_controls};
 
 const PAGE_SIZE: u32 = 10;
 
@@ -123,8 +123,7 @@ pub struct StrategyTemplatePanel {
     edit_param_rows: Vec<EditTemplateParamRow>,
     gateway: Option<Arc<dyn StrategyTemplateGateway>>,
     table: Entity<TableState<StrategyTemplateRows>>,
-    page: u32,
-    total: i64,
+    pagination: PaginationState,
     editing: Option<Uuid>,
     status: PanelStatus,
 }
@@ -154,8 +153,7 @@ impl StrategyTemplatePanel {
             edit_param_rows: Vec::new(),
             gateway: None,
             table,
-            page: 1,
-            total: 0,
+            pagination: PaginationState::new(),
             editing: None,
             status: PanelStatus::Disconnected,
         }
@@ -168,8 +166,7 @@ impl StrategyTemplatePanel {
         cx: &mut Context<Self>,
     ) {
         self.gateway = gateway;
-        self.page = 1;
-        self.total = 0;
+        self.pagination.reset();
         self.editing = None;
         self.table.update(cx, |table, cx| {
             table.delegate_mut().rows.clear();
@@ -188,7 +185,7 @@ impl StrategyTemplatePanel {
             return;
         };
         self.status = PanelStatus::Loading;
-        self.page = page;
+        self.pagination.set_page(page);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -200,7 +197,7 @@ impl StrategyTemplatePanel {
                 this.update(cx, |panel, cx| {
                     match result {
                         Ok(page_data) => {
-                            panel.total = page_data.total;
+                            panel.pagination.set_total(page_data.total);
                             panel.table.update(cx, |table, cx| {
                                 table.delegate_mut().rows = page_data.items;
                                 cx.notify();
@@ -306,7 +303,7 @@ impl StrategyTemplatePanel {
                 .await;
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| match result {
-                    Ok(_) => panel.load_page(panel.page, cx),
+                    Ok(_) => panel.load_page(panel.pagination.page(), cx),
                     Err(error) => {
                         panel.status = PanelStatus::Error(error.to_string());
                         cx.notify();
@@ -375,7 +372,7 @@ impl StrategyTemplatePanel {
                 this.update(cx, |panel, cx| match result {
                     Ok(_) => {
                         panel.editing = None;
-                        panel.load_page(panel.page, cx);
+                        panel.load_page(panel.pagination.page(), cx);
                     }
                     Err(error) => {
                         panel.status = PanelStatus::Error(error.to_string());
@@ -398,7 +395,7 @@ impl StrategyTemplatePanel {
                 .await;
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| match result {
-                    Ok(()) => panel.load_page(panel.page, cx),
+                    Ok(()) => panel.load_page(panel.pagination.page(), cx),
                     Err(error) => {
                         panel.status = PanelStatus::Error(error.to_string());
                         cx.notify();
@@ -602,20 +599,21 @@ impl StrategyTemplatePanel {
     }
 
     fn pagination_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let pagination = self.pagination;
         pagination_controls(
             "strategy-template",
-            self.page,
-            self.total,
+            pagination.page(),
+            pagination.total(),
             PAGE_SIZE,
-            cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
-                if this.page > 1 {
-                    let page = this.page - 1;
+            cx.listener(move |this, _: &ClickEvent, _: &mut Window, cx| {
+                if let Some(page) = this.pagination.prev_page() {
                     this.load_page(page, cx);
                 }
             }),
-            cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
-                let page = this.page + 1;
-                this.load_page(page, cx);
+            cx.listener(move |this, _: &ClickEvent, _: &mut Window, cx| {
+                if let Some(page) = this.pagination.next_page(PAGE_SIZE) {
+                    this.load_page(page, cx);
+                }
             }),
         )
     }
