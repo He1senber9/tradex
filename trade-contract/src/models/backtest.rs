@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::market::KlineInterval;
+use trade_domain::models::market::KlineInterval;
 
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -36,9 +36,11 @@ pub struct CreateBacktestRequest {
 fn default_fee_rate() -> Decimal {
     Decimal::new(10, 4)
 }
+
 fn default_slippage_rate() -> Decimal {
     Decimal::new(5, 4)
 }
+
 fn default_position_ratio() -> Decimal {
     Decimal::ONE
 }

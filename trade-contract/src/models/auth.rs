@@ -1,13 +1,12 @@
-//! 登录认证相关的请求、响应与会话实体模型。
+//! 登录认证相关的请求与响应模型。
 
 use std::fmt;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
-use uuid::Uuid;
 
-use crate::models::user::UserResponse;
+use super::user::UserResponse;
 
 #[derive(Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -40,21 +39,4 @@ pub struct LoginResponse {
     pub expires_at: DateTime<Utc>,
     /// 登录用户公开信息。
     pub user: UserResponse,
-}
-
-#[derive(Debug, Clone)]
-/// 用户会话数据库实体。
-///
-/// 数据库只保存令牌 SHA-256 哈希，不保存明文令牌。
-pub struct UserSession {
-    /// 会话唯一标识，由服务端生成。
-    pub id: Uuid,
-    /// 所属用户 ID。
-    pub user_id: Uuid,
-    /// 令牌的 SHA-256 十六进制哈希。
-    pub token_hash: String,
-    /// 会话过期时间，统一使用 UTC。
-    pub expires_at: DateTime<Utc>,
-    /// 创建时间，统一使用 UTC。
-    pub created_at: DateTime<Utc>,
 }

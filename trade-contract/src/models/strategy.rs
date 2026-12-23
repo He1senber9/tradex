@@ -1,7 +1,4 @@
-//! 策略配置实体、请求 DTO、响应 DTO 和分页模型。
-//!
-//! 策略主信息（含策略类型与交易对）存储在策略主表，实际参数由仓储拆分到
-//! 以 `strategy_id` 关联的竖向参数表；API 仍以 JSON 对象交换参数。
+//! 策略配置请求、响应与分页模型。
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -9,24 +6,7 @@ use serde_json::Value;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, ToSchema)]
-/// 策略配置数据库实体。
-pub struct Strategy {
-    /// 策略唯一标识，由服务端生成。
-    pub id: Uuid,
-    /// 策略名称，活跃策略中唯一。
-    pub name: String,
-    /// 策略类型，例如 `MA_CROSS`、`GRID`、`MACD`。
-    pub strategy_type: String,
-    /// 策略交易对，例如 `BTC/USDT`。
-    pub symbol: String,
-    /// 策略参数 JSON 对象。
-    pub parameters: Value,
-    /// 创建时间，统一使用 UTC。
-    pub created_at: DateTime<Utc>,
-    /// 最近更新时间，统一使用 UTC。
-    pub updated_at: DateTime<Utc>,
-}
+use trade_domain::models::strategy::Strategy;
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]

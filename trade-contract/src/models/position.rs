@@ -1,7 +1,4 @@
-//! 持仓实体、请求 DTO、响应 DTO 和分页模型。
-//!
-//! 持仓通过 `user_id` 关联用户，但数据库不建立外键，关联完整性由应用事务和
-//! 业务校验维护。
+//! 持仓请求、响应与分页模型。
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
@@ -9,24 +6,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Eq, ToSchema)]
-/// 持仓数据库实体。
-pub struct Position {
-    /// 持仓唯一标识，由服务端生成。
-    pub id: Uuid,
-    /// 所属用户 ID。
-    pub user_id: Uuid,
-    /// 规范化后的交易代码。
-    pub symbol: String,
-    /// 持仓数量，必须为正整数。
-    pub quantity: i64,
-    /// 平均成本价，非负，最多保留 4 位小数。
-    pub avg_cost: Decimal,
-    /// 创建时间，统一使用 UTC。
-    pub created_at: DateTime<Utc>,
-    /// 最近更新时间，统一使用 UTC。
-    pub updated_at: DateTime<Utc>,
-}
+use trade_domain::models::position::Position;
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]

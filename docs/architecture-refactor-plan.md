@@ -89,6 +89,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 | 步骤 2：显式化仓储局部更新命令 | 已完成 | `9dd6619` |
 | 步骤 3：统一桌面端分页状态与表格子视图 | 已完成 | `2819826` |
 | 步骤 4：同步架构文档与最终门禁复核 | 已完成 | 当前文档提交 |
+| 步骤 5：拆分 `trade-domain` 与 `trade-contract` | 已完成 | 当前提交 |
 
 ## 第二阶段：`trade-core` 领域与契约分层
 
