@@ -11,9 +11,14 @@ use std::{
     time::Duration,
 };
 
+use chrono::Utc;
 use reqwest::Client;
 
-use crate::error::{AppError, ValidationIssue};
+use crate::{
+    error::{AppError, ValidationIssue},
+    models::exchange_account::{ExchangeProxySetting, UpdateExchangeProxySettingRequest},
+    repository::exchange_proxy_repository::ExchangeProxyRepository,
+};
 
 /// 默认本地代理地址。
 pub(crate) const DEFAULT_EXCHANGE_PROXY_URL: &str = "http://127.0.0.1:7897";
@@ -153,6 +158,59 @@ impl ExchangeHttpClient {
                 self.inner.direct.clone()
             }
         }
+    }
+}
+
+/// 交易所请求代理配置的读取、校验与立即生效编排服务。
+#[derive(Clone)]
+pub(crate) struct ExchangeProxyService {
+    store: Arc<dyn ExchangeProxyRepository>,
+    state: Arc<ExchangeProxyState>,
+}
+
+impl ExchangeProxyService {
+    /// 使用持久化仓储与运行时状态创建代理配置子服务。
+    pub(crate) fn new(
+        store: Arc<dyn ExchangeProxyRepository>,
+        state: Arc<ExchangeProxyState>,
+    ) -> Self {
+        Self { store, state }
+    }
+
+    /// 读取当前交易所请求代理配置。
+    ///
+    /// # Errors
+    ///
+    /// 读取持久化配置失败时返回内部错误。
+    pub(crate) async fn exchange_proxy_setting(&self) -> Result<ExchangeProxySetting, AppError> {
+        if let Some(stored) = self.store.load().await.map_err(AppError::internal)? {
+            self.state.set(stored.enabled, stored.proxy_url.clone());
+            return Ok(stored);
+        }
+        Ok(ExchangeProxySetting {
+            enabled: self.state.enabled(),
+            proxy_url: self.state.url(),
+            updated_at: Utc::now(),
+        })
+    }
+
+    /// 更新交易所请求代理配置并立即生效。
+    ///
+    /// # Errors
+    ///
+    /// 代理地址非法时返回字段校验错误；持久化失败时返回内部错误。
+    pub(crate) async fn update_exchange_proxy_setting(
+        &self,
+        request: UpdateExchangeProxySettingRequest,
+    ) -> Result<ExchangeProxySetting, AppError> {
+        let proxy_url = validate_proxy_url(&request.proxy_url)?;
+        let saved = self
+            .store
+            .save(request.enabled, proxy_url, Utc::now())
+            .await
+            .map_err(AppError::internal)?;
+        self.state.set(saved.enabled, saved.proxy_url.clone());
+        Ok(saved)
     }
 }
 

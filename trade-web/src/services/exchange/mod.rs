@@ -1,37 +1,35 @@
-//! 外部交易所行情的只读代理服务。
+//! 外部交易所行情与账户代理服务门面。
 //!
 //! 客户端不直接访问交易所：所有外部请求都经服务端发起，便于统一处理超时、
-//! 鉴权和错误映射。具体交易所数据源实现位于 [`binance`] 子模块，本模块只
-//! 负责用例编排与参数校验。
+//! 鉴权和错误映射。`ExchangeService` 只作为稳定门面，将公开行情、私有账户
+//! 与收益缓存、代理配置分别委托给内部子服务；具体交易所数据源实现位于
+//! [`binance`]、[`okx_market`]、`binance_account` 等子模块。
 
+mod account_proxy;
 mod binance;
 mod binance_account;
 mod latency;
+mod market_proxy;
 mod market_stream;
 mod okx_account;
 mod okx_market;
 mod profit_history;
 mod proxy;
 
-use std::{
-    collections::BTreeMap,
-    hash::{Hash, Hasher},
-    sync::Arc,
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 
 use crate::{
-    error::{AppError, ValidationIssue},
+    error::AppError,
     models::{
         binance::{BinanceAccountPositionsRequest, BinancePosition, BinancePositionList},
         exchange_account::{
             ExchangeAccountKind, ExchangeAccountOverview, ExchangeAccountOverviewRequest,
             ExchangeAccountProvider, ExchangeEgressIp, ExchangeProfitDailyPoint,
             ExchangeProfitEvent, ExchangeProfitHistory, ExchangeProfitHistoryRequest,
-            ExchangeProfitRange, ExchangeProxySetting, UpdateExchangeProxySettingRequest,
+            ExchangeProxySetting, UpdateExchangeProxySettingRequest,
         },
         market::{
             ExchangeKline, ExchangeKlineQuery, ExchangeKlineSeries, ExchangeLatencyList,
@@ -45,15 +43,16 @@ use crate::{
     },
 };
 
-use latency::EmptyExchangeLatencyProbe;
-
+use account_proxy::AccountProxyService;
 use binance::BinanceMarketSource;
 use binance_account::BinanceAccountSource;
+use latency::EmptyExchangeLatencyProbe;
 pub use latency::{ExchangeLatencyProbe, HttpExchangeLatencyProbe};
+use market_proxy::MarketProxyService;
 use market_stream::BinanceSpotStream;
 use okx_market::OkxMarketSource;
-pub(crate) use proxy::{DEFAULT_EXCHANGE_PROXY_URL, ExchangeProxyState};
-use proxy::{ExchangeHttpClient, validate_proxy_url};
+use proxy::ExchangeHttpClient;
+pub(crate) use proxy::{DEFAULT_EXCHANGE_PROXY_URL, ExchangeProxyService, ExchangeProxyState};
 
 /// 计入 OpenAPI 响应的交易所标识。
 pub(super) const BINANCE_EXCHANGE: &str = "binance";
@@ -62,11 +61,11 @@ pub(super) const OKX_EXCHANGE: &str = "okx";
 /// 单次外部行情请求的超时时间，避免行情源不可达时长时间占用请求任务。
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 单次 K 线查询允许的最小数量。
-const MIN_KLINE_LIMIT: u32 = 1;
+pub(super) const MIN_KLINE_LIMIT: u32 = 1;
 /// 单次 K 线查询允许的最大数量（与币安单次上限一致）。
-const MAX_KLINE_LIMIT: u32 = 1000;
+pub(super) const MAX_KLINE_LIMIT: u32 = 1000;
 /// 币安 API Key/Secret 允许的最大字符数。
-const MAX_BINANCE_CREDENTIAL_LEN: usize = 128;
+pub(super) const MAX_BINANCE_CREDENTIAL_LEN: usize = 128;
 
 const PROFIT_HISTORY_SYNC_TTL_SECONDS: i64 = 300;
 /// 收益同步锁的分片数量，用固定分片替代按账户无限增长的锁表。
@@ -401,14 +400,9 @@ impl ExchangeProxyRepository for NoopExchangeProxyRepository {
 #[derive(Clone)]
 /// 交易所行情服务。
 pub struct ExchangeService {
-    source: Arc<dyn ExchangeMarketSource>,
-    latency: Arc<dyn ExchangeLatencyProbe>,
-    account: Arc<dyn ExchangeAccountSource>,
-    profit_store: Arc<dyn ProfitHistoryStore>,
-    proxy_store: Arc<dyn ExchangeProxyRepository>,
-    proxy_state: Arc<ExchangeProxyState>,
-    sync_locks: Arc<[tokio::sync::Mutex<()>]>,
-    binance_stream: Option<Arc<BinanceSpotStream>>,
+    market: MarketProxyService,
+    account: AccountProxyService,
+    proxy: ExchangeProxyService,
 }
 
 impl ExchangeService {
@@ -435,48 +429,26 @@ impl ExchangeService {
         latency: Arc<dyn ExchangeLatencyProbe>,
         account: Arc<dyn ExchangeAccountSource>,
     ) -> Self {
+        let proxy_state = Arc::new(ExchangeProxyState::new(
+            false,
+            DEFAULT_EXCHANGE_PROXY_URL.to_owned(),
+        ));
         Self {
-            source,
-            latency,
-            account,
-            profit_store: Arc::new(NoopProfitHistoryStore),
-            proxy_store: Arc::new(NoopExchangeProxyRepository),
-            proxy_state: Arc::new(ExchangeProxyState::new(
-                false,
-                DEFAULT_EXCHANGE_PROXY_URL.to_owned(),
-            )),
-            sync_locks: std::iter::repeat_with(|| tokio::sync::Mutex::new(()))
-                .take(PROFIT_SYNC_LOCK_SHARDS)
-                .collect::<Vec<_>>()
-                .into(),
-            binance_stream: None,
+            market: MarketProxyService::new(source, latency, proxy_state.clone()),
+            account: AccountProxyService::new(account, Arc::new(NoopProfitHistoryStore)),
+            proxy: ExchangeProxyService::new(Arc::new(NoopExchangeProxyRepository), proxy_state),
         }
     }
 
     /// 注入币安现货公开行情流；未注入时全部回退 REST。
     fn with_binance_stream(mut self, stream: Arc<BinanceSpotStream>) -> Self {
-        self.binance_stream = Some(stream);
+        self.market.set_binance_stream(stream);
         self
-    }
-
-    /// 按归属主体、账户和交易所映射到固定分片锁，避免锁表随请求无限增长。
-    fn account_sync_lock(
-        &self,
-        owner_key: &str,
-        account_id: uuid::Uuid,
-        exchange: &str,
-    ) -> &tokio::sync::Mutex<()> {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        owner_key.hash(&mut hasher);
-        account_id.hash(&mut hasher);
-        exchange.hash(&mut hasher);
-        let index = hasher.finish() as usize % self.sync_locks.len();
-        &self.sync_locks[index]
     }
 
     /// 注入按账户维度的收益打点缓存。
     pub(crate) fn with_profit_store(mut self, store: Arc<dyn ProfitHistoryStore>) -> Self {
-        self.profit_store = store;
+        self.account.set_profit_store(store);
         self
     }
 
@@ -530,8 +502,8 @@ impl ExchangeService {
             &options.stream_url,
             options.proxy.clone(),
         )));
-        service.proxy_state = options.proxy;
-        service.proxy_store = options.proxy_repository;
+        service.market.replace_proxy_state(options.proxy.clone());
+        service.proxy = ExchangeProxyService::new(options.proxy_repository, options.proxy);
         Ok(service)
     }
 
@@ -541,16 +513,7 @@ impl ExchangeService {
     ///
     /// 读取持久化配置失败时返回内部错误。
     pub async fn exchange_proxy_setting(&self) -> Result<ExchangeProxySetting, AppError> {
-        if let Some(stored) = self.proxy_store.load().await.map_err(AppError::internal)? {
-            self.proxy_state
-                .set(stored.enabled, stored.proxy_url.clone());
-            return Ok(stored);
-        }
-        Ok(ExchangeProxySetting {
-            enabled: self.proxy_state.enabled(),
-            proxy_url: self.proxy_state.url(),
-            updated_at: Utc::now(),
-        })
+        self.proxy.exchange_proxy_setting().await
     }
 
     /// 更新交易所请求代理配置并立即生效。
@@ -562,14 +525,7 @@ impl ExchangeService {
         &self,
         request: UpdateExchangeProxySettingRequest,
     ) -> Result<ExchangeProxySetting, AppError> {
-        let proxy_url = validate_proxy_url(&request.proxy_url)?;
-        let saved = self
-            .proxy_store
-            .save(request.enabled, proxy_url, Utc::now())
-            .await
-            .map_err(AppError::internal)?;
-        self.proxy_state.set(saved.enabled, saved.proxy_url.clone());
-        Ok(saved)
+        self.proxy.update_exchange_proxy_setting(request).await
     }
 
     /// 规范化交易代码后查询实时行情。
@@ -579,17 +535,7 @@ impl ExchangeService {
     /// 交易代码为空、过长或包含非法字符时返回校验错误；行情源不可达或响应
     /// 无法解析时返回 [`AppError::ExchangeUnavailable`]。
     pub async fn ticker(&self, query: ExchangeTickerQuery) -> Result<ExchangeTicker, AppError> {
-        let symbol = super::validation::normalize_symbol(&query.symbol)?;
-        if query.exchange == ExchangeMarket::Binance
-            && !self.proxy_state.enabled()
-            && let Some(stream) = &self.binance_stream
-        {
-            if let Some(ticker) = stream.ticker(&symbol) {
-                return Ok(ticker);
-            }
-            stream.subscribe_ticker(&symbol);
-        }
-        self.source.ticker(query.exchange, symbol).await
+        self.market.ticker(query).await
     }
 
     /// 规范化查询参数后查询 K 线序列。
@@ -599,59 +545,12 @@ impl ExchangeService {
     /// 交易代码非法或 K 线数量超出 `1..=1000` 时返回校验错误；行情源不可达
     /// 或响应无法解析时返回 [`AppError::ExchangeUnavailable`]。
     pub async fn klines(&self, query: ExchangeKlineQuery) -> Result<ExchangeKlineSeries, AppError> {
-        let symbol = super::validation::normalize_symbol(&query.symbol)?;
-        if !(MIN_KLINE_LIMIT..=MAX_KLINE_LIMIT).contains(&query.limit) {
-            return Err(AppError::validation(
-                "limit",
-                ValidationIssue::KlineLimitOutOfRange {
-                    min: MIN_KLINE_LIMIT,
-                    max: MAX_KLINE_LIMIT,
-                },
-            ));
-        }
-        if query.exchange == ExchangeMarket::Binance
-            && !self.proxy_state.enabled()
-            && let Some(stream) = &self.binance_stream
-        {
-            if let Some(items) = stream.klines(&symbol, query.interval, query.limit) {
-                return Ok(ExchangeKlineSeries {
-                    exchange: query.exchange.as_str().to_owned(),
-                    symbol,
-                    interval: query.interval,
-                    items,
-                    updated_at: Utc::now(),
-                });
-            }
-            let items = self
-                .source
-                .klines(query.exchange, symbol.clone(), query.interval, query.limit)
-                .await?;
-            stream.subscribe_kline(&symbol, query.interval);
-            stream.seed_klines(&symbol, query.interval, &items);
-            return Ok(ExchangeKlineSeries {
-                exchange: query.exchange.as_str().to_owned(),
-                symbol,
-                interval: query.interval,
-                items,
-                updated_at: Utc::now(),
-            });
-        }
-        let items = self
-            .source
-            .klines(query.exchange, symbol.clone(), query.interval, query.limit)
-            .await?;
-        Ok(ExchangeKlineSeries {
-            exchange: query.exchange.as_str().to_owned(),
-            symbol,
-            interval: query.interval,
-            items,
-            updated_at: Utc::now(),
-        })
+        self.market.klines(query).await
     }
 
     /// 并发探测各交易所公开接口的网络延迟。
     pub async fn exchange_latencies(&self) -> ExchangeLatencyList {
-        self.latency.probe().await
+        self.market.exchange_latencies().await
     }
 
     /// 使用调用方提供的 API 凭证查询币安合约账户当前仓位。
@@ -661,44 +560,13 @@ impl ExchangeService {
     /// # Errors
     ///
     /// API Key/Secret 为空或过长时返回校验错误；凭证无效或无权限时返回
-    /// [`ValidationIssue::BinanceCredentialsInvalid`] 校验错误；上游不可达时
+    /// [`crate::error::ValidationIssue::BinanceCredentialsInvalid`] 校验错误；上游不可达时
     /// 返回 [`AppError::ExchangeUnavailable`]。
     pub async fn binance_positions(
         &self,
         request: BinanceAccountPositionsRequest,
     ) -> Result<BinancePositionList, AppError> {
-        let api_key = request.api_key.trim().to_owned();
-        if api_key.is_empty() || api_key.len() > MAX_BINANCE_CREDENTIAL_LEN {
-            return Err(AppError::validation(
-                "api_key",
-                ValidationIssue::BinanceApiKeyInvalid {
-                    max: MAX_BINANCE_CREDENTIAL_LEN,
-                },
-            ));
-        }
-        let api_secret = request.api_secret.trim().to_owned();
-        if api_secret.is_empty() || api_secret.len() > MAX_BINANCE_CREDENTIAL_LEN {
-            return Err(AppError::validation(
-                "api_secret",
-                ValidationIssue::BinanceApiSecretInvalid {
-                    max: MAX_BINANCE_CREDENTIAL_LEN,
-                },
-            ));
-        }
-
-        let positions = self.account.binance_positions(api_key, api_secret).await?;
-        let total_notional = positions.iter().map(|position| position.notional).sum();
-        let total_unrealized_pnl = positions
-            .iter()
-            .map(|position| position.unrealized_pnl)
-            .sum();
-        Ok(BinancePositionList {
-            exchange: BINANCE_EXCHANGE.to_owned(),
-            positions,
-            total_notional,
-            total_unrealized_pnl,
-            updated_at: Utc::now(),
-        })
+        self.account.binance_positions(request).await
     }
 
     /// 查询交易所子账户手续费率与账户收益概览。
@@ -708,50 +576,13 @@ impl ExchangeService {
     /// # Errors
     ///
     /// API Key/Secret/Passphrase 为空或过长时返回校验错误；凭证无效或缺少权限时
-    /// 返回 [`ValidationIssue::ExchangeCredentialsInvalid`]；上游不可达时返回
+    /// 返回 [`crate::error::ValidationIssue::ExchangeCredentialsInvalid`]；上游不可达时返回
     /// [`AppError::ExchangeUnavailable`]。
     pub async fn account_overview(
         &self,
         request: ExchangeAccountOverviewRequest,
     ) -> Result<ExchangeAccountOverview, AppError> {
-        let api_key = request.api_key.trim().to_owned();
-        if api_key.is_empty() || api_key.len() > MAX_BINANCE_CREDENTIAL_LEN {
-            return Err(AppError::validation(
-                "api_key",
-                ValidationIssue::ExchangeApiKeyInvalid {
-                    max: MAX_BINANCE_CREDENTIAL_LEN,
-                },
-            ));
-        }
-        let api_secret = request.api_secret.trim().to_owned();
-        if api_secret.is_empty() || api_secret.len() > MAX_BINANCE_CREDENTIAL_LEN {
-            return Err(AppError::validation(
-                "api_secret",
-                ValidationIssue::ExchangeApiSecretInvalid {
-                    max: MAX_BINANCE_CREDENTIAL_LEN,
-                },
-            ));
-        }
-        let passphrase = request.passphrase.trim().to_owned();
-        if request.exchange == ExchangeAccountProvider::Okx
-            && (passphrase.is_empty() || passphrase.len() > MAX_BINANCE_CREDENTIAL_LEN)
-        {
-            return Err(AppError::validation(
-                "passphrase",
-                ValidationIssue::ExchangePassphraseInvalid {
-                    max: MAX_BINANCE_CREDENTIAL_LEN,
-                },
-            ));
-        }
-        self.account
-            .account_overview(ExchangeAccountOverviewRequest {
-                exchange: request.exchange,
-                account_kind: request.account_kind,
-                api_key,
-                api_secret,
-                passphrase,
-            })
-            .await
+        self.account.account_overview(request).await
     }
 
     /// 分页拉取历史 K 线，用于回测。
@@ -766,14 +597,7 @@ impl ExchangeService {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<ExchangeKline>, AppError> {
-        let symbol = super::validation::normalize_symbol(symbol)?;
-        if start >= end {
-            return Err(AppError::validation(
-                "start_time",
-                ValidationIssue::BacktestTimeRangeInvalid,
-            ));
-        }
-        self.source
+        self.market
             .historical_klines(symbol, interval, start, end)
             .await
     }
@@ -801,285 +625,7 @@ impl ExchangeService {
         request: ExchangeProfitHistoryRequest,
         owner: ProfitHistoryOwner,
     ) -> Result<ExchangeProfitHistory, AppError> {
-        let api_key = request.api_key.trim().to_owned();
-        if api_key.is_empty() || api_key.len() > MAX_BINANCE_CREDENTIAL_LEN {
-            return Err(AppError::validation(
-                "api_key",
-                ValidationIssue::ExchangeApiKeyInvalid {
-                    max: MAX_BINANCE_CREDENTIAL_LEN,
-                },
-            ));
-        }
-        let api_secret = request.api_secret.trim().to_owned();
-        if api_secret.is_empty() || api_secret.len() > MAX_BINANCE_CREDENTIAL_LEN {
-            return Err(AppError::validation(
-                "api_secret",
-                ValidationIssue::ExchangeApiSecretInvalid {
-                    max: MAX_BINANCE_CREDENTIAL_LEN,
-                },
-            ));
-        }
-        let passphrase = request.passphrase.trim().to_owned();
-        if request.exchange == ExchangeAccountProvider::Okx
-            && (passphrase.is_empty() || passphrase.len() > MAX_BINANCE_CREDENTIAL_LEN)
-        {
-            return Err(AppError::validation(
-                "passphrase",
-                ValidationIssue::ExchangePassphraseInvalid {
-                    max: MAX_BINANCE_CREDENTIAL_LEN,
-                },
-            ));
-        }
-        let exchange_key = request.exchange.as_str().to_owned();
-        let owner_key = owner.cache_key();
-        let range = request.range;
-        let account_kind = request.account_kind;
-        let now = Utc::now();
-
-        if let Some(account_id) = request.account_id {
-            // 同一归属主体与账户的收益同步串行化，避免并发点击多个时间范围重复拉取交易所数据。
-            let sync_lock = self.account_sync_lock(&owner_key, account_id, &exchange_key);
-            let _sync_guard = sync_lock.lock().await;
-            let buckets = profit_history::profit_buckets(range, now);
-            let needed_start = buckets[0].0;
-            let needed_end = buckets.last().map_or(now, |(_, end)| *end);
-            let synced_at = match self
-                .profit_store
-                .load_synced_at(owner_key.clone(), account_id, exchange_key.clone())
-                .await
-            {
-                Ok(synced_at) => synced_at,
-                Err(error) => {
-                    tracing::warn!(error = %error, "failed to load profit sync time");
-                    None
-                }
-            };
-
-            let cached_daily = if range != ExchangeProfitRange::Day {
-                match self
-                    .profit_store
-                    .load_daily_points(
-                        owner_key.clone(),
-                        account_id,
-                        exchange_key.clone(),
-                        needed_start.date_naive(),
-                        needed_end.date_naive(),
-                    )
-                    .await
-                {
-                    Ok(points) => points,
-                    Err(error) => {
-                        tracing::warn!(error = %error, "failed to load cached daily profit points");
-                        Vec::new()
-                    }
-                }
-            } else {
-                Vec::new()
-            };
-            if range != ExchangeProfitRange::Day
-                && (synced_at.is_some() || !cached_daily.is_empty())
-            {
-                let daily_tuples: Vec<_> = cached_daily
-                    .iter()
-                    .map(|point| (point.date, point.profit))
-                    .collect();
-                return Ok(profit_history::build_profit_history_from_daily(
-                    &exchange_key,
-                    range,
-                    &buckets,
-                    &daily_tuples,
-                ));
-            }
-
-            let cached_events = if range == ExchangeProfitRange::Day {
-                match self
-                    .profit_store
-                    .load_events(
-                        owner_key.clone(),
-                        account_id,
-                        exchange_key.clone(),
-                        needed_start,
-                        now,
-                    )
-                    .await
-                {
-                    Ok(events) => events,
-                    Err(error) => {
-                        tracing::warn!(error = %error, "failed to load cached profit events");
-                        Vec::new()
-                    }
-                }
-            } else {
-                Vec::new()
-            };
-            if range == ExchangeProfitRange::Day
-                && synced_at.is_some_and(|time| {
-                    now.signed_duration_since(time).num_seconds() < PROFIT_HISTORY_SYNC_TTL_SECONDS
-                })
-            {
-                return Ok(profit_history::build_profit_history(
-                    &exchange_key,
-                    range,
-                    &buckets,
-                    events_to_tuples(cached_events),
-                ));
-            }
-
-            let year_start = profit_history::profit_buckets(ExchangeProfitRange::Year, now)[0].0;
-            let fetch_start =
-                synced_at.map_or(year_start, |time| floor_day_utc(time).max(year_start));
-            return match self
-                .account
-                .profit_events(
-                    request.exchange,
-                    account_kind,
-                    api_key,
-                    api_secret,
-                    passphrase,
-                    fetch_start,
-                    now,
-                )
-                .await
-            {
-                Ok(new_events) => {
-                    let mut daily_map: BTreeMap<chrono::NaiveDate, rust_decimal::Decimal> =
-                        BTreeMap::new();
-                    for event in &new_events {
-                        *daily_map
-                            .entry(event.timestamp.date_naive())
-                            .or_insert(rust_decimal::Decimal::ZERO) += event.amount;
-                    }
-                    let daily_points: Vec<ExchangeProfitDailyPoint> = daily_map
-                        .into_iter()
-                        .map(|(date, profit)| ExchangeProfitDailyPoint { date, profit })
-                        .collect();
-                    let recent_cutoff = now - chrono::Duration::days(7);
-                    let recent_events: Vec<ExchangeProfitEvent> = new_events
-                        .into_iter()
-                        .filter(|event| event.timestamp >= recent_cutoff)
-                        .collect();
-                    if let Err(error) = self
-                        .profit_store
-                        .save_events(
-                            owner_key.clone(),
-                            account_id,
-                            exchange_key.clone(),
-                            recent_events.clone(),
-                        )
-                        .await
-                    {
-                        tracing::warn!(error = %error, "failed to persist recent profit events");
-                    }
-                    if let Err(error) = self
-                        .profit_store
-                        .save_daily_points(
-                            owner_key.clone(),
-                            account_id,
-                            exchange_key.clone(),
-                            daily_points.clone(),
-                        )
-                        .await
-                    {
-                        tracing::warn!(error = %error, "failed to persist daily profit points");
-                    }
-                    if let Err(error) = self
-                        .profit_store
-                        .save_synced_at(owner_key.clone(), account_id, exchange_key.clone(), now)
-                        .await
-                    {
-                        tracing::warn!(error = %error, "failed to persist profit sync time");
-                    }
-
-                    if range == ExchangeProfitRange::Day {
-                        let merged = self
-                            .profit_store
-                            .load_events(
-                                owner_key.clone(),
-                                account_id,
-                                exchange_key.clone(),
-                                needed_start,
-                                now,
-                            )
-                            .await
-                            .unwrap_or(recent_events);
-                        Ok(profit_history::build_profit_history(
-                            &exchange_key,
-                            range,
-                            &buckets,
-                            events_to_tuples(merged),
-                        ))
-                    } else {
-                        let daily = self
-                            .profit_store
-                            .load_daily_points(
-                                owner_key.clone(),
-                                account_id,
-                                exchange_key.clone(),
-                                needed_start.date_naive(),
-                                needed_end.date_naive(),
-                            )
-                            .await
-                            .unwrap_or(daily_points);
-                        let daily_tuples: Vec<_> = daily
-                            .iter()
-                            .map(|point| (point.date, point.profit))
-                            .collect();
-                        Ok(profit_history::build_profit_history_from_daily(
-                            &exchange_key,
-                            range,
-                            &buckets,
-                            &daily_tuples,
-                        ))
-                    }
-                }
-                Err(error) => {
-                    if range == ExchangeProfitRange::Day
-                        && (synced_at.is_some() || !cached_events.is_empty())
-                    {
-                        tracing::warn!(
-                            error = %error,
-                            "exchange profit events failed, using cached intraday events"
-                        );
-                        Ok(profit_history::build_profit_history(
-                            &exchange_key,
-                            range,
-                            &buckets,
-                            events_to_tuples(cached_events),
-                        ))
-                    } else if range != ExchangeProfitRange::Day
-                        && (synced_at.is_some() || !cached_daily.is_empty())
-                    {
-                        tracing::warn!(
-                            error = %error,
-                            "exchange profit events failed, using cached daily points"
-                        );
-                        let daily_tuples: Vec<_> = cached_daily
-                            .iter()
-                            .map(|point| (point.date, point.profit))
-                            .collect();
-                        Ok(profit_history::build_profit_history_from_daily(
-                            &exchange_key,
-                            range,
-                            &buckets,
-                            &daily_tuples,
-                        ))
-                    } else {
-                        Err(error)
-                    }
-                }
-            };
-        }
-
-        let fetch_request = ExchangeProfitHistoryRequest {
-            account_id: None,
-            exchange: request.exchange,
-            account_kind,
-            api_key,
-            api_secret,
-            passphrase,
-            range,
-        };
-        self.account.profit_history(fetch_request).await
+        self.account.profit_history(request, owner).await
     }
 
     /// 规范化查询参数后查询盘口快照。
@@ -1092,23 +638,7 @@ impl ExchangeService {
         &self,
         query: ExchangeOrderBookQuery,
     ) -> Result<ExchangeOrderBook, crate::error::AppError> {
-        let symbol = super::validation::normalize_symbol(&query.symbol)?;
-        if !matches!(query.limit, 5 | 10 | 20 | 50 | 100 | 500 | 1000 | 5000) {
-            return Err(crate::error::AppError::validation(
-                "limit",
-                ValidationIssue::OrderBookLimitInvalid,
-            ));
-        }
-        if query.exchange == ExchangeMarket::Binance
-            && !self.proxy_state.enabled()
-            && let Some(stream) = &self.binance_stream
-        {
-            if let Some(book) = stream.depth(&symbol, query.limit) {
-                return Ok(book);
-            }
-            stream.subscribe_depth(&symbol);
-        }
-        self.source.depth(query.exchange, symbol, query.limit).await
+        self.market.order_book(query).await
     }
 }
 
