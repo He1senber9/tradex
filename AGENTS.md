@@ -24,3 +24,4 @@
 10. PR 评审发现 P0/P1 问题必须生成跟踪 Issue，并按 `agents.yaml` 的负责区域与具名 Agent 完成指派。
 11. PR 评审问题必须继续在原 PR 分支修复并推送，不创建新分支或新 worktree。
 12. 自动合并只允许通过 `teamctl pr auto` 在评审无问题且 CI 检查全部通过后执行，不得绕过门禁。
+13. 需求文档 `brief.md` 必须由 Product Agent（Nova）与用户讨论确认，并通过 `teamctl requirement check <task-id>` 后才能从 `intake` 进入 `planned`。

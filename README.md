@@ -61,6 +61,25 @@ docker compose up -d postgres
 cargo run
 ```
 
+Linux / macOS 也可以使用仓库自带脚本：
+
+```bash
+./start.sh
+./stop.sh          # 只停止 trade-web
+./stop.sh --all    # 同时停止 PostgreSQL 容器
+```
+
+Windows PowerShell 使用等价的原生脚本（需要 Docker Desktop 和 Rust 工具链）：
+
+```powershell
+.\start.ps1
+.\stop.ps1         # 只停止 trade-web
+.\stop.ps1 -All    # 同时停止 PostgreSQL 容器
+```
+
+也可以直接运行 `start.cmd` / `stop.cmd`（Windows 默认执行策略下会以
+`ExecutionPolicy Bypass` 调用对应 PowerShell 脚本）。
+
 `config.yml` 包含服务、数据库、认证和日志的全部运行配置（示例见
 `config.example.yml`），已被 `.gitignore` 忽略。也可通过 `CONFIG_FILE`
 指定其他路径；同名环境变量（如 `DATABASE_URL`、`API_TOKEN`、`LOG_FORMAT`）
@@ -77,7 +96,7 @@ cargo run -p trade-app
 两种凭证都会在“市场 / 账户 / 策略管理”三个功能模块间共享同一连接：
 
 - 右下角网络图标：点击展示币安、OKX、Bybit、Coinbase、Kraken 的可达状态与网络延迟，每 15 秒自动刷新。
-- 左上角为用户头像入口，点击进入“账户管理”查看当前登录账户、连接方式与服务地址，并支持退出登录；未登录时会在账户管理页弹出登录对话框，登录入口不再全局常驻。登录或连接成功后会在本地用户配置目录暂存服务地址与会话令牌（Linux 默认 `~/.config/tradex/session.json`，Windows 默认 `%APPDATA%\tradex\session.json`，可用 `TRADEX_SESSION_FILE` 覆盖；Unix 下权限为 `0600`）。应用重启时会自动调用 `/api/v1/auth/me` 校验令牌并恢复登录状态；若令牌失效则删除本地令牌并跳转到登录页面；主动退出登录也会撤销并清理本地令牌。
+- 左上角为用户头像入口，点击进入“账户管理”查看当前登录账户、连接方式与服务地址，并支持退出登录；未登录时会在账户管理页弹出登录对话框，登录入口不再全局常驻。登录或连接成功后会在本地用户配置目录暂存服务地址与会话令牌（Linux 默认 `~/.config/tradex/session.json`，macOS 默认 `~/Library/Application Support/tradex/session.json`，Windows 默认 `%APPDATA%\tradex\session.json`；可用 `TRADEX_CONFIG_DIR` 覆盖配置根目录，`TRADEX_SESSION_FILE` 单独覆盖会话文件；Unix 下权限为 `0600`）。应用重启时会自动调用 `/api/v1/auth/me` 校验令牌并恢复登录状态；若令牌失效则删除本地令牌并跳转到登录页面；主动退出登录也会撤销并清理本地令牌。
 - “功能模块”侧边栏分为“市场 / 账户 / 策略管理”三大模块：
   - “市场”：应用启动后的默认模块，内部提供“现货 / 合约 / 美股代币”三个标签；“现货”默认展示币安交易所 `BTC/USDT` 实时
   行情及一张 K 线大图，顶部通过“分时 / 1 分钟 / 5 分钟 / 1 小时”标签切换（分时图基于 1 分钟 K 线绘制价格线、累计均价线与成交量）（每 5 秒

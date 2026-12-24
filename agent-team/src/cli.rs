@@ -13,7 +13,7 @@ use crate::{
     config::ConfigBundle,
     gates, git,
     github::{self, GhClient},
-    review,
+    requirement, review,
     state::TaskStore,
     task::{self, CreateTaskOptions},
 };
@@ -102,6 +102,17 @@ pub fn run() -> Result<()> {
             match action {
                 "auto" => cmd_pr_auto(&parsed),
                 _ => bail!("未知 pr 子命令: {action}"),
+            }
+        }
+        "requirement" => {
+            let action = parsed
+                .positionals
+                .get(1)
+                .context("缺少 requirement 子命令（check）")?
+                .as_str();
+            match action {
+                "check" => cmd_requirement_check(&parsed),
+                _ => bail!("未知 requirement 子命令: {action}"),
             }
         }
         "agents" => {
@@ -535,6 +546,28 @@ fn cmd_pr_auto(parsed: &Parsed) -> Result<()> {
     Ok(())
 }
 
+fn cmd_requirement_check(parsed: &Parsed) -> Result<()> {
+    parsed.reject_unknown(&[], &[])?;
+    if parsed.positionals.len() != 3 {
+        bail!("用法: teamctl requirement check <task-id>");
+    }
+    let id = require_id(parsed, 2)?;
+    let config = load_config()?;
+    let store = TaskStore::open(&config.repo_root, id)?;
+    let brief_path = store.artifact_path("brief.md")?;
+    let check = requirement::check_brief_file(&brief_path)?;
+    if check.valid {
+        println!("需求文档符合规范: {} ({})", store.id, brief_path.display());
+        Ok(())
+    } else {
+        bail!(
+            "需求文档不符合规范（{}）:\n- {}",
+            brief_path.display(),
+            check.issues.join("\n- ")
+        )
+    }
+}
+
 fn cmd_agents_list(parsed: &Parsed) -> Result<()> {
     parsed.reject_unknown(&[], &["json"])?;
     if parsed.positionals.len() != 2 {
@@ -616,7 +649,7 @@ fn cmd_github_sync(parsed: &Parsed) -> Result<()> {
 fn print_help() {
     println!(
         "teamctl - 工具中立的 Agent Team 控制平面\n\n\
-用法:\n  teamctl validate\n  teamctl task new --type <type> --title <title> [--id <id>] [--base <branch>] [--worktree <path>]\n  teamctl task status <id> [--json]\n  teamctl task next <id> [--json]\n  teamctl task advance <id> [--to <state>]\n  teamctl task retry <id> [--reason <text>]\n  teamctl task approve <id> --gate <name> --by <name> [--note <text>]\n  teamctl gate run <id> [--gate <name>] [--profile <name>]\n  teamctl run <id> --tool <opencode|codex> --role <role>\n  teamctl github sync <id> [--pr]\n  teamctl review pr <number> --tool <opencode|codex> [--agent <id|name>] [--task <id>]\n  teamctl pr auto --tool <opencode|codex> (--pr <number> | --all) [--agent <id|name>] [--rounds <n>] [--no-merge]\n  teamctl agents list [--json]\n  teamctl agents assign <issue-number> --agent <id|name>\n\n任务状态保存在 docs/tasks/<id>/state.json，配置位于 agent-team/config/。"
+用法:\n  teamctl validate\n  teamctl task new --type <type> --title <title> [--id <id>] [--base <branch>] [--worktree <path>]\n  teamctl task status <id> [--json]\n  teamctl task next <id> [--json]\n  teamctl task advance <id> [--to <state>]\n  teamctl task retry <id> [--reason <text>]\n  teamctl task approve <id> --gate <name> --by <name> [--note <text>]\n  teamctl gate run <id> [--gate <name>] [--profile <name>]\n  teamctl run <id> --tool <opencode|codex> --role <role>\n  teamctl github sync <id> [--pr]\n  teamctl review pr <number> --tool <opencode|codex> [--agent <id|name>] [--task <id>]\n  teamctl pr auto --tool <opencode|codex> (--pr <number> | --all) [--agent <id|name>] [--rounds <n>] [--no-merge]\n  teamctl requirement check <task-id>\n  teamctl agents list [--json]\n  teamctl agents assign <issue-number> --agent <id|name>\n\n任务状态保存在 docs/tasks/<id>/state.json，配置位于 agent-team/config/。"
     );
 }
 
