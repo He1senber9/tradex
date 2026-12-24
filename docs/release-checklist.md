@@ -59,7 +59,7 @@
 
 - [ ] 发布合入 `master` 后，通过独立 PR 将 `master` 回合并到 `dev`（head `master`，base `dev`）。
 - [ ] 回合并 PR 经 CI 与人工检查，确认 `master` 修复与发布内容未丢失。
-- [ ] 若出现冲突：在回合并 PR 或基于 `dev` 的新分支人工解决，保留历史并重新通过 CI；禁止 force push、禁止跳过检查或直接推送 `dev`/`master`。
+- [ ] 若出现冲突：在回合并 PR 或基于 `dev` 的 `backmerge/master-into-dev` 类 `backmerge/*` 辅助分支人工解决，保留历史并重新通过 CI；禁止 force push、禁止跳过检查或直接推送 `dev`/`master`。
   ```bash
   # Linux / macOS / Git Bash 与 Windows PowerShell 均使用标准 git 命令
   git fetch --prune
@@ -68,7 +68,7 @@
   # 解决冲突后提交并推送新分支，创建 base=dev 的 PR
   git push -u origin backmerge/master-into-dev
   ```
-- [ ] 回合并 PR 为 `BackMerge` 流向，不自动合并，需人工核对后合并。
+- [ ] 回合并 PR（`master -> dev` 或 `backmerge/* -> dev`）为 `BackMerge` 流向，`teamctl pr auto` 返回 `skipped`，不自动合并，需人工核对后合并。
 
 ## 6. 清理与收尾
 
@@ -80,7 +80,7 @@
 
 - [ ] CI 失败或评审未通过：保持 PR 打开，在原分支修复并重新运行检查；不得绕过门禁。
 - [ ] 错误目标/非法分支名/目标分支缺失：立即停止，按 `teamctl` 错误修复分支或目标后重试；不得强行推送。
-- [ ] 发布后发现严重问题：记录回滚决策，通过新 PR（目标 `master`）提交回滚/修复并发布；必要时按发布说明恢复上一稳定版本，禁止 force push 或重写共享历史。
+- [ ] 发布后发现严重问题：记录回滚决策，通过新 PR（目标 `master`）提交回滚/修复并发布；该回滚 PR 的源分支必须命名为 `release/x.y.z` 或 `hotfix/x.y.z`（按第 1 节从 `dev`/`master` 创建并推送，不得使用普通任务分支向 `master` 提 PR，否则会被 `teamctl` 流向校验拒绝）；必要时按发布说明恢复上一稳定版本，禁止 force push 或重写共享历史。
 - [ ] 回合并冲突未解决前不得删除发布分支。
 - [ ] 所有升级/阻塞问题上报 Release/Lead 与仓库管理员，并保留命令输出与链接。
 

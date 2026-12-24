@@ -49,6 +49,8 @@ pub struct BranchPolicyConfig {
     pub release_prefix: String,
     /// 热修分支前缀，格式 `<prefix>x.y.z`。
     pub hotfix_prefix: String,
+    /// 回合并冲突解决分支前缀，格式 `<prefix><描述>`，目标固定为集成分支且禁止自动合并。
+    pub backmerge_prefix: String,
     /// 版本号段数，固定为 3。
     pub version_segments: u32,
 }
@@ -60,6 +62,7 @@ impl Default for BranchPolicyConfig {
             production: "master".to_owned(),
             release_prefix: "release/".to_owned(),
             hotfix_prefix: "hotfix/".to_owned(),
+            backmerge_prefix: "backmerge/".to_owned(),
             version_segments: 3,
         }
     }
@@ -385,6 +388,7 @@ impl ConfigBundle {
         for (field, prefix) in [
             ("release_prefix", &policy.release_prefix),
             ("hotfix_prefix", &policy.hotfix_prefix),
+            ("backmerge_prefix", &policy.backmerge_prefix),
         ] {
             if prefix.trim().is_empty() {
                 bail!("branch_policy.{field} 不能为空");
@@ -397,10 +401,15 @@ impl ConfigBundle {
                 bail!("branch_policy.{field} 不能与长期分支名冲突: `{prefix}`");
             }
         }
-        if policy.release_prefix == policy.hotfix_prefix {
+        if policy.release_prefix == policy.hotfix_prefix
+            || policy.release_prefix == policy.backmerge_prefix
+            || policy.hotfix_prefix == policy.backmerge_prefix
+        {
             bail!(
-                "branch_policy.release_prefix 与 hotfix_prefix 不能相同: `{}`",
-                policy.release_prefix
+                "branch_policy 的 release_prefix、hotfix_prefix 与 backmerge_prefix 不能相同: `{}`, `{}`, `{}`",
+                policy.release_prefix,
+                policy.hotfix_prefix,
+                policy.backmerge_prefix
             );
         }
         if policy.version_segments != 3 {
@@ -418,11 +427,13 @@ impl ConfigBundle {
             }
             if prefix.starts_with(&policy.release_prefix)
                 || prefix.starts_with(&policy.hotfix_prefix)
+                || prefix.starts_with(&policy.backmerge_prefix)
             {
                 bail!(
-                    "branch_prefixes.{kind} 不能以 `{}` 或 `{}` 开头: `{prefix}`",
+                    "branch_prefixes.{kind} 不能以 `{}`、`{}` 或 `{}` 开头: `{prefix}`",
                     policy.release_prefix,
-                    policy.hotfix_prefix
+                    policy.hotfix_prefix,
+                    policy.backmerge_prefix
                 );
             }
             let base = prefix.trim_end_matches('/');
@@ -669,6 +680,7 @@ mod tests {
         assert_eq!(config.team.branch_policy.production, "master");
         assert_eq!(config.team.branch_policy.release_prefix, "release/");
         assert_eq!(config.team.branch_policy.hotfix_prefix, "hotfix/");
+        assert_eq!(config.team.branch_policy.backmerge_prefix, "backmerge/");
         assert_eq!(config.team.branch_policy.version_segments, 3);
         assert!(config.team.states.contains_key("qa"));
         assert!(config.tools.contains_key("opencode"));
@@ -713,6 +725,18 @@ mod tests {
         assert!(error.to_string().contains("不能相同"));
 
         let mut config = valid_config();
+        config.team.branch_policy.backmerge_prefix = "hotfix/".to_owned();
+        let error = config.validate().expect_err("same backmerge prefix");
+        assert!(error.to_string().contains("不能相同"));
+
+        let mut config = valid_config();
+        config.team.branch_policy.backmerge_prefix = "backmerge".to_owned();
+        let error = config
+            .validate()
+            .expect_err("backmerge prefix without slash");
+        assert!(error.to_string().contains("必须以 `/` 结尾"));
+
+        let mut config = valid_config();
         config.team.branch_policy.version_segments = 2;
         let error = config.validate().expect_err("version segments");
         assert!(error.to_string().contains("仅支持 3"));
@@ -723,6 +747,14 @@ mod tests {
             .branch_prefixes
             .insert("feature".to_owned(), "release/foo/".to_owned());
         let error = config.validate().expect_err("ordinary prefix conflict");
+        assert!(error.to_string().contains("不能以"));
+
+        let mut config = valid_config();
+        config
+            .team
+            .branch_prefixes
+            .insert("feature".to_owned(), "backmerge/x".to_owned());
+        let error = config.validate().expect_err("backmerge prefix conflict");
         assert!(error.to_string().contains("不能以"));
 
         let mut config = valid_config();

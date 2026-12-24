@@ -82,8 +82,8 @@ teamctl agents assign 456 --agent Mira
 - `master`：唯一生产分支；`dev`：长期集成分支与 GitHub 默认分支。
 - 普通任务分支（`feat/`、`fix/`、`refactor/`、`docs/`、`chore/` 等已配置前缀）默认从 `dev` 创建并创建目标为 `dev` 的 PR。
 - `release/x.y.z` 从 `dev` 切出，`hotfix/x.y.z` 从 `master` 切出；两者版本号必须为三段非负整数，PR 目标为 `master`。
-- 发布/热修合入 `master` 后，通过独立 PR 将 `master` 回合并到 `dev`，再清理阶段性分支。
-- `dev`/`master` 不得作为 PR 源分支，`main` 为迁移前旧分支禁止创建 PR；非法版本命名、未知前缀或错误目标会被 `teamctl` 拒绝且不推送。
+- 发布/热修合入 `master` 后，通过独立 PR 将 `master` 回合并到 `dev`，再清理阶段性分支；冲突可在回合并 PR 或 `backmerge/*` 辅助分支解决，该流向不自动合并。
+- `dev`/`master` 不得作为 PR 源分支，`main` 为迁移前旧分支禁止创建 PR；非法版本命名、未知前缀或错误目标会被 `teamctl` 拒绝且不推送；目标分支须在远端存在（仅本地同名分支会被拒绝）。
 - 旧任务 `state.json` 中的 `baseBranch: main` 保持只读兼容，可继续读取和推进；新任务默认基线为 `dev`。
 
 `team.yaml` 相关配置示例：
@@ -95,6 +95,7 @@ branch_policy:
   production: master
   release_prefix: release/
   hotfix_prefix: hotfix/
+  backmerge_prefix: backmerge/
   version_segments: 3
 ```
 

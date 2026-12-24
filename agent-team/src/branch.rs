@@ -17,6 +17,8 @@ pub enum BranchKind {
     Release { version: String },
     /// 合法热修分支（`hotfix/x.y.z`），携带版本号。
     Hotfix { version: String },
+    /// 回合并冲突解决辅助分支（匹配 `backmerge_prefix`），仅可合入集成分支。
+    BackMerge,
     /// 普通任务分支（匹配已配置任务类型前缀）。
     Task,
 }
@@ -67,6 +69,16 @@ pub fn classify_branch(branch: &str, team: &TeamConfig) -> Result<BranchKind> {
     if branch == "main" {
         return Ok(BranchKind::LegacyMain);
     }
+    if let Some(rest) = branch.strip_prefix(&policy.backmerge_prefix) {
+        if rest.is_empty() {
+            bail!(
+                "非法回合并分支 `{branch}`：`{}` 后必须包含冲突解决分支描述（例如 `{}master-into-dev`）",
+                policy.backmerge_prefix,
+                policy.backmerge_prefix
+            );
+        }
+        return Ok(BranchKind::BackMerge);
+    }
     if branch.starts_with(&policy.release_prefix) {
         let version = parse_version_branch(branch, &policy.release_prefix)?;
         return Ok(BranchKind::Release { version });
@@ -89,9 +101,10 @@ pub fn classify_branch(branch: &str, team: &TeamConfig) -> Result<BranchKind> {
         .collect::<Vec<_>>()
         .join(", ");
     bail!(
-        "未知或非法分支命名 `{branch}`：普通任务需匹配已配置前缀 [{prefixes}]，发布/热修需符合 `{}x.y.z` 或 `{}x.y.z`",
+        "未知或非法分支命名 `{branch}`：普通任务需匹配已配置前缀 [{prefixes}]，发布/热修需符合 `{}x.y.z` 或 `{}x.y.z`，回合并需符合 `{}<描述>`",
         policy.release_prefix,
-        policy.hotfix_prefix
+        policy.hotfix_prefix,
+        policy.backmerge_prefix
     )
 }
 
@@ -109,6 +122,7 @@ pub fn resolve_pr_target(branch: &str, team: &TeamConfig) -> Result<String> {
             policy.integration
         ),
         BranchKind::Release { .. } | BranchKind::Hotfix { .. } => Ok(policy.production.clone()),
+        BranchKind::BackMerge => Ok(policy.integration.clone()),
         BranchKind::Task => Ok(policy.integration.clone()),
     }
 }
@@ -139,6 +153,16 @@ pub fn validate_pr_flow(head: &str, base: &str, team: &TeamConfig) -> Result<PrF
                 bail!(
                     "发布/热修分支 `{head}` 只能合入生产分支 `{}`，当前目标: `{base}`",
                     policy.production
+                );
+            }
+        }
+        BranchKind::BackMerge => {
+            if base == policy.integration {
+                Ok(PrFlow::BackMerge)
+            } else {
+                bail!(
+                    "回合并分支 `{head}` 只能合入集成分支 `{}`，当前目标: `{base}`",
+                    policy.integration
                 );
             }
         }
@@ -237,9 +261,14 @@ mod tests {
             classify_branch("feat/x", &team).expect("task"),
             BranchKind::Task
         );
+        assert_eq!(
+            classify_branch("backmerge/master-into-dev", &team).expect("backmerge"),
+            BranchKind::BackMerge
+        );
         assert!(classify_branch("release/1.4", &team).is_err());
         assert!(classify_branch("feature/x", &team).is_err());
         assert!(classify_branch("feat/", &team).is_err());
+        assert!(classify_branch("backmerge/", &team).is_err());
         assert!(classify_branch("", &team).is_err());
     }
 
@@ -258,12 +287,17 @@ mod tests {
             resolve_pr_target("hotfix/1.4.1", &team).expect("hotfix target"),
             "master"
         );
+        assert_eq!(
+            resolve_pr_target("backmerge/master-into-dev", &team).expect("backmerge target"),
+            "dev"
+        );
         for (branch, expected) in [
             ("dev", "默认分支"),
             ("master", "生产分支"),
             ("main", "迁移前旧分支"),
             ("release/1.4", "x.y.z"),
             ("hotfix/1.4.0.1", "x.y.z"),
+            ("backmerge/", "回合并分支"),
             ("unknown/x", "未知或非法分支命名"),
         ] {
             let error = resolve_pr_target(branch, &team).expect_err("must reject");
@@ -290,10 +324,15 @@ mod tests {
             validate_pr_flow("master", "dev", &team).expect("master -> dev"),
             PrFlow::BackMerge
         );
+        assert_eq!(
+            validate_pr_flow("backmerge/master-into-dev", "dev", &team).expect("backmerge -> dev"),
+            PrFlow::BackMerge
+        );
         for (head, base) in [
             ("feat/x", "master"),
             ("release/1.4.0", "dev"),
             ("hotfix/1.4.1", "dev"),
+            ("backmerge/master-into-dev", "master"),
             ("dev", "master"),
             ("main", "dev"),
             ("release/1.4", "master"),

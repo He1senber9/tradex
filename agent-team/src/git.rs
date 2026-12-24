@@ -76,12 +76,15 @@ pub fn branch_exists(worktree: &Path, branch: &str) -> Result<bool> {
     ref_exists(worktree, &format!("refs/heads/{branch}"))
 }
 
-/// 判断分支引用是否存在（本地 `refs/heads/<branch>` 或远端跟踪 `refs/remotes/origin/<branch>`）。
+/// 判断远端 `origin` 是否存在分支引用；本地同名分支不能证明远端目标分支存在。
 pub fn branch_ref_exists(repo_root: &Path, branch: &str) -> Result<bool> {
-    if ref_exists(repo_root, &format!("refs/heads/{branch}"))? {
-        return Ok(true);
+    let refspec = format!("refs/heads/{branch}");
+    let output = run_git_raw(repo_root, &["ls-remote", "--heads", "origin", &refspec])?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("查询远端分支失败（origin/{branch}）: {}", stderr.trim());
     }
-    ref_exists(repo_root, &format!("refs/remotes/origin/{branch}"))
+    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
 }
 
 /// 解析 `git worktree add -b <new> <path> <start-point>` 的起点。

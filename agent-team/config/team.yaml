@@ -5,6 +5,7 @@ branch_policy:
   production: master
   release_prefix: release/
   hotfix_prefix: hotfix/
+  backmerge_prefix: backmerge/
   version_segments: 3
 github:
   auto_pr_on_complete: true

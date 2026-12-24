@@ -53,6 +53,18 @@ pub fn run_auto_pr(
     let client = GhClient::from_env();
     let meta_raw = client.pr_view(repo_root, pr_number)?;
     let meta: serde_json::Value = serde_json::from_str(&meta_raw).context("解析 PR 元数据失败")?;
+    let branch = meta
+        .get("headRefName")
+        .and_then(|value| value.as_str())
+        .context("PR 缺少 headRefName")?
+        .to_owned();
+    let base = meta
+        .get("baseRefName")
+        .and_then(|value| value.as_str())
+        .context("PR 缺少 baseRefName")?
+        .to_owned();
+    // 流向校验先于 Draft/冲突/状态跳过，确保非法流向始终返回明确错误。
+    let flow = branch::validate_pr_flow(&branch, &base, &config.team)?;
     let state = meta
         .get("state")
         .and_then(|value| value.as_str())
@@ -81,17 +93,7 @@ pub fn run_auto_pr(
             rounds: 0,
         });
     }
-    let branch = meta
-        .get("headRefName")
-        .and_then(|value| value.as_str())
-        .context("PR 缺少 headRefName")?
-        .to_owned();
-    let base = meta
-        .get("baseRefName")
-        .and_then(|value| value.as_str())
-        .context("PR 缺少 baseRefName")?
-        .to_owned();
-    match branch::validate_pr_flow(&branch, &base, &config.team)? {
+    match flow {
         PrFlow::AutoMerge => {}
         PrFlow::ManualRelease => {
             return Ok(AutoPrOutcome {
@@ -166,6 +168,27 @@ pub fn run_auto_pr(
             let current_meta_raw = client.pr_view(repo_root, pr_number)?;
             let current_meta: serde_json::Value =
                 serde_json::from_str(&current_meta_raw).context("解析合并前 PR 元数据失败")?;
+            let current_branch = current_meta
+                .get("headRefName")
+                .and_then(|value| value.as_str())
+                .context("合并前 PR 元数据缺少 headRefName")?;
+            let current_base = current_meta
+                .get("baseRefName")
+                .and_then(|value| value.as_str())
+                .context("合并前 PR 元数据缺少 baseRefName")?;
+            let current_flow =
+                branch::validate_pr_flow(current_branch, current_base, &config.team)?;
+            if current_branch != branch || current_base != base || current_flow != PrFlow::AutoMerge
+            {
+                return Ok(AutoPrOutcome {
+                    pr_number,
+                    status: "skipped".to_owned(),
+                    message: format!(
+                        "评审后 PR 流向已变化（已校验 `{branch}` -> `{base}`，当前 `{current_branch}` -> `{current_base}`），跳过自动合并，需重新评审并人工处理"
+                    ),
+                    rounds: round,
+                });
+            }
             let current_head = current_meta
                 .get("headRefOid")
                 .and_then(|value| value.as_str())

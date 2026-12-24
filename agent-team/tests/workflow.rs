@@ -113,6 +113,7 @@ profiles:
     let remote_arg = remote.to_string_lossy().into_owned();
     run_git(&temp_root, &["init", "--bare", &remote_arg]);
     run_git(&repo, &["remote", "add", "origin", &remote_arg]);
+    run_git(&repo, &["push", "origin", "dev"]);
     let fake_gh = temp_root.join("fake-gh.js");
     let gh_log = temp_root.join("gh.log");
     fs::write(
@@ -1085,6 +1086,122 @@ if (prompt.includes('PR Review Session')) {
 }
 
 #[test]
+fn pr_auto_refuses_merge_when_flow_changes_after_review() {
+    let temp_root =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("teamctl-flow-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    fs::create_dir_all(&repo).expect("create repo");
+    copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
+
+    let fake_gh = temp_root.join("fake-gh.js");
+    let gh_log = temp_root.join("gh.log");
+    let gh_counter = temp_root.join("gh-counter.txt");
+    fs::write(
+        &fake_gh,
+        r#"const fs = require('fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_GH_LOG) {
+  fs.appendFileSync(process.env.FAKE_GH_LOG, args.join(' ') + '\n');
+}
+if (args[0] === 'pr' && args[1] === 'view') {
+  const counterFile = process.env.FAKE_GH_COUNTER;
+  const count = (fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8').trim()) : 0) + 1;
+  fs.writeFileSync(counterFile, String(count));
+  const base = count >= 3 ? 'master' : 'dev';
+  console.log(JSON.stringify({
+    number: 90,
+    title: 'Flow Change PR',
+    body: '',
+    state: 'OPEN',
+    isDraft: false,
+    mergeable: 'MERGEABLE',
+    headRefName: 'feat/auto',
+    baseRefName: base,
+    headRefOid: 'deadbeef',
+    url: 'https://github.com/example/repo/pull/90',
+    files: []
+  }));
+} else if (args[0] === 'pr' && args[1] === 'diff') {
+  console.log('diff --git a/trade-app/src/fixed.txt b/trade-app/src/fixed.txt\n+ok');
+} else if (args[0] === 'pr' && args[1] === 'checks') {
+  console.log(JSON.stringify([{ name: 'test', state: 'SUCCESS', bucket: 'pass' }]));
+} else if (args[0] === 'pr' && args[1] === 'merge') {
+  console.log('Merged pull request #90');
+} else if (args[0] === 'api') {
+  console.log(JSON.stringify({ id: 1 }));
+} else {
+  console.error('unexpected gh args: ' + args.join(' '));
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake gh");
+
+    let fake_tool = temp_root.join("fake-tool.js");
+    fs::write(
+        &fake_tool,
+        r#"const fs = require('fs');
+const path = require('path');
+const prompt = process.argv[2] || '';
+if (prompt.includes('PR Review Session')) {
+  const dir = path.join(process.cwd(), 'docs', 'tasks', 'pr-90-review');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'review-findings.json'), JSON.stringify({
+    summary: '通过',
+    verdict: 'approve',
+    findings: []
+  }, null, 2));
+} else {
+  console.error('unexpected tool prompt');
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake tool");
+    fs::write(
+        repo.join("agent-team/config/tools/opencode.yaml"),
+        format!(
+            "name: opencode\nprogram: node\nargs:\n  - \"{}\"\n  - \"{{prompt}}\"\ntimeout_seconds: 60\n",
+            fake_tool.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .expect("write fake tool config");
+
+    run_git(&repo, &["init"]);
+    run_git(&repo, &["config", "user.email", "teamctl@example.com"]);
+    run_git(&repo, &["config", "user.name", "teamctl test"]);
+    run_git(&repo, &["checkout", "-b", "dev"]);
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+    run_git(&repo, &["branch", "feat/auto"]);
+    let worktree = temp_root.join("wt-auto");
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    run_git(&repo, &["worktree", "add", &worktree_arg, "feat/auto"]);
+
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_log_arg = gh_log.to_string_lossy().into_owned();
+    let gh_counter_arg = gh_counter.to_string_lossy().into_owned();
+    let envs = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+        ("FAKE_GH_LOG", gh_log_arg.as_str()),
+        ("FAKE_GH_COUNTER", gh_counter_arg.as_str()),
+    ];
+    let output = run_teamctl_env(
+        &repo,
+        &["pr", "auto", "--pr", "90", "--tool", "opencode"],
+        &envs,
+    );
+    assert!(!output.status.success(), "flow change must be rejected");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("只能合入集成分支"), "{stderr}");
+    let gh_calls = fs::read_to_string(&gh_log).expect("read gh log");
+    assert!(!gh_calls.contains("pr merge"), "{gh_calls}");
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
 fn pr_auto_fixes_in_place_reviews_and_merges_same_branch() {
     let temp_root =
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("teamctl-auto-{}", Uuid::new_v4()));
@@ -1419,6 +1536,7 @@ fn release_and_hotfix_prs_target_master() {
     let remote_arg = remote.to_string_lossy().into_owned();
     run_git(&temp_root, &["init", "--bare", &remote_arg]);
     run_git(&repo, &["remote", "add", "origin", &remote_arg]);
+    run_git(&repo, &["push", "origin", "master"]);
     let remote_for_show = remote.clone();
 
     let fake_gh = temp_root.join("fake-gh.js");
@@ -1457,7 +1575,7 @@ fn release_and_hotfix_prs_target_master() {
     assert!(!gh_calls.contains("pr create --base dev"), "{gh_calls}");
     assert!(git_ref_exists(&remote_for_show, "refs/heads/release/1.4.0"));
     assert!(git_ref_exists(&remote_for_show, "refs/heads/hotfix/1.4.1"));
-    assert!(!git_ref_exists(&remote_for_show, "refs/heads/master"));
+    assert!(git_ref_exists(&remote_for_show, "refs/heads/master"));
 
     let _ = fs::remove_dir_all(&temp_root);
 }
@@ -1531,6 +1649,10 @@ fn github_sync_requires_pr_target_branch_to_exist() {
     let remote_arg = remote.to_string_lossy().into_owned();
     run_git(&temp_root, &["init", "--bare", &remote_arg]);
     run_git(&repo, &["remote", "add", "origin", &remote_arg]);
+    run_git(&repo, &["push", "origin", "dev"]);
+    // 仅本地存在 master 也会被拒绝：PR base 必须存在于远端 origin。
+    run_git(&repo, &["branch", "master"]);
+    assert!(git_ref_exists(&repo, "refs/heads/master"));
 
     let worktree = temp_root.join("release-wt");
     let worktree_arg = worktree.to_string_lossy().into_owned();
@@ -1563,6 +1685,8 @@ fn github_sync_requires_pr_target_branch_to_exist() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("目标分支不存在: `master`"), "{stderr}");
     assert!(!gh_log.exists());
+    assert!(!git_ref_exists(&remote, "refs/heads/master"));
+    assert!(!git_ref_exists(&remote, "refs/heads/release/2.0.0"));
 
     let _ = fs::remove_dir_all(&temp_root);
 }
@@ -1585,21 +1709,25 @@ if (process.env.FAKE_GH_LOG) {
 }
 if (args[0] === 'pr' && args[1] === 'view') {
   const scenarios = {
-    '501': ['release/1.4.0', 'master'],
-    '502': ['master', 'dev'],
-    '503': ['feat/x', 'master'],
-    '504': ['release/1.4.0', 'dev']
+    '501': { head: 'release/1.4.0', base: 'master' },
+    '502': { head: 'master', base: 'dev' },
+    '503': { head: 'feat/x', base: 'master' },
+    '504': { head: 'release/1.4.0', base: 'dev' },
+    '505': { head: 'feat/x', base: 'master', isDraft: true },
+    '506': { head: 'feat/x', base: 'master', mergeable: 'CONFLICTING' },
+    '507': { head: 'feat/x', base: 'dev', isDraft: true },
+    '508': { head: 'backmerge/master-into-dev', base: 'dev' }
   };
-  const pair = scenarios[args[2]] || ['feat/x', 'dev'];
+  const scenario = scenarios[args[2]] || { head: 'feat/x', base: 'dev' };
   console.log(JSON.stringify({
     number: Number(args[2]),
     title: 'Flow PR',
     body: '',
     state: 'OPEN',
-    isDraft: false,
-    mergeable: 'MERGEABLE',
-    headRefName: pair[0],
-    baseRefName: pair[1],
+    isDraft: scenario.isDraft || false,
+    mergeable: scenario.mergeable || 'MERGEABLE',
+    headRefName: scenario.head,
+    baseRefName: scenario.base,
     headRefOid: 'abc123',
     url: 'https://github.com/example/repo/pull/' + args[2],
     files: []
@@ -1621,7 +1749,7 @@ if (args[0] === 'pr' && args[1] === 'view') {
         ("FAKE_GH_LOG", gh_log_arg.as_str()),
     ];
 
-    for pr in ["501", "502"] {
+    for pr in ["501", "502", "507", "508"] {
         let output = run_teamctl_ok_env(
             &repo,
             &["pr", "auto", "--pr", pr, "--tool", "opencode"],
@@ -1630,23 +1758,21 @@ if (args[0] === 'pr' && args[1] === 'view') {
         assert!(output.contains("status=skipped"), "PR {pr}: {output}");
         assert!(output.contains("rounds=0"), "PR {pr}: {output}");
     }
-    let invalid_task = run_teamctl_env(
-        &repo,
-        &["pr", "auto", "--pr", "503", "--tool", "opencode"],
-        &envs,
-    );
-    assert!(!invalid_task.status.success());
-    let stderr = String::from_utf8_lossy(&invalid_task.stderr);
-    assert!(stderr.contains("只能合入集成分支"), "{stderr}");
-
-    let invalid_release = run_teamctl_env(
-        &repo,
-        &["pr", "auto", "--pr", "504", "--tool", "opencode"],
-        &envs,
-    );
-    assert!(!invalid_release.status.success());
-    let stderr = String::from_utf8_lossy(&invalid_release.stderr);
-    assert!(stderr.contains("只能合入生产分支"), "{stderr}");
+    for (pr, expected) in [
+        ("503", "只能合入集成分支"),
+        ("504", "只能合入生产分支"),
+        ("505", "只能合入集成分支"),
+        ("506", "只能合入集成分支"),
+    ] {
+        let invalid = run_teamctl_env(
+            &repo,
+            &["pr", "auto", "--pr", pr, "--tool", "opencode"],
+            &envs,
+        );
+        assert!(!invalid.status.success(), "PR {pr} should be rejected");
+        let stderr = String::from_utf8_lossy(&invalid.stderr);
+        assert!(stderr.contains(expected), "PR {pr}: {stderr}");
+    }
 
     let gh_calls = fs::read_to_string(&gh_log).expect("read gh log");
     assert!(!gh_calls.contains("pr merge"), "{gh_calls}");
@@ -1664,7 +1790,7 @@ fn legacy_main_base_task_remains_readable_advanceable_and_targets_dev() {
     let remote_arg = remote.to_string_lossy().into_owned();
     run_git(&temp_root, &["init", "--bare", &remote_arg]);
     run_git(&repo, &["remote", "add", "origin", &remote_arg]);
-
+    run_git(&repo, &["push", "origin", "dev"]);
     run_git(&repo, &["branch", "feat/legacy"]);
     let worktree = temp_root.join("legacy-wt");
     let worktree_arg = worktree.to_string_lossy().into_owned();

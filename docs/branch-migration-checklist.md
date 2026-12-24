@@ -26,12 +26,28 @@
 ```bash
 git fetch --prune
 REPO="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
-mkdir -p /tmp/tradex-branch-migration
-gh repo view --json defaultBranchRef,nameWithOwner > /tmp/tradex-branch-migration/repo-before.json
-git rev-parse origin/main | tee /tmp/tradex-branch-migration/main-sha.txt
-gh api "repos/${REPO}/branches/main/protection" > /tmp/tradex-branch-migration/main-protection-before.json 2>/dev/null || true
-gh api "repos/${REPO}/rulesets" > /tmp/tradex-branch-migration/rulesets-before.json 2>/dev/null || true
-git ls-remote --heads origin main master dev | tee /tmp/tradex-branch-migration/remote-heads-before.txt
+MIGRATION_DIR="/tmp/tradex-branch-migration"
+mkdir -p "$MIGRATION_DIR"
+gh repo view --json defaultBranchRef,nameWithOwner > "$MIGRATION_DIR/repo-before.json"
+git rev-parse origin/main | tee "$MIGRATION_DIR/main-sha.txt"
+# 仅在 gh api 成功且输出非空时落盘备份，避免空文件影响后续回滚恢复
+if gh api "repos/${REPO}/branches/main/protection" > "$MIGRATION_DIR/main-protection-before.json.tmp" 2>/dev/null \
+  && [ -s "$MIGRATION_DIR/main-protection-before.json.tmp" ]; then
+  mv "$MIGRATION_DIR/main-protection-before.json.tmp" "$MIGRATION_DIR/main-protection-before.json"
+  rm -f "$MIGRATION_DIR/main-protection-before.unavailable.txt"
+else
+  rm -f "$MIGRATION_DIR/main-protection-before.json.tmp" "$MIGRATION_DIR/main-protection-before.json"
+  printf '%s\n' "迁移前 main 无保护配置、无权读取或备份失败，无可用保护备份" > "$MIGRATION_DIR/main-protection-before.unavailable.txt"
+fi
+if gh api "repos/${REPO}/rulesets" > "$MIGRATION_DIR/rulesets-before.json.tmp" 2>/dev/null \
+  && [ -s "$MIGRATION_DIR/rulesets-before.json.tmp" ]; then
+  mv "$MIGRATION_DIR/rulesets-before.json.tmp" "$MIGRATION_DIR/rulesets-before.json"
+  rm -f "$MIGRATION_DIR/rulesets-before.unavailable.txt"
+else
+  rm -f "$MIGRATION_DIR/rulesets-before.json.tmp" "$MIGRATION_DIR/rulesets-before.json"
+  printf '%s\n' "迁移前 ruleset 无现成配置、无权读取或备份失败，无可用 ruleset 备份" > "$MIGRATION_DIR/rulesets-before.unavailable.txt"
+fi
+git ls-remote --heads origin main master dev | tee "$MIGRATION_DIR/remote-heads-before.txt"
 ```
 
 ### Windows PowerShell
@@ -39,12 +55,28 @@ git ls-remote --heads origin main master dev | tee /tmp/tradex-branch-migration/
 ```powershell
 git fetch --prune
 $Repo = (gh repo view --json nameWithOwner --jq .nameWithOwner).Trim()
-New-Item -ItemType Directory -Force -Path "$env:TEMP\tradex-branch-migration" | Out-Null
-gh repo view --json defaultBranchRef,nameWithOwner | Set-Content "$env:TEMP\tradex-branch-migration\repo-before.json"
-(git rev-parse origin/main).Trim() | Set-Content "$env:TEMP\tradex-branch-migration\main-sha.txt"
-try { gh api "repos/$Repo/branches/main/protection" | Set-Content "$env:TEMP\tradex-branch-migration\main-protection-before.json" } catch {}
-try { gh api "repos/$Repo/rulesets" | Set-Content "$env:TEMP\tradex-branch-migration\rulesets-before.json" } catch {}
-git ls-remote --heads origin main master dev | Tee-Object -FilePath "$env:TEMP\tradex-branch-migration\remote-heads-before.txt"
+$MigrationDir = "$env:TEMP\tradex-branch-migration"
+New-Item -ItemType Directory -Force -Path $MigrationDir | Out-Null
+gh repo view --json defaultBranchRef,nameWithOwner | Set-Content "$MigrationDir\repo-before.json"
+(git rev-parse origin/main).Trim() | Set-Content "$MigrationDir\main-sha.txt"
+function Save-GhJsonBackup {
+  param([string]$Endpoint, [string]$Destination)
+  $tmp = "$Destination.tmp"
+  $json = gh api $Endpoint 2>$null
+  if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($json -join "`n"))) {
+    $json | Set-Content -Encoding utf8 -Path $tmp
+    if ((Test-Path $tmp) -and ((Get-Item $tmp).Length -gt 0)) {
+      Move-Item -Force $tmp $Destination
+      Remove-Item -Force -ErrorAction SilentlyContinue "$Destination.unavailable.txt"
+      return
+    }
+  }
+  Remove-Item -Force -ErrorAction SilentlyContinue $tmp, $Destination
+  Set-Content -Encoding utf8 -Path "$Destination.unavailable.txt" -Value "迁移前未获取到有效备份（不存在、无权读取或命令失败）"
+}
+Save-GhJsonBackup "repos/$Repo/branches/main/protection" (Join-Path $MigrationDir "main-protection-before.json")
+Save-GhJsonBackup "repos/$Repo/rulesets" (Join-Path $MigrationDir "rulesets-before.json")
+git ls-remote --heads origin main master dev | Tee-Object -FilePath (Join-Path $MigrationDir "remote-heads-before.txt")
 ```
 
 记录 `main` SHA 用于恢复与核对；迁移期间保持旧 `main` 存在。
@@ -85,9 +117,12 @@ macOS 检查在 `macos.yml` 中通过 `push`/`schedule`/`workflow_dispatch` 运�
 
 ### 3.1 `master` 与 `dev` 分支保护
 
-准备 `master-protection.json`（`dev-protection.json` 内容相同）：
+准备保护 JSON（`master` 与 `dev` 复用同一文件，Bash 与 PowerShell 字段保持一致）：
 
-```json
+```bash
+# Linux / macOS / Git Bash：写入迁移目录并应用到 master 与 dev
+mkdir -p /tmp/tradex-branch-migration
+cat > /tmp/tradex-branch-migration/master-protection.json <<'JSON'
 {
   "required_status_checks": {
     "strict": true,
@@ -108,16 +143,15 @@ macOS 检查在 `macos.yml` 中通过 `push`/`schedule`/`workflow_dispatch` 运�
   "lock_branch": false,
   "allow_fork_syncing": false
 }
-```
-
-```bash
-# Linux / macOS / Git Bash：将同一 JSON 分别应用到 master 与 dev
-gh api --method PUT "repos/${REPO}/branches/master/protection" --input master-protection.json
-gh api --method PUT "repos/${REPO}/branches/dev/protection" --input master-protection.json
+JSON
+gh api --method PUT "repos/${REPO}/branches/master/protection" --input /tmp/tradex-branch-migration/master-protection.json
+gh api --method PUT "repos/${REPO}/branches/dev/protection" --input /tmp/tradex-branch-migration/master-protection.json
 ```
 
 ```powershell
-# Windows PowerShell：写入与上面相同的 JSON 后应用
+# Windows PowerShell：写入同一迁移目录后应用
+$MigrationDir = "$env:TEMP\tradex-branch-migration"
+New-Item -ItemType Directory -Force -Path $MigrationDir | Out-Null
 @'
 {
   "required_status_checks": { "strict": true, "contexts": ["test", "cross-platform (windows-latest)"] },
@@ -127,13 +161,14 @@ gh api --method PUT "repos/${REPO}/branches/dev/protection" --input master-prote
   "required_linear_history": false,
   "allow_force_pushes": false,
   "allow_deletions": false,
+  "block_creations": false,
   "required_conversation_resolution": true,
   "lock_branch": false,
   "allow_fork_syncing": false
 }
-'@ | Set-Content "$env:TEMP\tradex-branch-migration\master-protection.json"
-gh api --method PUT "repos/$Repo/branches/master/protection" --input "$env:TEMP\tradex-branch-migration\master-protection.json"
-gh api --method PUT "repos/$Repo/branches/dev/protection" --input "$env:TEMP\tradex-branch-migration\master-protection.json"
+'@ | Set-Content "$MigrationDir\master-protection.json"
+gh api --method PUT "repos/$Repo/branches/master/protection" --input "$MigrationDir\master-protection.json"
+gh api --method PUT "repos/$Repo/branches/dev/protection" --input "$MigrationDir\master-protection.json"
 ```
 
 > `master` 仅接受来自 `release/x.y.z` 或 `hotfix/x.y.z` 的 PR。GitHub 原生分支保护无法完整限制源分支名，需由 `teamctl` 预检、评审与 `docs/release-checklist.md` / `docs/hotfix-checklist.md` 双重核对。
@@ -144,7 +179,10 @@ gh api --method PUT "repos/$Repo/branches/dev/protection" --input "$env:TEMP\tra
 
 准备 `release-hotfix-ruleset.json`：
 
-```json
+```bash
+# Linux / macOS / Git Bash：写入迁移目录并创建 ruleset
+mkdir -p /tmp/tradex-branch-migration
+cat > /tmp/tradex-branch-migration/release-hotfix-ruleset.json <<'JSON'
 {
   "name": "release-hotfix-protection",
   "target": "branch",
@@ -160,15 +198,14 @@ gh api --method PUT "repos/$Repo/branches/dev/protection" --input "$env:TEMP\tra
     { "type": "deletion" }
   ]
 }
-```
-
-```bash
-# Linux / macOS / Git Bash
-gh api --method POST "repos/${REPO}/rulesets" --input release-hotfix-ruleset.json
+JSON
+gh api --method POST "repos/${REPO}/rulesets" --input /tmp/tradex-branch-migration/release-hotfix-ruleset.json
 ```
 
 ```powershell
-# Windows PowerShell：写入与上面相同的 ruleset JSON 后创建
+# Windows PowerShell：写入同一迁移目录后创建
+$MigrationDir = "$env:TEMP\tradex-branch-migration"
+New-Item -ItemType Directory -Force -Path $MigrationDir | Out-Null
 @'
 {
   "name": "release-hotfix-protection",
@@ -185,8 +222,8 @@ gh api --method POST "repos/${REPO}/rulesets" --input release-hotfix-ruleset.jso
     { "type": "deletion" }
   ]
 }
-'@ | Set-Content "$env:TEMP\tradex-branch-migration\release-hotfix-ruleset.json"
-gh api --method POST "repos/$Repo/rulesets" --input "$env:TEMP\tradex-branch-migration\release-hotfix-ruleset.json"
+'@ | Set-Content "$MigrationDir\release-hotfix-ruleset.json"
+gh api --method POST "repos/$Repo/rulesets" --input "$MigrationDir\release-hotfix-ruleset.json"
 ```
 
 ## 4. 切换默认分支前验证
@@ -215,17 +252,33 @@ git ls-remote --heads origin main master dev
 
 ```bash
 # Linux / macOS / Git Bash
+git fetch --prune
+git switch -c chore/verify-branch-protection origin/dev
+git commit --allow-empty -m "chore: verify branch protection"
+git push -u origin chore/verify-branch-protection
 gh pr create --base dev --head chore/verify-branch-protection --title "chore: verify branch protection" --body "验证 CI 与保护规则"
 gh pr checks <pr-number>
 ```
 
 ```powershell
 # Windows PowerShell
+git fetch --prune
+git switch -c chore/verify-branch-protection origin/dev
+git commit --allow-empty -m "chore: verify branch protection"
+git push -u origin chore/verify-branch-protection
 gh pr create --base dev --head chore/verify-branch-protection --title "chore: verify branch protection" --body "验证 CI 与保护规则"
 gh pr checks <pr-number>
 ```
 
-- [ ] 确认 `test` 与 `cross-platform (windows-latest)` 状态出现并通过；关闭测试 PR 并清理测试分支。
+- [ ] 确认 `test` 与 `cross-platform (windows-latest)` 状态出现并通过；关闭测试 PR 并清理测试分支：
+
+```bash
+# Linux / macOS / Git Bash 与 Windows PowerShell 均使用标准 git/gh 命令
+gh pr close <pr-number>
+git push origin --delete chore/verify-branch-protection
+git switch dev
+git branch -D chore/verify-branch-protection
+```
 
 ## 5. 切换默认分支为 `dev`
 
@@ -306,7 +359,7 @@ gh pr edit <number> --base dev
   gh repo view --json defaultBranchRef
   ```
 
-- **保护规则阻塞紧急操作**：使用第 1 步备份恢复或临时移除对应规则，处理完成后按第 3 步重新应用并验证；不要通过 force push 或跳过 CI 绕过。
+- **保护规则阻塞紧急操作**：使用第 1 步备份恢复前先核对备份存在且非空（Bash 检查 `/tmp/tradex-branch-migration/main-protection-before.json` 与 `rulesets-before.json` 的 `[ -s <file> ]`；PowerShell 检查 `$env:TEMP\tradex-branch-migration\` 下对应文件 `Length -gt 0`）；若只有 `*.unavailable.txt` 或文件为空/缺失，说明没有可用备份，不得以空文件作为 `--input`，需人工核对后临时调整规则或按第 3 步重新创建。恢复/临时调整完成后按第 3 步重新应用并验证；不要通过 force push 或跳过 CI 绕过。
 - **`master`/`dev` 初始分支误建**：仅当管理员确认尚未承载共享提交且仍与 `main` 初始 SHA 一致时，可按组织变更流程删除重建；已共享提交不得 force push 或重写。
 - **CI 未触发/必需检查上下文不匹配**：核对 `.github/workflows/ci.yml` 触发分支与 GitHub 实际检查名称，修正保护配置后用一个测试 PR 重新验证。
 - **回滚后复验**：重新执行
