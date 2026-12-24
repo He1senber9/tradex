@@ -18,6 +18,7 @@ use gpui_kit::component::table::TableState;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive as _;
 use uuid::Uuid;
 
 use trade_contract::models::market::{
@@ -1161,19 +1162,32 @@ impl MarketPanel {
 
     /// 渲染 20 档盘口卡片：卖盘在上、最新价居中、买盘在下。
     fn order_book_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let live_color = if self.order_book_error.is_some() {
+            cx.theme().danger_foreground
+        } else {
+            cx.theme().chart_bullish
+        };
         let mut card = v_flex()
             .w(px(300.))
             .h_full()
-            .gap_1()
+            .gap_2()
             .p_2()
             .border_1()
             .rounded_md()
             .border_color(cx.theme().border)
+            .bg(cx.theme().muted.opacity(0.65))
             .child(
                 h_flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_sm().child("盘口"))
+                    .px_1()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(live_color))
+                            .child(div().text_sm().child("盘口")),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -1185,6 +1199,10 @@ impl MarketPanel {
                 h_flex()
                     .items_center()
                     .justify_between()
+                    .px_1()
+                    .pb_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.7))
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
                     .child("价格")
@@ -1204,14 +1222,50 @@ impl MarketPanel {
         let muted = cx.theme().muted_foreground;
 
         let ask_count = book.asks.len().min(ORDER_BOOK_VISIBLE_LEVELS);
-        let mut asks = v_flex();
-        for level in book.asks[..ask_count].iter().rev() {
-            asks = asks.child(order_book_row(level, ask_color, muted));
-        }
         let bid_count = book.bids.len().min(ORDER_BOOK_VISIBLE_LEVELS);
-        let mut bids = v_flex();
-        for level in book.bids.iter().take(bid_count) {
-            bids = bids.child(order_book_row(level, bid_color, muted));
+        let ask_depths = cumulative_depths(&book.asks[..ask_count]);
+        let bid_depths = cumulative_depths(&book.bids[..bid_count]);
+        let max_depth = ask_depths
+            .last()
+            .copied()
+            .unwrap_or_default()
+            .max(bid_depths.last().copied().unwrap_or_default());
+
+        let mut asks = v_flex()
+            .w_full()
+            .p_1()
+            .gap(px(1.))
+            .rounded_sm()
+            .border_1()
+            .border_color(ask_color.opacity(0.16))
+            .bg(ask_color.opacity(0.06));
+        for index in (0..ask_count).rev() {
+            let ratio = depth_ratio(ask_depths[index], max_depth);
+            asks = asks.child(order_book_row(
+                &book.asks[index],
+                ask_color,
+                muted,
+                ask_color,
+                ratio,
+            ));
+        }
+        let mut bids = v_flex()
+            .w_full()
+            .p_1()
+            .gap(px(1.))
+            .rounded_sm()
+            .border_1()
+            .border_color(bid_color.opacity(0.16))
+            .bg(bid_color.opacity(0.06));
+        for index in 0..bid_count {
+            let ratio = depth_ratio(bid_depths[index], max_depth);
+            bids = bids.child(order_book_row(
+                &book.bids[index],
+                bid_color,
+                muted,
+                bid_color,
+                ratio,
+            ));
         }
 
         let (price_text, price_color) = match &self.ticker {
@@ -1234,16 +1288,22 @@ impl MarketPanel {
 
         card = card.child(asks).child(
             h_flex()
-                .h(px(22.))
+                .h(px(34.))
+                .px_2()
                 .items_center()
                 .justify_between()
-                .child(div().text_sm().text_color(price_color).child(price_text))
+                .rounded_sm()
+                .border_1()
+                .border_color(price_color.opacity(0.2))
+                .bg(price_color.opacity(0.09))
+                .child(div().text_lg().text_color(price_color).child(price_text))
                 .child(div().text_xs().text_color(muted).child(spread)),
         );
         card = card.child(bids);
         if let Some(error) = &self.order_book_error {
             card = card.child(
                 div()
+                    .px_1()
                     .text_xs()
                     .text_color(cx.theme().danger_foreground)
                     .child(format!("刷新失败：{error}")),
@@ -1498,11 +1558,28 @@ fn order_book_row(
     level: &ExchangeOrderBookLevel,
     price_color: Hsla,
     quantity_color: Hsla,
+    depth_color: Hsla,
+    depth_ratio: f32,
 ) -> impl IntoElement {
     h_flex()
-        .h(px(16.))
+        .relative()
+        .h(px(19.))
+        .w_full()
+        .px_1()
         .items_center()
         .justify_between()
+        .overflow_hidden()
+        .rounded_sm()
+        .child(
+            div()
+                .absolute()
+                .top(px(1.))
+                .bottom(px(1.))
+                .right(px(0.))
+                .w(relative(depth_ratio))
+                .rounded_sm()
+                .bg(depth_color.opacity(0.14)),
+        )
         .child(
             div()
                 .text_xs()
@@ -1515,6 +1592,25 @@ fn order_book_row(
                 .text_color(quantity_color)
                 .child(compact_number(level.quantity)),
         )
+}
+
+fn cumulative_depths(levels: &[ExchangeOrderBookLevel]) -> Vec<f32> {
+    let mut total = 0.0_f32;
+    levels
+        .iter()
+        .map(|level| {
+            total += level.quantity.to_f32().unwrap_or_default().max(0.0);
+            total
+        })
+        .collect()
+}
+
+fn depth_ratio(value: f32, max: f32) -> f32 {
+    if value <= 0.0 || max <= f32::EPSILON || !max.is_finite() {
+        0.0
+    } else {
+        (value / max).clamp(0.05, 1.0)
+    }
 }
 
 fn kline_stat(label: &'static str, value: String, cx: &App) -> impl IntoElement {
@@ -1600,14 +1696,35 @@ impl Render for MarketPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{TickerBanner, ticker_banner};
-    use trade_contract::models::market::ExchangeTicker;
+    use super::{TickerBanner, cumulative_depths, depth_ratio, ticker_banner};
+    use rust_decimal::Decimal;
+    use trade_contract::models::market::{ExchangeOrderBookLevel, ExchangeTicker};
 
     fn sample_ticker() -> ExchangeTicker {
         serde_json::from_str(
             r#"{"exchange":"binance","symbol":"BTC-USDT","price":"44310.99","change_percent":"-2.752","updated_at":"2026-12-18T08:00:00Z"}"#,
         )
         .expect("sample ticker is valid JSON")
+    }
+
+    #[test]
+    fn scales_order_book_depth_bars_by_cumulative_quantity() {
+        let levels = vec![
+            ExchangeOrderBookLevel {
+                price: Decimal::new(4590, 1),
+                quantity: Decimal::new(10, 0),
+            },
+            ExchangeOrderBookLevel {
+                price: Decimal::new(4591, 1),
+                quantity: Decimal::new(30, 0),
+            },
+        ];
+        let depths = cumulative_depths(&levels);
+        assert_eq!(depths, vec![10.0, 40.0]);
+        assert_eq!(depth_ratio(10.0, 40.0), 0.25);
+        assert_eq!(depth_ratio(0.1, 40.0), 0.05);
+        assert_eq!(depth_ratio(0.0, 40.0), 0.0);
+        assert_eq!(depth_ratio(10.0, 0.0), 0.0);
     }
 
     #[test]
