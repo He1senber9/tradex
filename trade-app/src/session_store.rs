@@ -23,24 +23,8 @@ fn session_path() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(path));
     }
-    if cfg!(target_os = "windows") {
-        return std::env::var_os("APPDATA")
-            .map(|dir| PathBuf::from(dir).join("tradex").join("session.json"));
-    }
-    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
-        return Some(
-            PathBuf::from(config_home)
-                .join("tradex")
-                .join("session.json"),
-        );
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return Some(
-            PathBuf::from(home)
-                .join(".config")
-                .join("tradex")
-                .join("session.json"),
-        );
+    if let Some(path) = crate::config_path::config_file("session.json") {
+        return Some(path);
     }
     std::env::current_dir()
         .ok()
@@ -127,13 +111,7 @@ mod tests {
     use super::{SavedSession, clear_from, load_from, save_to};
 
     fn temp_path(name: &str) -> std::path::PathBuf {
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "tradex-session-{name}-{}-{}.json",
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        path
+        crate::config_path::temp_test_path(&format!("tradex-session-{name}"))
     }
 
     #[test]

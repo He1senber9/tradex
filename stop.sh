@@ -27,11 +27,13 @@ else
     kill -TERM "$PID"
     # 优雅关闭最多等待 15 秒，超时则强制终止。
     stopped=false
-    for _ in $(seq 1 15); do
+    attempt=1
+    while (( attempt <= 15 )); do
       if ! kill -0 "$PID" 2>/dev/null; then
         stopped=true
         break
       fi
+      attempt=$((attempt + 1))
       sleep 1
     done
     if [[ "$stopped" != true ]]; then
@@ -47,6 +49,10 @@ fi
 
 # 2. 可选：停止 PostgreSQL 容器（默认保留，方便下次快速启动）。
 if $STOP_DB; then
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "未找到 docker，无法停止 PostgreSQL 容器。" >&2
+    exit 1
+  fi
   echo "==> 停止 PostgreSQL 容器..."
   docker compose stop postgres
   echo "PostgreSQL 已停止"
