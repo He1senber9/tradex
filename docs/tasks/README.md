@@ -22,3 +22,9 @@ teamctl requirement check <task-id>
 ```
 
 模板占位符、空验收标准或未关闭的待确认问题存在时，`intake -> planned` 会被 `teamctl` 拒绝。
+
+分支与兼容说明：
+
+- 新任务默认从 `teamctl` 配置的 `default_branch`（`dev`）创建任务分支和 worktree；普通任务 PR 目标为 `dev`，发布/热修分支（`release/x.y.z`、`hotfix/x.y.z`）PR 目标为 `master`，规则见 `docs/branching.md`。
+- `state.json` 中历史任务记录的 `baseBranch: main` 保持只读兼容，可继续读取、展示和推进；不批量改写历史状态，新任务默认使用 `dev`。
+- 发布/热修与分支迁移分别按 `docs/release-checklist.md`、`docs/hotfix-checklist.md`、`docs/branch-migration-checklist.md` 执行。

@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master, dev, 'release/**', 'hotfix/**']
   pull_request:
+    branches: [master, dev, 'release/**', 'hotfix/**']
   merge_group:
 
 permissions:
@@ -119,7 +120,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macOS hosted runner 经常排队 5-15 分钟，移到 macos.yml 在 main、夜间和手动触发时运行，
+        # macOS hosted runner 经常排队 5-15 分钟，移到 macos.yml 在 master/dev/release/hotfix 推送、定时和手动触发时运行，
         # 避免每个 PR 合并都阻塞在 macOS runner 队列；Windows 运行快（~2 分钟），保留在 PR 门禁中。
         os: [windows-latest]
     runs-on: ${{ matrix.os }}

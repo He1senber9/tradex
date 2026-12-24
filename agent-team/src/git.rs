@@ -55,6 +55,18 @@ pub fn main_repo_root(repo_root: &Path) -> Result<PathBuf> {
     Ok(repo_root.to_path_buf())
 }
 
+/// 解析主仓库 `.git` 公共目录（在主仓库与 linked worktree 中均可用）。
+pub fn common_git_dir(repo_root: &Path) -> Result<PathBuf> {
+    let common = run_git(repo_root, &["rev-parse", "--git-common-dir"])?;
+    let path = PathBuf::from(common);
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        repo_root.join(path)
+    };
+    Ok(absolute)
+}
+
 /// 计算默认 worktree 根目录，例如 `../tradex-worktrees`。
 pub fn default_worktree_root(repo_root: &Path) -> Result<PathBuf> {
     let main = main_repo_root(repo_root)?;
@@ -73,8 +85,37 @@ pub fn current_head(worktree: &Path) -> Result<String> {
 
 /// 判断本地分支是否已存在。
 pub fn branch_exists(worktree: &Path, branch: &str) -> Result<bool> {
-    let reference = format!("refs/heads/{branch}");
-    let output = run_git_raw(worktree, &["show-ref", "--verify", "--quiet", &reference])?;
+    ref_exists(worktree, &format!("refs/heads/{branch}"))
+}
+
+/// 判断远端 `origin` 是否存在分支引用；本地同名分支不能证明远端目标分支存在。
+pub fn branch_ref_exists(repo_root: &Path, branch: &str) -> Result<bool> {
+    let refspec = format!("refs/heads/{branch}");
+    let output = run_git_raw(repo_root, &["ls-remote", "--heads", "origin", &refspec])?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("查询远端分支失败（origin/{branch}）: {}", stderr.trim());
+    }
+    Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
+}
+
+/// 解析 `git worktree add -b <new> <path> <start-point>` 的起点。
+/// 优先使用本地 `refs/heads/<branch>`，其次使用远端跟踪 `origin/<branch>`。
+pub fn resolve_branch_start_point(repo_root: &Path, branch: &str) -> Result<String> {
+    if branch.trim().is_empty() {
+        bail!("基线分支不能为空");
+    }
+    if ref_exists(repo_root, &format!("refs/heads/{branch}"))? {
+        return Ok(branch.to_owned());
+    }
+    if ref_exists(repo_root, &format!("refs/remotes/origin/{branch}"))? {
+        return Ok(format!("origin/{branch}"));
+    }
+    bail!("基线分支不存在: `{branch}`")
+}
+
+fn ref_exists(repo_root: &Path, reference: &str) -> Result<bool> {
+    let output = run_git_raw(repo_root, &["show-ref", "--verify", "--quiet", reference])?;
     Ok(output.status.success())
 }
 

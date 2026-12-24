@@ -27,7 +27,7 @@ docs/tasks/<task-id>/    # 任务状态、事件、产物、日志、交接
 # 校验配置、角色、模板与 Schema
 cargo run -p agent-team -- validate
 
-# 创建任务：自动创建分支、worktree、docs/tasks/<id>
+# 创建任务：默认从 dev 创建分支、worktree、docs/tasks/<id>
 cargo run -p agent-team -- task new \
   --type feature \
   --title "收益曲线按周聚合"
@@ -74,6 +74,32 @@ teamctl agents assign 456 --agent Mira
 `github.auto_pr_on_complete: true`，`teamctl task advance` 会自动执行 GitHub
 同步：创建/更新 Issue、评论进度、推送任务分支并创建 PR。自动创建失败不影响
 状态推进，修复 `gh`/网络后执行 `teamctl github sync <task-id> --pr` 补建即可。
+
+## 分支模型与 PR 目标
+
+分支规则以 `docs/branching.md` 为单一事实来源：
+
+- `master`：唯一生产分支；`dev`：长期集成分支与 GitHub 默认分支。
+- 普通任务分支（`feat/`、`fix/`、`refactor/`、`docs/`、`chore/` 等已配置前缀）默认从 `dev` 创建并创建目标为 `dev` 的 PR；新任务显式 `--base main` 会被拒绝，`main` 仅保留历史任务只读兼容。
+- 发布/热修使用 `teamctl task new --type release|hotfix --branch release/x.y.z|hotfix/x.y.z` 创建受校验的任务分支与 worktree（`release` 基线为 `dev`，`hotfix` 基线为 `master`）；`release/x.y.z` 从 `dev` 切出，`hotfix/x.y.z` 从 `master` 切出，版本号必须为三段非负整数，PR 目标为 `master`。
+- 发布/热修合入 `master` 后，通过独立 PR 将 `master` 回合并到 `dev`，再清理阶段性分支；冲突可在回合并 PR 或 `backmerge/*` 辅助分支解决，该流向不自动合并。
+- `dev` 不得作为任意 PR 源分支，`main` 为迁移前旧分支禁止作为任意 PR 源分支；`master` 仅可作为 `master -> dev` 回合并 PR 的源分支（需人工检查、不自动合并），不得作为其他目标的 PR 源分支；非法版本命名、未知前缀或错误目标会被 `teamctl` 拒绝且不推送；目标分支须在远端存在（仅本地同名分支会被拒绝）。
+- 旧任务 `state.json` 中的 `baseBranch: main` 保持只读兼容，可继续读取和推进；新任务默认基线为 `dev`。
+
+`team.yaml` 相关配置示例：
+
+```yaml
+default_branch: dev
+branch_policy:
+  integration: dev
+  production: master
+  release_prefix: release/
+  hotfix_prefix: hotfix/
+  backmerge_prefix: backmerge/
+  version_segments: 3
+```
+
+发布、热修与远端迁移/保护核对见 `docs/release-checklist.md`、`docs/hotfix-checklist.md`、`docs/branch-migration-checklist.md`。
 
 ## 需求讨论与规范化
 
@@ -129,19 +155,25 @@ teamctl pr auto --all --tool opencode --no-merge   # 只评审和修复，不合
 
 单次循环流程：
 
-1. 读取 PR 元数据；跳过非 OPEN、Draft 或存在合并冲突的 PR。
-2. 查找 PR 分支对应的本地 worktree，确认工作区干净；修复始终在现有 PR 分支
+1. 读取 PR 元数据并立即校验 `headRefName`/`baseRefName` 流向：`AutoMerge`（普通任务
+   分支 -> `dev`）、`ManualRelease`（`release/x.y.z`/`hotfix/x.y.z` -> `master`）与
+   `BackMerge`（`master -> dev`、`backmerge/* -> dev`）为合法；错误或非法流向始终
+   直接报错（包括 Draft、冲突或非 OPEN 的 PR），不执行后续操作。
+2. 跳过非 OPEN、Draft 或存在合并冲突的 PR。
+3. 对 `ManualRelease` 与 `BackMerge` 返回 `skipped` 并交由人工按检查单处理；仅
+   `AutoMerge` 流向继续自动评审/修复/合并。
+4. 查找 PR 分支对应的本地 worktree，确认工作区干净；修复始终在现有 PR 分支
    完成，不创建新分支。
-3. 执行 Reviewer Agent 评审；若发现问题，按 `agents.yaml` 的 `areas` 分组路由
+5. 执行 Reviewer Agent 评审；若发现问题，按 `agents.yaml` 的 `areas` 分组路由
    给具名开发者 Agent，在同一 worktree 中调用工具修复。
-4. 由 `teamctl` 统一执行 `git add/commit/push`（Agent 不直接提交或推送），然后
+6. 由 `teamctl` 统一执行 `git add/commit/push`（Agent 不直接提交或推送），然后
    自动进入下一轮评审。
-5. 评审无问题后重新读取 PR 最新 head，确认仍等于本次评审的 `reviewedHead`；
+7. 评审无问题后重新读取 PR 最新 head，确认仍等于本次评审的 `reviewedHead`；
    head 已变化则返回 `head_changed` 等待下一轮重新评审；一致时检查 `gh pr checks`：
    有 pending/failed 时保持 PR 打开，等待下次定期运行；全部通过后关闭 Agent 创建的
    评审线程，并执行 `gh pr merge --<method> --delete-branch --match-head-commit <sha>`
    （`<sha>` 为已评审且仍为最新的 head）。
-6. 超过 `auto_merge.max_rounds`（默认 3）仍未修复则退出并提示人工处理。
+8. 超过 `auto_merge.max_rounds`（默认 3）仍未修复则退出并提示人工处理。
 
 `team.yaml` 配置：
 
@@ -193,6 +225,7 @@ intake(product) -> planned(architect) -> approved(lead) -> implementing(implemen
 
 - 状态修改使用任务级 `state.lock`，写入采用临时文件替换。
 - 每个门禁记录命令、退出码、耗时、日志、Git HEAD 与工作区指纹；代码变化后旧门禁结果自动失效。
-- `teamctl validate` 校验状态引用、角色文件、模板文件、Schema JSON 和工具占位符。
-- 集成测试在临时 Git 仓库中创建真实 worktree 并跑完整状态流转与重试上限。
-- 不直接推送 `main`；`github sync` 只推送任务分支并创建 PR。
+- `teamctl validate` 校验分支策略一致性（默认分支为集成 `dev`、长期分支/前缀/三段版本规则）、状态引用、角色文件、模板文件、Schema JSON 和工具占位符。
+- `teamctl task new` 基线解析优先本地分支、其次 `origin/<base>`；创建任务分支时使用 `--no-track`，不回退设置指向长期分支的上游；新任务拒绝 `--base main`；缺失基线、非法发布/热修分支或 worktree/初始化失败不会留下任务目录/分支/worktree 半成品。
+- 集成测试在临时 Git 仓库中创建真实 worktree 并覆盖分支策略、默认基线、PR 目标/非法流向、自动合并保护、旧 `main` 基线兼容与重试上限。
+- 不直接推送 `master`/`dev` 等长期分支；`github sync` 只推送任务分支并按分支类型创建目标为 `dev` 或 `master` 的 PR。

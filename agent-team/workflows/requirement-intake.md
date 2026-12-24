@@ -4,7 +4,7 @@
 
 ## 启动方式
 
-1. 在目标分支/工作区创建任务：
+1. 在目标分支/工作区创建任务（默认基于 `dev` 创建任务分支和 worktree；发布/热修分支规则见 `docs/branching.md`）：
    ```bash
    teamctl task new --type feature --title "需求标题"
    ```

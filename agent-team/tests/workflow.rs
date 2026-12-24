@@ -104,7 +104,7 @@ profiles:
     run_git(&repo, &["init"]);
     run_git(&repo, &["config", "user.email", "teamctl@example.com"]);
     run_git(&repo, &["config", "user.name", "teamctl test"]);
-    run_git(&repo, &["checkout", "-b", "main"]);
+    run_git(&repo, &["checkout", "-b", "dev"]);
     run_git(&repo, &["add", "-A"]);
     run_git(&repo, &["commit", "-m", "init"]);
 
@@ -113,10 +113,16 @@ profiles:
     let remote_arg = remote.to_string_lossy().into_owned();
     run_git(&temp_root, &["init", "--bare", &remote_arg]);
     run_git(&repo, &["remote", "add", "origin", &remote_arg]);
+    run_git(&repo, &["push", "origin", "dev"]);
     let fake_gh = temp_root.join("fake-gh.js");
+    let gh_log = temp_root.join("gh.log");
     fs::write(
         &fake_gh,
-        r#"const args = process.argv.slice(2);
+        r#"const fs = require('fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_GH_LOG) {
+  fs.appendFileSync(process.env.FAKE_GH_LOG, args.join(' ') + '\n');
+}
 if (args[0] === 'issue' && args[1] === 'create') {
   console.log('https://github.com/example/repo/issues/7');
 } else if (args[0] === 'issue' && args[1] === 'comment') {
@@ -131,9 +137,11 @@ if (args[0] === 'issue' && args[1] === 'create') {
     )
     .expect("write fake gh");
     let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_log_arg = gh_log.to_string_lossy().into_owned();
     let gh_env = [
         ("TEAMCTL_GH_BIN", "node"),
         ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+        ("FAKE_GH_LOG", gh_log_arg.as_str()),
     ];
 
     let validation = run_teamctl_ok(&repo, &["validate"]);
@@ -160,6 +168,11 @@ if (args[0] === 'issue' && args[1] === 'create') {
     let task_dir = worktree.join("docs/tasks/feature-test");
     assert!(task_dir.join("state.json").is_file());
     assert!(task_dir.join("brief.md").is_file());
+    let created_state: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(task_dir.join("state.json")).expect("read created state"),
+    )
+    .expect("parse created state");
+    assert_eq!(created_state["baseBranch"], "dev");
 
     // 模板占位内容未填写时不得进入 planned。
     let incomplete_brief = run_teamctl(&worktree, &["task", "advance", "feature-test"]);
@@ -269,6 +282,11 @@ if (args[0] === 'issue' && args[1] === 'create') {
         final_state["github"]["prUrl"],
         "https://github.com/example/repo/pull/9"
     );
+    let gh_calls = fs::read_to_string(&gh_log).expect("read gh log");
+    assert!(
+        gh_calls.contains("pr create --base dev --head feat/test"),
+        "gh calls: {gh_calls}"
+    );
 
     let _ = fs::remove_dir_all(&temp_root);
 }
@@ -281,7 +299,7 @@ fn pr_review_posts_inline_findings_and_assigns_issue_to_named_agent() {
     fs::create_dir_all(&repo).expect("create repo");
     copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
     run_git(&repo, &["init"]);
-    run_git(&repo, &["checkout", "-b", "main"]);
+    run_git(&repo, &["checkout", "-b", "dev"]);
 
     let fake_gh = temp_root.join("fake-gh.js");
     let gh_log = temp_root.join("gh.log");
@@ -298,7 +316,7 @@ if (args[0] === 'pr' && args[1] === 'view') {
     title: 'Test PR',
     body: 'PR body',
     headRefName: 'feat/test',
-    baseRefName: 'main',
+    baseRefName: 'dev',
     headRefOid: 'abc123',
     url: 'https://github.com/example/repo/pull/77',
     files: []
@@ -420,7 +438,7 @@ fn self_authored_pr_review_degrades_to_comment_event() {
     fs::create_dir_all(&repo).expect("create repo");
     copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
     run_git(&repo, &["init"]);
-    run_git(&repo, &["checkout", "-b", "main"]);
+    run_git(&repo, &["checkout", "-b", "dev"]);
 
     let fake_gh = temp_root.join("fake-gh.js");
     let gh_log = temp_root.join("gh.log");
@@ -440,7 +458,7 @@ if (args[0] === 'pr' && args[1] === 'view') {
     isDraft: false,
     mergeable: 'MERGEABLE',
     headRefName: 'feat/self',
-    baseRefName: 'main',
+    baseRefName: 'dev',
     headRefOid: 'self123',
     url: 'https://github.com/example/repo/pull/99',
     files: [],
@@ -534,7 +552,7 @@ fn second_review_uses_incremental_diff_and_previous_findings() {
     fs::create_dir_all(&repo).expect("create repo");
     copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
     run_git(&repo, &["init"]);
-    run_git(&repo, &["checkout", "-b", "main"]);
+    run_git(&repo, &["checkout", "-b", "dev"]);
 
     let fake_gh = temp_root.join("fake-gh.js");
     let gh_log = temp_root.join("gh.log");
@@ -559,7 +577,7 @@ if (args[0] === 'pr' && args[1] === 'view') {
     isDraft: false,
     mergeable: 'MERGEABLE',
     headRefName: 'feat/inc',
-    baseRefName: 'main',
+    baseRefName: 'dev',
     headRefOid: head,
     url: 'https://github.com/example/repo/pull/66',
     files: [],
@@ -733,7 +751,7 @@ fn self_review_rejection_retries_comment_when_account_probe_fails() {
     fs::create_dir_all(&repo).expect("create repo");
     copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
     run_git(&repo, &["init"]);
-    run_git(&repo, &["checkout", "-b", "main"]);
+    run_git(&repo, &["checkout", "-b", "dev"]);
 
     let fake_gh = temp_root.join("fake-gh.js");
     let gh_log = temp_root.join("gh.log");
@@ -753,7 +771,7 @@ if (args[0] === 'pr' && args[1] === 'view') {
     isDraft: false,
     mergeable: 'MERGEABLE',
     headRefName: 'feat/self',
-    baseRefName: 'main',
+    baseRefName: 'dev',
     headRefOid: 'self456',
     url: 'https://github.com/example/repo/pull/98',
     files: [],
@@ -858,7 +876,7 @@ fn review_tool_failure_preserves_previous_findings_and_progress() {
     fs::create_dir_all(&repo).expect("create repo");
     copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
     run_git(&repo, &["init"]);
-    run_git(&repo, &["checkout", "-b", "main"]);
+    run_git(&repo, &["checkout", "-b", "dev"]);
 
     let artifact_dir = repo.join("docs/tasks/pr-70-review");
     fs::create_dir_all(&artifact_dir).expect("create artifact dir");
@@ -888,7 +906,7 @@ if (args[0] === 'pr' && args[1] === 'view') {
     isDraft: false,
     mergeable: 'MERGEABLE',
     headRefName: 'feat/fail',
-    baseRefName: 'main',
+    baseRefName: 'dev',
     headRefOid: 'bbbb2222',
     url: 'https://github.com/example/repo/pull/70',
     files: [],
@@ -976,7 +994,7 @@ if (args[0] === 'pr' && args[1] === 'view') {
     isDraft: false,
     mergeable: 'MERGEABLE',
     headRefName: 'feat/auto',
-    baseRefName: 'main',
+    baseRefName: 'dev',
     headRefOid: head,
     url: 'https://github.com/example/repo/pull/89',
     files: []
@@ -1030,7 +1048,7 @@ if (prompt.includes('PR Review Session')) {
     run_git(&repo, &["init"]);
     run_git(&repo, &["config", "user.email", "teamctl@example.com"]);
     run_git(&repo, &["config", "user.name", "teamctl test"]);
-    run_git(&repo, &["checkout", "-b", "main"]);
+    run_git(&repo, &["checkout", "-b", "dev"]);
     run_git(&repo, &["add", "-A"]);
     run_git(&repo, &["commit", "-m", "init"]);
     run_git(&repo, &["branch", "feat/auto"]);
@@ -1068,6 +1086,122 @@ if (prompt.includes('PR Review Session')) {
 }
 
 #[test]
+fn pr_auto_refuses_merge_when_flow_changes_after_review() {
+    let temp_root =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("teamctl-flow-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    fs::create_dir_all(&repo).expect("create repo");
+    copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
+
+    let fake_gh = temp_root.join("fake-gh.js");
+    let gh_log = temp_root.join("gh.log");
+    let gh_counter = temp_root.join("gh-counter.txt");
+    fs::write(
+        &fake_gh,
+        r#"const fs = require('fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_GH_LOG) {
+  fs.appendFileSync(process.env.FAKE_GH_LOG, args.join(' ') + '\n');
+}
+if (args[0] === 'pr' && args[1] === 'view') {
+  const counterFile = process.env.FAKE_GH_COUNTER;
+  const count = (fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8').trim()) : 0) + 1;
+  fs.writeFileSync(counterFile, String(count));
+  const base = count >= 3 ? 'master' : 'dev';
+  console.log(JSON.stringify({
+    number: 90,
+    title: 'Flow Change PR',
+    body: '',
+    state: 'OPEN',
+    isDraft: false,
+    mergeable: 'MERGEABLE',
+    headRefName: 'feat/auto',
+    baseRefName: base,
+    headRefOid: 'deadbeef',
+    url: 'https://github.com/example/repo/pull/90',
+    files: []
+  }));
+} else if (args[0] === 'pr' && args[1] === 'diff') {
+  console.log('diff --git a/trade-app/src/fixed.txt b/trade-app/src/fixed.txt\n+ok');
+} else if (args[0] === 'pr' && args[1] === 'checks') {
+  console.log(JSON.stringify([{ name: 'test', state: 'SUCCESS', bucket: 'pass' }]));
+} else if (args[0] === 'pr' && args[1] === 'merge') {
+  console.log('Merged pull request #90');
+} else if (args[0] === 'api') {
+  console.log(JSON.stringify({ id: 1 }));
+} else {
+  console.error('unexpected gh args: ' + args.join(' '));
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake gh");
+
+    let fake_tool = temp_root.join("fake-tool.js");
+    fs::write(
+        &fake_tool,
+        r#"const fs = require('fs');
+const path = require('path');
+const prompt = process.argv[2] || '';
+if (prompt.includes('PR Review Session')) {
+  const dir = path.join(process.cwd(), 'docs', 'tasks', 'pr-90-review');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'review-findings.json'), JSON.stringify({
+    summary: '通过',
+    verdict: 'approve',
+    findings: []
+  }, null, 2));
+} else {
+  console.error('unexpected tool prompt');
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake tool");
+    fs::write(
+        repo.join("agent-team/config/tools/opencode.yaml"),
+        format!(
+            "name: opencode\nprogram: node\nargs:\n  - \"{}\"\n  - \"{{prompt}}\"\ntimeout_seconds: 60\n",
+            fake_tool.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .expect("write fake tool config");
+
+    run_git(&repo, &["init"]);
+    run_git(&repo, &["config", "user.email", "teamctl@example.com"]);
+    run_git(&repo, &["config", "user.name", "teamctl test"]);
+    run_git(&repo, &["checkout", "-b", "dev"]);
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+    run_git(&repo, &["branch", "feat/auto"]);
+    let worktree = temp_root.join("wt-auto");
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    run_git(&repo, &["worktree", "add", &worktree_arg, "feat/auto"]);
+
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_log_arg = gh_log.to_string_lossy().into_owned();
+    let gh_counter_arg = gh_counter.to_string_lossy().into_owned();
+    let envs = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+        ("FAKE_GH_LOG", gh_log_arg.as_str()),
+        ("FAKE_GH_COUNTER", gh_counter_arg.as_str()),
+    ];
+    let output = run_teamctl_env(
+        &repo,
+        &["pr", "auto", "--pr", "90", "--tool", "opencode"],
+        &envs,
+    );
+    assert!(!output.status.success(), "flow change must be rejected");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("只能合入集成分支"), "{stderr}");
+    let gh_calls = fs::read_to_string(&gh_log).expect("read gh log");
+    assert!(!gh_calls.contains("pr merge"), "{gh_calls}");
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
 fn pr_auto_fixes_in_place_reviews_and_merges_same_branch() {
     let temp_root =
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("teamctl-auto-{}", Uuid::new_v4()));
@@ -1093,7 +1227,7 @@ if (args[0] === 'pr' && args[1] === 'view') {
     isDraft: false,
     mergeable: 'MERGEABLE',
     headRefName: 'feat/auto',
-    baseRefName: 'main',
+    baseRefName: 'dev',
     headRefOid: 'deadbeef',
     url: 'https://github.com/example/repo/pull/88',
     files: []
@@ -1175,7 +1309,7 @@ if (prompt.includes('PR Review Session')) {
     run_git(&repo, &["init"]);
     run_git(&repo, &["config", "user.email", "teamctl@example.com"]);
     run_git(&repo, &["config", "user.name", "teamctl test"]);
-    run_git(&repo, &["checkout", "-b", "main"]);
+    run_git(&repo, &["checkout", "-b", "dev"]);
     run_git(&repo, &["add", "-A"]);
     run_git(&repo, &["commit", "-m", "init"]);
 
@@ -1225,6 +1359,783 @@ if (prompt.includes('PR Review Session')) {
         review_result["githubError"]
             .as_str()
             .is_some_and(|error| error.contains("Unprocessable Entity"))
+    );
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+fn init_repo_with_dev(repo: &Path) {
+    fs::create_dir_all(repo).expect("create temp repo");
+    copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
+    run_git(repo, &["init"]);
+    run_git(repo, &["config", "user.email", "teamctl@example.com"]);
+    run_git(repo, &["config", "user.name", "teamctl test"]);
+    run_git(repo, &["checkout", "-b", "dev"]);
+    run_git(repo, &["add", "-A"]);
+    run_git(repo, &["commit", "-m", "init"]);
+}
+
+fn write_fake_gh(path: &Path) {
+    fs::write(
+        path,
+        r#"const fs = require('fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_GH_LOG) {
+  fs.appendFileSync(process.env.FAKE_GH_LOG, args.join(' ') + '\n');
+}
+if (args[0] === 'issue' && args[1] === 'create') {
+  console.log('https://github.com/example/repo/issues/7');
+} else if (args[0] === 'issue' && args[1] === 'comment') {
+  process.exit(0);
+} else if (args[0] === 'pr' && args[1] === 'create') {
+  console.log('https://github.com/example/repo/pull/9');
+} else {
+  console.error('unexpected gh args: ' + args.join(' '));
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake gh");
+}
+
+fn write_task_state(
+    worktree: &Path,
+    id: &str,
+    branch: &str,
+    base_branch: &str,
+    phase: &str,
+) -> PathBuf {
+    let task_dir = worktree.join("docs/tasks").join(id);
+    fs::create_dir_all(&task_dir).expect("create task dir");
+    let state = serde_json::json!({
+        "taskId": id,
+        "type": "feature",
+        "title": "Test Task",
+        "phase": phase,
+        "branch": branch,
+        "worktree": worktree.to_string_lossy(),
+        "baseBranch": base_branch,
+        "baseCommit": "0000000000000000000000000000000000000000",
+        "createdAt": "2026-12-24T00:00:00Z",
+        "updatedAt": "2026-12-24T00:00:00Z",
+        "attempts": {},
+        "approvals": {},
+        "gates": {},
+        "github": {},
+        "history": []
+    });
+    fs::write(
+        task_dir.join("state.json"),
+        serde_json::to_string_pretty(&state).expect("serialize state"),
+    )
+    .expect("write state");
+    task_dir
+}
+
+fn git_ref_exists(repo: &Path, reference: &str) -> bool {
+    Command::new("git")
+        .args(["show-ref", "--verify", "--quiet", reference])
+        .current_dir(repo)
+        .status()
+        .expect("run git show-ref")
+        .success()
+}
+
+#[test]
+fn task_new_missing_baseline_leaves_no_partial_artifacts() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-missing-base-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    init_repo_with_dev(&repo);
+
+    let worktree = temp_root.join("wt").join("missing");
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    let output = run_teamctl(
+        &repo,
+        &[
+            "task",
+            "new",
+            "--type",
+            "feature",
+            "--title",
+            "Missing Base",
+            "--id",
+            "feature-missing",
+            "--base",
+            "missing",
+            "--worktree",
+            &worktree_arg,
+        ],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("基线分支不存在"), "{stderr}");
+    assert!(!worktree.exists());
+    assert!(!repo.join("docs/tasks/feature-missing").exists());
+    assert!(!git_ref_exists(&repo, "refs/heads/feat/missing"));
+
+    // 未显式指定 --base 时默认基线为 dev；dev 缺失时同样不得产生半成品。
+    let repo_without_dev = temp_root.join("repo-master-only");
+    fs::create_dir_all(&repo_without_dev).expect("create repo");
+    copy_dir(
+        &repo_root().join("agent-team"),
+        &repo_without_dev.join("agent-team"),
+    );
+    run_git(&repo_without_dev, &["init"]);
+    run_git(
+        &repo_without_dev,
+        &["config", "user.email", "teamctl@example.com"],
+    );
+    run_git(&repo_without_dev, &["config", "user.name", "teamctl test"]);
+    run_git(&repo_without_dev, &["checkout", "-b", "master"]);
+    run_git(&repo_without_dev, &["add", "-A"]);
+    run_git(&repo_without_dev, &["commit", "-m", "init"]);
+    let worktree2 = temp_root.join("wt").join("missing-default");
+    let worktree2_arg = worktree2.to_string_lossy().into_owned();
+    let output = run_teamctl(
+        &repo_without_dev,
+        &[
+            "task",
+            "new",
+            "--type",
+            "feature",
+            "--title",
+            "Missing Default Base",
+            "--id",
+            "feature-default-missing",
+            "--worktree",
+            &worktree2_arg,
+        ],
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("基线分支不存在: `dev`"), "{stderr}");
+    assert!(!worktree2.exists());
+    assert!(
+        !repo_without_dev
+            .join("docs/tasks/feature-default-missing")
+            .exists()
+    );
+    assert!(!git_ref_exists(
+        &repo_without_dev,
+        "refs/heads/feat/default-missing"
+    ));
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn task_new_rejects_legacy_main_and_invalid_release_hotfix_inputs_without_artifacts() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-invalid-new-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    init_repo_with_dev(&repo);
+    run_git(&repo, &["branch", "main"]);
+    run_git(&repo, &["branch", "master"]);
+
+    for (index, args, expected) in [
+        (
+            0,
+            vec![
+                "task",
+                "new",
+                "--type",
+                "feature",
+                "--title",
+                "Legacy Base",
+                "--id",
+                "feature-main-base",
+                "--base",
+                "main",
+            ],
+            "不能作为新任务基线",
+        ),
+        (
+            1,
+            vec![
+                "task",
+                "new",
+                "--type",
+                "release",
+                "--title",
+                "Bad Release Name",
+                "--id",
+                "release-bad-name",
+                "--branch",
+                "release/1.4",
+            ],
+            "x.y.z",
+        ),
+        (
+            2,
+            vec![
+                "task",
+                "new",
+                "--type",
+                "release",
+                "--title",
+                "Wrong Release Base",
+                "--id",
+                "release-wrong-base",
+                "--branch",
+                "release/1.4.0",
+                "--base",
+                "master",
+            ],
+            "基线必须为 `dev`",
+        ),
+        (
+            3,
+            vec![
+                "task",
+                "new",
+                "--type",
+                "hotfix",
+                "--title",
+                "Wrong Hotfix Base",
+                "--id",
+                "hotfix-wrong-base",
+                "--branch",
+                "hotfix/1.4.1",
+                "--base",
+                "dev",
+            ],
+            "基线必须为 `master`",
+        ),
+        (
+            4,
+            vec![
+                "task",
+                "new",
+                "--type",
+                "release",
+                "--title",
+                "Missing Branch",
+                "--id",
+                "release-missing-branch",
+            ],
+            "--branch",
+        ),
+        (
+            5,
+            vec![
+                "task",
+                "new",
+                "--type",
+                "hotfix",
+                "--title",
+                "Wrong Hotfix Prefix",
+                "--id",
+                "hotfix-wrong-prefix",
+                "--branch",
+                "release/1.4.0",
+            ],
+            "x.y.z",
+        ),
+        (
+            6,
+            vec![
+                "task",
+                "new",
+                "--type",
+                "feature",
+                "--title",
+                "Ordinary With Branch",
+                "--id",
+                "feature-with-branch",
+                "--branch",
+                "feat/custom",
+            ],
+            "仅 release/hotfix",
+        ),
+    ] {
+        let worktree = temp_root.join(format!("wt-{index}"));
+        let worktree_arg = worktree.to_string_lossy().into_owned();
+        let mut full_args = args.into_iter().map(str::to_owned).collect::<Vec<String>>();
+        full_args.extend(["--worktree".to_owned(), worktree_arg]);
+        let arg_refs = full_args.iter().map(String::as_str).collect::<Vec<_>>();
+        let output = run_teamctl(&repo, &arg_refs);
+        assert!(!output.status.success(), "case {index} must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected),
+            "case {index}: expected `{expected}`, got: {stderr}"
+        );
+        assert!(!worktree.exists(), "case {index} left worktree");
+    }
+    for branch in [
+        "feat/main-base",
+        "release/1.4",
+        "hotfix/1.4.1",
+        "feat/with-branch",
+    ] {
+        assert!(
+            !git_ref_exists(&repo, &format!("refs/heads/{branch}")),
+            "branch {branch} must not be created"
+        );
+    }
+    assert!(!repo.join("docs/tasks").exists());
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn task_new_rolls_back_worktree_and_branch_when_initialization_fails() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-init-fail-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    init_repo_with_dev(&repo);
+    fs::create_dir_all(repo.join("docs")).expect("create docs");
+    // 让任务目录初始化在 worktree 创建后失败，验证统一的失败回滚路径。
+    fs::write(repo.join("docs/tasks"), "not a directory").expect("write blocking file");
+    run_git(&repo, &["add", "docs/tasks"]);
+    run_git(&repo, &["commit", "-m", "add blocking file"]);
+
+    let worktree = temp_root.join("wt-init-fail");
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    let output = run_teamctl(
+        &repo,
+        &[
+            "task",
+            "new",
+            "--type",
+            "feature",
+            "--title",
+            "Init Failure",
+            "--id",
+            "feature-init-fail",
+            "--worktree",
+            &worktree_arg,
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(!worktree.exists(), "worktree must be rolled back");
+    assert!(!git_ref_exists(&repo, "refs/heads/feat/init-fail"));
+    let worktree_list = run_git_output(&repo, &["worktree", "list", "--porcelain"]);
+    assert!(
+        !worktree_list.contains(&worktree_arg),
+        "worktree registration must be rolled back: {worktree_list}"
+    );
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn task_new_origin_dev_fallback_does_not_track_base_branch() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-origin-base-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    init_repo_with_dev(&repo);
+    let origin_dev_head = {
+        let output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .expect("run git rev-parse");
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+
+    let remote = temp_root.join("remote.git");
+    let remote_arg = remote.to_string_lossy().into_owned();
+    run_git(&temp_root, &["init", "--bare", &remote_arg]);
+    run_git(&repo, &["remote", "add", "origin", &remote_arg]);
+    run_git(&repo, &["push", "origin", "dev"]);
+    run_git(&repo, &["checkout", "--detach"]);
+    run_git(&repo, &["branch", "-D", "dev"]);
+    assert!(!git_ref_exists(&repo, "refs/heads/dev"));
+    assert!(git_ref_exists(&repo, "refs/remotes/origin/dev"));
+
+    let worktree = temp_root.join("wt").join("origin-fallback");
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    run_teamctl_ok(
+        &repo,
+        &[
+            "task",
+            "new",
+            "--type",
+            "feature",
+            "--title",
+            "Origin Dev Fallback",
+            "--id",
+            "feature-origin-fallback",
+            "--worktree",
+            &worktree_arg,
+        ],
+    );
+    assert!(git_ref_exists(&repo, "refs/heads/feat/origin-fallback"));
+    let head = {
+        let output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&worktree)
+            .output()
+            .expect("run git rev-parse");
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    assert_eq!(head, origin_dev_head);
+    for key in [
+        "branch.feat/origin-fallback.remote",
+        "branch.feat/origin-fallback.merge",
+    ] {
+        let output = Command::new("git")
+            .args(["config", "--get", key])
+            .current_dir(&repo)
+            .output()
+            .expect("run git config");
+        assert!(
+            !output.status.success() || String::from_utf8_lossy(&output.stdout).trim().is_empty(),
+            "{key} must not be set: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    let state: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(worktree.join("docs/tasks/feature-origin-fallback/state.json"))
+            .expect("read created state"),
+    )
+    .expect("parse created state");
+    assert_eq!(state["baseBranch"], "dev");
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn release_and_hotfix_prs_target_master() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-release-pr-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    init_repo_with_dev(&repo);
+    run_git(&repo, &["branch", "master"]);
+
+    let remote = temp_root.join("remote.git");
+    let remote_arg = remote.to_string_lossy().into_owned();
+    run_git(&temp_root, &["init", "--bare", &remote_arg]);
+    run_git(&repo, &["remote", "add", "origin", &remote_arg]);
+    run_git(&repo, &["push", "origin", "master"]);
+    let remote_for_show = remote.clone();
+
+    let fake_gh = temp_root.join("fake-gh.js");
+    let gh_log = temp_root.join("gh.log");
+    write_fake_gh(&fake_gh);
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_log_arg = gh_log.to_string_lossy().into_owned();
+    let envs = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+        ("FAKE_GH_LOG", gh_log_arg.as_str()),
+    ];
+
+    for (task_type, branch, id, slug, expected_base) in [
+        (
+            "release",
+            "release/1.4.0",
+            "release-task",
+            "release-wt",
+            "dev",
+        ),
+        (
+            "hotfix",
+            "hotfix/1.4.1",
+            "hotfix-task",
+            "hotfix-wt",
+            "master",
+        ),
+    ] {
+        let worktree = temp_root.join(slug);
+        let worktree_arg = worktree.to_string_lossy().into_owned();
+        let created = run_teamctl_ok(
+            &repo,
+            &[
+                "task",
+                "new",
+                "--type",
+                task_type,
+                "--title",
+                "Test Release Task",
+                "--id",
+                id,
+                "--branch",
+                branch,
+                "--worktree",
+                &worktree_arg,
+            ],
+        );
+        assert!(created.contains(branch), "{created}");
+        let state: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(worktree.join("docs/tasks").join(id).join("state.json"))
+                .expect("read created state"),
+        )
+        .expect("parse created state");
+        assert_eq!(state["branch"], branch);
+        assert_eq!(state["baseBranch"], expected_base);
+        let output = run_teamctl_ok_env(&worktree, &["github", "sync", id, "--pr"], &envs);
+        assert!(output.contains("PR 已创建"), "{output}");
+    }
+
+    let gh_calls = fs::read_to_string(&gh_log).expect("read gh log");
+    assert!(
+        gh_calls.contains("pr create --base master --head release/1.4.0"),
+        "gh calls: {gh_calls}"
+    );
+    assert!(
+        gh_calls.contains("pr create --base master --head hotfix/1.4.1"),
+        "gh calls: {gh_calls}"
+    );
+    assert!(!gh_calls.contains("pr create --base dev"), "{gh_calls}");
+    assert!(git_ref_exists(&remote_for_show, "refs/heads/release/1.4.0"));
+    assert!(git_ref_exists(&remote_for_show, "refs/heads/hotfix/1.4.1"));
+    assert!(git_ref_exists(&remote_for_show, "refs/heads/master"));
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn github_sync_rejects_protected_or_invalid_source_branches_before_push() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-protected-pr-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    init_repo_with_dev(&repo);
+    run_git(&repo, &["branch", "master"]);
+    let remote = temp_root.join("remote.git");
+    let remote_arg = remote.to_string_lossy().into_owned();
+    run_git(&temp_root, &["init", "--bare", &remote_arg]);
+    run_git(&repo, &["remote", "add", "origin", &remote_arg]);
+    let remote_for_show = remote.clone();
+
+    let fake_gh = temp_root.join("fake-gh.js");
+    let gh_log = temp_root.join("gh.log");
+    write_fake_gh(&fake_gh);
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_log_arg = gh_log.to_string_lossy().into_owned();
+    let envs = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+        ("FAKE_GH_LOG", gh_log_arg.as_str()),
+    ];
+
+    for (id, branch, expected) in [
+        ("protected-dev", "dev", "默认分支 `dev` 不得为自身创建 PR"),
+        (
+            "protected-master",
+            "master",
+            "生产分支 `master` 不得作为任务 PR 源分支",
+        ),
+        ("protected-main", "main", "迁移前旧分支"),
+        ("invalid-release", "release/1.4", "x.y.z"),
+        ("invalid-hotfix", "hotfix/1.4.0.1", "x.y.z"),
+        ("unknown-prefix", "unknown/x", "未知或非法分支命名"),
+    ] {
+        write_task_state(&repo, id, branch, "dev", "ready_for_release");
+        let output = run_teamctl_env(&repo, &["github", "sync", id, "--pr"], &envs);
+        assert!(!output.status.success(), "{branch} should be rejected");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{branch}: {stderr}");
+    }
+    let gh_calls = fs::read_to_string(&gh_log).unwrap_or_default();
+    assert!(!gh_calls.contains("pr create"), "{gh_calls}");
+    assert!(!gh_calls.contains("issue create"), "{gh_calls}");
+    let remote_refs = Command::new("git")
+        .args(["show-ref"])
+        .current_dir(&remote_for_show)
+        .output()
+        .expect("show refs");
+    assert!(
+        remote_refs.stdout.is_empty(),
+        "no branch should be pushed: {}",
+        String::from_utf8_lossy(&remote_refs.stdout)
+    );
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn github_sync_requires_pr_target_branch_to_exist() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-target-missing-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    init_repo_with_dev(&repo);
+    let remote = temp_root.join("remote.git");
+    let remote_arg = remote.to_string_lossy().into_owned();
+    run_git(&temp_root, &["init", "--bare", &remote_arg]);
+    run_git(&repo, &["remote", "add", "origin", &remote_arg]);
+    run_git(&repo, &["push", "origin", "dev"]);
+    // 仅本地存在 master 也会被拒绝：PR base 必须存在于远端 origin。
+    run_git(&repo, &["branch", "master"]);
+    assert!(git_ref_exists(&repo, "refs/heads/master"));
+
+    let worktree = temp_root.join("release-wt");
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    run_git(&repo, &["branch", "release/2.0.0"]);
+    run_git(&repo, &["worktree", "add", &worktree_arg, "release/2.0.0"]);
+    write_task_state(
+        &worktree,
+        "release-missing-target",
+        "release/2.0.0",
+        "dev",
+        "ready_for_release",
+    );
+
+    let fake_gh = temp_root.join("fake-gh.js");
+    let gh_log = temp_root.join("gh.log");
+    write_fake_gh(&fake_gh);
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_log_arg = gh_log.to_string_lossy().into_owned();
+    let envs = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+        ("FAKE_GH_LOG", gh_log_arg.as_str()),
+    ];
+    let output = run_teamctl_env(
+        &worktree,
+        &["github", "sync", "release-missing-target", "--pr"],
+        &envs,
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("目标分支不存在: `master`"), "{stderr}");
+    assert!(!gh_log.exists());
+    assert!(!git_ref_exists(&remote, "refs/heads/master"));
+    assert!(!git_ref_exists(&remote, "refs/heads/release/2.0.0"));
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn pr_auto_skips_production_flows_and_rejects_invalid_flows() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-auto-flow-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    init_repo_with_dev(&repo);
+
+    let fake_gh = temp_root.join("fake-gh.js");
+    let gh_log = temp_root.join("gh.log");
+    fs::write(
+        &fake_gh,
+        r#"const fs = require('fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_GH_LOG) {
+  fs.appendFileSync(process.env.FAKE_GH_LOG, args.join(' ') + '\n');
+}
+if (args[0] === 'pr' && args[1] === 'view') {
+  const scenarios = {
+    '501': { head: 'release/1.4.0', base: 'master' },
+    '502': { head: 'master', base: 'dev' },
+    '503': { head: 'feat/x', base: 'master' },
+    '504': { head: 'release/1.4.0', base: 'dev' },
+    '505': { head: 'feat/x', base: 'master', isDraft: true },
+    '506': { head: 'feat/x', base: 'master', mergeable: 'CONFLICTING' },
+    '507': { head: 'feat/x', base: 'dev', isDraft: true },
+    '508': { head: 'backmerge/master-into-dev', base: 'dev' }
+  };
+  const scenario = scenarios[args[2]] || { head: 'feat/x', base: 'dev' };
+  console.log(JSON.stringify({
+    number: Number(args[2]),
+    title: 'Flow PR',
+    body: '',
+    state: 'OPEN',
+    isDraft: scenario.isDraft || false,
+    mergeable: scenario.mergeable || 'MERGEABLE',
+    headRefName: scenario.head,
+    baseRefName: scenario.base,
+    headRefOid: 'abc123',
+    url: 'https://github.com/example/repo/pull/' + args[2],
+    files: []
+  }));
+} else if (args[0] === 'pr' && args[1] === 'merge') {
+  console.log('Merged pull request');
+} else {
+  console.error('unexpected gh args: ' + args.join(' '));
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake gh");
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_log_arg = gh_log.to_string_lossy().into_owned();
+    let envs = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+        ("FAKE_GH_LOG", gh_log_arg.as_str()),
+    ];
+
+    for pr in ["501", "502", "507", "508"] {
+        let output = run_teamctl_ok_env(
+            &repo,
+            &["pr", "auto", "--pr", pr, "--tool", "opencode"],
+            &envs,
+        );
+        assert!(output.contains("status=skipped"), "PR {pr}: {output}");
+        assert!(output.contains("rounds=0"), "PR {pr}: {output}");
+    }
+    for (pr, expected) in [
+        ("503", "只能合入集成分支"),
+        ("504", "只能合入生产分支"),
+        ("505", "只能合入集成分支"),
+        ("506", "只能合入集成分支"),
+    ] {
+        let invalid = run_teamctl_env(
+            &repo,
+            &["pr", "auto", "--pr", pr, "--tool", "opencode"],
+            &envs,
+        );
+        assert!(!invalid.status.success(), "PR {pr} should be rejected");
+        let stderr = String::from_utf8_lossy(&invalid.stderr);
+        assert!(stderr.contains(expected), "PR {pr}: {stderr}");
+    }
+
+    let gh_calls = fs::read_to_string(&gh_log).expect("read gh log");
+    assert!(!gh_calls.contains("pr merge"), "{gh_calls}");
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn legacy_main_base_task_remains_readable_advanceable_and_targets_dev() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-legacy-main-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    init_repo_with_dev(&repo);
+    let remote = temp_root.join("remote.git");
+    let remote_arg = remote.to_string_lossy().into_owned();
+    run_git(&temp_root, &["init", "--bare", &remote_arg]);
+    run_git(&repo, &["remote", "add", "origin", &remote_arg]);
+    run_git(&repo, &["push", "origin", "dev"]);
+    run_git(&repo, &["branch", "feat/legacy"]);
+    let worktree = temp_root.join("legacy-wt");
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    run_git(&repo, &["worktree", "add", &worktree_arg, "feat/legacy"]);
+    write_task_state(
+        &worktree,
+        "legacy-task",
+        "feat/legacy",
+        "main",
+        "implementing",
+    );
+
+    let status = run_teamctl_ok(&worktree, &["task", "status", "legacy-task", "--json"]);
+    let state: serde_json::Value = serde_json::from_str(&status).expect("state json");
+    assert_eq!(state["baseBranch"], "main");
+
+    let advanced = run_teamctl_ok(&worktree, &["task", "advance", "legacy-task"]);
+    assert!(advanced.contains("qa"), "{advanced}");
+
+    let fake_gh = temp_root.join("fake-gh.js");
+    let gh_log = temp_root.join("gh.log");
+    write_fake_gh(&fake_gh);
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_log_arg = gh_log.to_string_lossy().into_owned();
+    let envs = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+        ("FAKE_GH_LOG", gh_log_arg.as_str()),
+    ];
+    let synced = run_teamctl_ok_env(&worktree, &["github", "sync", "legacy-task", "--pr"], &envs);
+    assert!(synced.contains("PR 已创建"), "{synced}");
+    let gh_calls = fs::read_to_string(&gh_log).expect("read gh log");
+    assert!(
+        gh_calls.contains("pr create --base dev --head feat/legacy"),
+        "{gh_calls}"
     );
 
     let _ = fs::remove_dir_all(&temp_root);

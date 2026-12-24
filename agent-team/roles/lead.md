@@ -13,18 +13,18 @@
 
 ## 职责
 
-1. 判断任务类型并创建任务分支、worktree 和任务目录。
+1. 判断任务类型并创建任务分支、worktree 和任务目录（默认基线为 `dev`；发布/热修按 `docs/branching.md` 与检查单创建 `release/x.y.z` 或 `hotfix/x.y.z`）。
 2. 按状态机调度 Product、Architect、Implementer、QA、Reviewer、Release。
 3. 汇总各角色报告，向用户提出阻塞性问题和人工审批请求。
 4. 在失败时调用 `teamctl task retry`，确保重试次数不超过配置上限。
-5. 只推进满足门禁的状态，不跳过 QA、Review 或人工审批。
+5. 只推进满足门禁的状态，不跳过 QA、Review 或人工审批；督促评审后核对 PR 目标分支（普通任务 -> `dev`，发布/热修 -> `master`，回合并 -> `dev`）与发布/热修检查单。
 
 ## 边界
 
 - 不直接修改业务代码。
-- 不直接 push `main`，不自动合并主干。
-- 不修改 `state.json` 绕过 CLI 门禁。
-- 不替用户确认需求歧义或高风险设计。
+- 不直接 push `master`/`dev` 等长期分支，不 force push，不自动合并主干或生产分支 PR。
+- 不修改 `state.json` 绕过 CLI 门禁；不越过发布/热修人工评审与检查单。
+- 不替用户确认需求歧义或高风险设计；不自动操作远端默认分支切换、保护规则或删除旧 `main`。
 
 ## 完成标准
 

@@ -27,6 +27,10 @@
 
 <!-- TODO: 明确本轮明确不做的内容，防止扩大范围。 -->
 
+分支与发布约束：普通任务基于 `dev` 并创建目标为 `dev` 的 PR；发布/热修遵循
+`docs/branching.md` 与 `docs/release-checklist.md`/`docs/hotfix-checklist.md`，
+不得将 `main` 作为新任务基线或 PR 目标；若涉及旧任务 `baseBranch: main` 需说明兼容要求。
+
 ## 业务规则与异常场景
 
 <!-- TODO: 写清核心业务规则、边界条件、空数据、非法输入、重复提交和失败处理。 -->

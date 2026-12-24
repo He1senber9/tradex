@@ -14,6 +14,31 @@ test("plugin copies stay in sync with shared protocol", () => {
   assert.match(output, /in sync/);
 });
 
+test("shared protocol documents master/dev branch model and protected pushes", () => {
+  const shared = readFileSync(resolve(root, "shared/team-intake.md"), "utf8");
+  for (const fragment of [
+    "`master`",
+    "`dev`",
+    "release/x.y.z",
+    "hotfix/x.y.z",
+    "不推送 `master`/`dev`",
+    "不 force push",
+    "baseBranch: main",
+    "docs/branching.md",
+    "docs/release-checklist.md",
+    "docs/hotfix-checklist.md",
+    "docs/branch-migration-checklist.md",
+  ]) {
+    assert.ok(shared.includes(fragment), `shared protocol missing: ${fragment}`);
+  }
+  assert.equal(shared.includes("不在 `main` 直接开发"), false);
+  assert.equal(shared.includes("不推送 `main`"), false);
+
+  const teamYaml = readFileSync(resolve(root, "../config/team.yaml"), "utf8");
+  assert.match(teamYaml, /^default_branch: dev$/m);
+  assert.match(teamYaml, /^\s+production: master$/m);
+});
+
 test("codex, claude-code and pi manifests are valid and reference expected resources", () => {
   const codexPlugin = JSON.parse(
     readFileSync(resolve(root, "codex/plugins/agents-team/.codex-plugin/plugin.json"), "utf8"),

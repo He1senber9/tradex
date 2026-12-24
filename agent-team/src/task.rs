@@ -2,13 +2,14 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
+    fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
 
 use crate::{
+    branch,
     config::{ConfigBundle, TEAM_DIR},
     gates, git,
     state::{
@@ -19,12 +20,14 @@ use crate::{
 
 /// 创建新任务的参数。
 pub struct CreateTaskOptions<'a> {
-    /// 任务类型，对应 branch_prefixes 的键。
+    /// 任务类型，对应 branch_prefixes 的键，或保留类型 `release`/`hotfix`。
     pub task_type: &'a str,
     /// 任务标题。
     pub title: &'a str,
     /// 可选显式任务 ID；未提供时由类型和标题生成。
     pub id: Option<&'a str>,
+    /// 可选显式分支：仅发布/热修任务使用，格式 `release/x.y.z` 或 `hotfix/x.y.z`。
+    pub branch: Option<&'a str>,
     /// 可选基线分支。
     pub base: Option<&'a str>,
     /// 可选 worktree 路径覆盖。
@@ -41,7 +44,8 @@ pub fn create_task(
     if title.is_empty() {
         bail!("任务标题不能为空");
     }
-    let prefix = config.branch_prefix(options.task_type)?;
+    // 串行化任务创建，避免预检与写入之间的并发分支/worktree 竞态。
+    let _create_lock = acquire_create_lock(repo_root)?;
     let task_id = match options.id {
         Some(id) => {
             validate_task_id(id)?;
@@ -53,23 +57,73 @@ pub fn create_task(
     if repo_root.join("docs").join("tasks").join(&task_id).exists() {
         bail!("任务目录已存在: docs/tasks/{task_id}");
     }
+    let is_release = options.task_type == "release";
+    let is_hotfix = options.task_type == "hotfix";
+    let (branch, base_branch) = if is_release || is_hotfix {
+        let prefix = if is_release {
+            &config.team.branch_policy.release_prefix
+        } else {
+            &config.team.branch_policy.hotfix_prefix
+        };
+        let branch = options
+            .branch
+            .with_context(|| {
+                format!(
+                    "{} 任务必须通过 --branch 指定 `{prefix}x.y.z` 分支",
+                    options.task_type
+                )
+            })?
+            .trim();
+        branch::parse_version_branch(branch, prefix)?;
+        let required_base = if is_release {
+            &config.team.branch_policy.integration
+        } else {
+            &config.team.branch_policy.production
+        };
+        if let Some(base) = options.base
+            && base != required_base
+        {
+            bail!(
+                "{} 任务基线必须为 `{required_base}`，当前: `{base}`",
+                options.task_type
+            );
+        }
+        (branch.to_owned(), required_base.clone())
+    } else {
+        if options.branch.is_some() {
+            bail!("仅 release/hotfix 任务支持 --branch；普通任务分支由 --type 前缀与标题生成");
+        }
+        let prefix = config.branch_prefix(options.task_type)?;
+        let type_prefix = format!("{}-", options.task_type);
+        let slug = task_id
+            .strip_prefix(&type_prefix)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(&task_id)
+            .to_owned();
+        let branch = format!("{prefix}{slug}");
+        let base_branch = options
+            .base
+            .unwrap_or(&config.team.default_branch)
+            .to_owned();
+        if base_branch == "main" {
+            bail!(
+                "`main` 为迁移前旧分支，不能作为新任务基线；请使用 `{}`",
+                config.team.default_branch
+            );
+        }
+        (branch, base_branch)
+    };
+    // 所有预检必须在任何目录/分支/worktree 写入之前完成。
+    let start_point = git::resolve_branch_start_point(repo_root, &base_branch)?;
+    if git::branch_exists(repo_root, &branch)? {
+        bail!("分支已存在: {branch}");
+    }
     let type_prefix = format!("{}-", options.task_type);
     let slug = task_id
         .strip_prefix(&type_prefix)
         .filter(|value| !value.is_empty())
         .unwrap_or(&task_id)
         .to_owned();
-    let branch = format!("{prefix}{slug}");
-    let base_branch = options
-        .base
-        .unwrap_or(&config.team.default_branch)
-        .to_owned();
-    if !git::branch_exists(repo_root, &base_branch)? {
-        bail!("基线分支不存在: {base_branch}");
-    }
-    if git::branch_exists(repo_root, &branch)? {
-        bail!("分支已存在: {branch}");
-    }
     let worktree_path: PathBuf = match options.worktree {
         Some(path) if path.is_absolute() => path.to_path_buf(),
         Some(path) => repo_root.join(path),
@@ -83,75 +137,109 @@ pub fn create_task(
             .with_context(|| format!("创建 worktree 父目录失败: {}", parent.display()))?;
     }
     let worktree_str = worktree_path.to_string_lossy().into_owned();
-    git::run_git(
+    if let Err(error) = git::run_git(
         repo_root,
         &[
             "worktree",
             "add",
+            "--no-track",
             "-b",
             &branch,
             &worktree_str,
-            &base_branch,
+            &start_point,
         ],
-    )
-    .with_context(|| format!("创建任务 worktree 失败: {worktree_path:?}"))?;
+    ) {
+        cleanup_created_worktree(repo_root, &worktree_path, &branch);
+        return Err(error).with_context(|| format!("创建任务 worktree 失败: {worktree_path:?}"));
+    }
 
-    let base_commit = git::current_head(&worktree_path)?;
-    let store = TaskStore::new(&worktree_path, &task_id)?;
-    fs::create_dir_all(store.task_dir.join("logs"))?;
-    fs::create_dir_all(store.task_dir.join("handoffs"))?;
-    ensure_events_file(&store)?;
+    let setup = (|| -> Result<(TaskState, TaskStore)> {
+        let base_commit = git::current_head(&worktree_path)?;
+        let store = TaskStore::new(&worktree_path, &task_id)?;
+        fs::create_dir_all(store.task_dir.join("logs"))?;
+        fs::create_dir_all(store.task_dir.join("handoffs"))?;
+        ensure_events_file(&store)?;
 
-    let now = now_string();
-    let initial_state = config.initial_state()?;
-    let state = TaskState {
-        task_id: task_id.clone(),
-        task_type: options.task_type.to_owned(),
-        title: title.to_owned(),
-        phase: "intake".to_owned(),
-        branch: branch.clone(),
-        worktree: worktree_str.clone(),
-        base_branch: base_branch.clone(),
-        base_commit,
-        created_at: now.clone(),
-        updated_at: now.clone(),
-        attempts: BTreeMap::new(),
-        approvals: BTreeMap::new(),
-        gates: BTreeMap::new(),
-        github: Default::default(),
-        history: vec![HistoryEvent {
-            at: now,
-            from: "new".to_owned(),
-            to: "intake".to_owned(),
-            actor: "teamctl".to_owned(),
-            reason: Some(format!("创建任务，初始负责人: {}", initial_state.owner)),
-        }],
-    };
+        let now = now_string();
+        let initial_state = config.initial_state()?;
+        let state = TaskState {
+            task_id: task_id.clone(),
+            task_type: options.task_type.to_owned(),
+            title: title.to_owned(),
+            phase: "intake".to_owned(),
+            branch: branch.clone(),
+            worktree: worktree_str.clone(),
+            base_branch: base_branch.clone(),
+            base_commit,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            attempts: BTreeMap::new(),
+            approvals: BTreeMap::new(),
+            gates: BTreeMap::new(),
+            github: Default::default(),
+            history: vec![HistoryEvent {
+                at: now,
+                from: "new".to_owned(),
+                to: "intake".to_owned(),
+                actor: "teamctl".to_owned(),
+                reason: Some(format!("创建任务，初始负责人: {}", initial_state.owner)),
+            }],
+        };
 
-    let template_path = repo_root.join(TEAM_DIR).join("templates").join("brief.md");
-    let template = fs::read_to_string(&template_path)
-        .with_context(|| format!("读取任务模板失败: {}", template_path.display()))?;
-    let brief = template
-        .replace("{{TITLE}}", title)
-        .replace("{{TASK_ID}}", &task_id)
-        .replace("{{TASK_TYPE}}", options.task_type)
-        .replace("{{BRANCH}}", &branch)
-        .replace("{{CREATED_AT}}", &state.created_at);
-    fs::write(store.task_dir.join("brief.md"), brief)
-        .with_context(|| format!("写入任务说明失败: {}", store.task_dir.display()))?;
-    store.save(&state)?;
-    store.append_event(&store.state_event(
-        "task_created",
-        "teamctl",
-        serde_json::json!({
-            "type": options.task_type,
-            "title": title,
-            "branch": branch,
-            "worktree": worktree_str,
-            "baseBranch": base_branch,
-        }),
-    ))?;
-    Ok((state, store))
+        let template_path = repo_root.join(TEAM_DIR).join("templates").join("brief.md");
+        let template = fs::read_to_string(&template_path)
+            .with_context(|| format!("读取任务模板失败: {}", template_path.display()))?;
+        let brief = template
+            .replace("{{TITLE}}", title)
+            .replace("{{TASK_ID}}", &task_id)
+            .replace("{{TASK_TYPE}}", options.task_type)
+            .replace("{{BRANCH}}", &branch)
+            .replace("{{CREATED_AT}}", &state.created_at);
+        fs::write(store.task_dir.join("brief.md"), brief)
+            .with_context(|| format!("写入任务说明失败: {}", store.task_dir.display()))?;
+        store.save(&state)?;
+        store.append_event(&store.state_event(
+            "task_created",
+            "teamctl",
+            serde_json::json!({
+                "type": options.task_type,
+                "title": title,
+                "branch": branch,
+                "worktree": worktree_str,
+                "baseBranch": base_branch,
+            }),
+        ))?;
+        Ok((state, store))
+    })();
+    match setup {
+        Ok(result) => Ok(result),
+        Err(error) => {
+            cleanup_created_worktree(repo_root, &worktree_path, &branch);
+            Err(error)
+        }
+    }
+}
+
+fn acquire_create_lock(repo_root: &Path) -> Result<File> {
+    let lock_path = git::common_git_dir(repo_root)?.join("teamctl-task-create.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("打开任务创建锁失败: {}", lock_path.display()))?;
+    file.lock()
+        .with_context(|| format!("获取任务创建锁失败: {}", lock_path.display()))?;
+    Ok(file)
+}
+
+/// 尽力清理本次任务创建产生的 worktree、分支与目录，不覆盖原始错误。
+fn cleanup_created_worktree(repo_root: &Path, worktree_path: &Path, branch: &str) {
+    let worktree_str = worktree_path.to_string_lossy().into_owned();
+    let _ = git::run_git(repo_root, &["worktree", "remove", "--force", &worktree_str]);
+    let _ = git::run_git(repo_root, &["branch", "-D", branch]);
+    let _ = fs::remove_dir_all(worktree_path);
 }
 
 /// 校验当前状态要求并推进到下一状态。

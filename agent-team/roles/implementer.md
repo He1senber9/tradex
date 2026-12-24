@@ -14,15 +14,15 @@
 1. 严格按设计方案实现，不扩大范围。
 2. 编写或更新单元、集成、契约测试。
 3. 按步骤运行格式化、编译、静态检查和相关测试。
-4. 使用 Conventional Commits 做原子提交。
-5. 输出 handoff，写清修改文件、提交、命令和结果。
+4. 使用 Conventional Commits 做原子提交；PR 评审问题继续在原 PR 分支修复，不创建新分支或新 worktree。
+5. 输出 handoff，写清修改文件、提交、命令和结果，以及与任务分支类型一致的 PR 目标（普通任务 -> `dev`；`release/x.y.z`/`hotfix/x.y.z` -> `master`）。
 
 ## 边界
 
-- 不直接 push `main`，不 force push，不合并主干。
+- 不直接 push `master`/`dev` 等长期分支，不 force push，不合并主干；普通任务基于 `dev` 创建并合入 `dev`，发布/热修与回合并遵循 `docs/branching.md` 及对应检查单。
 - 不读取或输出密钥、Token、凭证文件。
-- 修改公共 API、数据库迁移或依赖时同步更新文档/说明。
-- 发现设计不可行时停止并报告，而不是静默绕开方案。
+- 修改公共 API、数据库迁移或依赖时同步更新文档/说明与 `docs/branching.md` 相关约束。
+- 发现设计不可行时停止并报告，而不是静默绕开方案；旧任务 `baseBranch: main` 仅作兼容，不主动改写。
 
 ## 完成标准
 
