@@ -30,11 +30,13 @@ use crate::gateway::MarketGateway;
 use crate::ui::PanelStatus;
 use crate::ui::table::{PaginationState, paginated_table, pagination_controls};
 use chart::{
-    CandlePalette, CandlePlot, ChartDataState, ChartDerivedData, ChartHeaderModel, ChartLayout,
-    ChartMappingMode, DATA_ROW_HEIGHT, HEADER_HEIGHT, HEADER_TOP_ROW_HEIGHT, HeaderField,
-    HeaderTone, MACD_DEA_COLOR, MACD_DIF_COLOR, RSI_COLOR, SECTION_TITLE_HEIGHT,
-    STATUS_SLOT_HEIGHT, chart_data_state, format_volume_decimal, kline_price, paint_candles,
-    paint_intraday, paint_intraday_volume, paint_macd, paint_rsi, paint_time_axis, paint_volume,
+    CHART_CARD_BORDER, CHART_CARD_GAP, CHART_CARD_PADDING, CandlePalette, CandlePlot,
+    ChartDataState, ChartDerivedData, ChartHeaderModel, ChartMappingMode, DATA_ROW_HEIGHT,
+    HEADER_HEIGHT, HEADER_TOP_ROW_HEIGHT, HeaderField, HeaderTone, MACD_DEA_COLOR, MACD_DIF_COLOR,
+    MARKET_WORKSPACE_HEIGHT, RSI_COLOR, SECTION_TITLE_HEIGHT, STATUS_SLOT_HEIGHT,
+    chart_body_height, chart_data_state, chart_layout, format_display_volume, kline_price,
+    paint_candles, paint_intraday, paint_intraday_volume, paint_macd, paint_rsi, paint_time_axis,
+    paint_volume,
 };
 use table::MarketRows;
 
@@ -635,11 +637,19 @@ impl MarketPanel {
         let series = state.and_then(|state| state.series.as_ref());
         let state_error = state.and_then(|state| state.error.as_deref());
         let data_state = chart_data_state(series, state_error);
-        let header_model = series.and_then(|series| {
-            ChartHeaderModel::from_items(
+        let ready = series
+            .filter(|series| !series.items.is_empty())
+            .map(|series| {
+                let items = Rc::new(series.items.clone());
+                let derived = Rc::new(ChartDerivedData::from_items_for_view(&items, is_intraday));
+                (items, derived)
+            });
+        let header_model = ready.as_ref().and_then(|(items, derived)| {
+            ChartHeaderModel::from_items_with_points(
                 is_intraday,
                 active_interval,
-                &series.items,
+                items,
+                &derived.intraday,
                 self.hovered_kline,
             )
         });
@@ -688,13 +698,17 @@ impl MarketPanel {
             .child(data_row)
             .child(status_slot);
 
-        let body: AnyElement = match (data_state, series) {
-            (ChartDataState::Ready | ChartDataState::ReadyWithStaleError(_), Some(series)) => {
-                let items = Rc::new(series.items.clone());
-                let derived = Rc::new(ChartDerivedData::from_items(&items));
+        let layout = chart_body_height(MARKET_WORKSPACE_HEIGHT).and_then(chart_layout);
+        let body: AnyElement = match (data_state, series, ready, layout) {
+            (
+                ChartDataState::Ready | ChartDataState::ReadyWithStaleError(_),
+                Some(_),
+                Some((items, derived)),
+                Some(layout),
+            ) => {
                 let hover_index = self.hovered_kline.filter(|index| *index < items.len());
                 let selected_index = hover_index.unwrap_or(items.len() - 1);
-                let volume_text = format_volume_decimal(items[selected_index].volume);
+                let volume_text = format_display_volume(items[selected_index].volume);
                 let indicator = derived.indicator_texts(selected_index);
                 let baseline = items.first().map(|kline| kline_price(kline.open));
                 let mapping_mode = if is_intraday {
@@ -702,7 +716,6 @@ impl MarketPanel {
                 } else {
                     ChartMappingMode::Slot
                 };
-                let layout = ChartLayout::fixed();
                 let plot_slot = self.chart_plot.clone();
                 let mut grid = cx.theme().muted_foreground;
                 grid.a = 0.22;
@@ -874,8 +887,8 @@ impl MarketPanel {
                     }))
                     .child(
                         v_flex()
-                            .flex_1()
-                            .min_h_0()
+                            .h(px(layout.main_height + layout.time_axis_height))
+                            .flex_none()
                             .w_full()
                             .gap_0()
                             .child(div().flex_1().min_h_0().w_full().child(main_canvas))
@@ -978,13 +991,22 @@ impl MarketPanel {
                     )
                     .into_any_element()
             }
-            (ChartDataState::Empty, _) => {
+            (ChartDataState::Ready | ChartDataState::ReadyWithStaleError(_), Some(_), _, None) => {
+                placeholder_text(
+                    "窗口高度不足，无法显示图表".to_owned(),
+                    cx.theme().danger_foreground,
+                )
+            }
+            (ChartDataState::Empty, ..) => {
                 placeholder_text("暂无行情数据".to_owned(), cx.theme().muted_foreground)
             }
-            (ChartDataState::Failed(error), _) => {
+            (ChartDataState::Failed(error), ..) => {
                 placeholder_text(error.to_owned(), cx.theme().danger_foreground)
             }
-            (ChartDataState::Loading, _) | (_, None) => {
+            (ChartDataState::Loading, ..) | (_, None, _, _) => {
+                placeholder_text("正在获取行情图...".to_owned(), cx.theme().muted_foreground)
+            }
+            (_, _, _, _) => {
                 placeholder_text("正在获取行情图...".to_owned(), cx.theme().muted_foreground)
             }
         };
@@ -993,9 +1015,9 @@ impl MarketPanel {
             .flex_1()
             .min_w_0()
             .h_full()
-            .gap_2()
-            .p_3()
-            .border_1()
+            .gap(px(CHART_CARD_GAP))
+            .p(px(CHART_CARD_PADDING))
+            .border(px(CHART_CARD_BORDER))
             .border_color(cx.theme().border)
             .rounded_md()
             .child(header)
@@ -1006,7 +1028,7 @@ impl MarketPanel {
     fn market_workspace(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             .w_full()
-            .h(px(560.))
+            .h(px(MARKET_WORKSPACE_HEIGHT))
             .gap_3()
             .child(self.kline_chart(window, cx))
             .child(self.order_book_panel(cx))

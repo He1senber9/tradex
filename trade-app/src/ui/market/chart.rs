@@ -37,6 +37,16 @@ pub(super) const STATUS_SLOT_HEIGHT: f32 = 16.0;
 pub(super) const HEADER_TOP_ROW_HEIGHT: f32 = 24.0;
 /// 图表卡片头部总固定高度（标题行 + 数据行 + 状态槽位 + 间距）。
 pub(super) const HEADER_HEIGHT: f32 = 68.0;
+/// 行情工作区固定高度。
+pub(super) const MARKET_WORKSPACE_HEIGHT: f32 = 560.0;
+/// 图表卡片内边距（与渲染 `p(px(CHART_CARD_PADDING))` 保持一致）。
+pub(super) const CHART_CARD_PADDING: f32 = 12.0;
+/// 图表卡片边框宽度（与渲染 `border(px(CHART_CARD_BORDER))` 保持一致）。
+pub(super) const CHART_CARD_BORDER: f32 = 1.0;
+/// 图表卡片头部与主体之间的间距（与渲染 `gap(px(CHART_CARD_GAP))` 保持一致）。
+pub(super) const CHART_CARD_GAP: f32 = 8.0;
+/// 主图区域最小可用高度；不足时布局返回 `None`，避免副图溢出。
+pub(super) const MIN_MAIN_CHART_HEIGHT: f32 = 40.0;
 /// 主流交易所 MACD 配色：DIF 使用黄色，DEA 使用紫色。
 pub(super) const MACD_DIF_COLOR: u32 = 0xF0B90B;
 pub(super) const MACD_DEA_COLOR: u32 = 0xB15DFF;
@@ -89,6 +99,23 @@ pub(super) fn format_price_f32(value: f32) -> String {
 /// 成交量使用与价格相同的格式规则。
 pub(super) fn format_volume_decimal(value: Decimal) -> String {
     format_price_decimal(value)
+}
+
+/// 成交量展示统一清洗：非法负成交量按 0 处理。
+///
+/// 头部、副图标题与柱体绘制共用该口径，避免同一根 K 线显示负值而柱图为 0。
+pub(super) fn display_volume(value: Decimal) -> Decimal {
+    value.max(Decimal::ZERO)
+}
+
+/// 格式化清洗后的成交量。
+pub(super) fn format_display_volume(value: Decimal) -> String {
+    format_volume_decimal(display_volume(value))
+}
+
+/// 把成交量转换为有限非负的 f32，供柱体绘制与均价计算使用。
+pub(super) fn kline_volume(value: Decimal) -> f32 {
+    kline_price(display_volume(value))
 }
 
 /// 涨跌幅统一带正负号并保留 2 位小数，例如 `+1.23%` / `-0.50%`。
@@ -182,25 +209,47 @@ pub(super) fn visible_kline_count(plot_width: f32, total: usize) -> usize {
     fit.min(total)
 }
 
-/// 四视图共用的固定布局高度。
+/// 四视图共用的布局高度：副图/时间轴固定，主图吸收剩余主体高度。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ChartLayout {
+    pub(super) main_height: f32,
     pub(super) time_axis_height: f32,
     pub(super) volume_section_height: f32,
     pub(super) macd_section_height: f32,
     pub(super) rsi_section_height: f32,
 }
 
-impl ChartLayout {
-    /// 四个视图共用的固定副图与时间轴高度；主图区域吸收剩余高度。
-    pub(super) const fn fixed() -> Self {
-        Self {
-            time_axis_height: TIME_AXIS_HEIGHT,
-            volume_section_height: VOLUME_SECTION_HEIGHT,
-            macd_section_height: MACD_SECTION_HEIGHT,
-            rsi_section_height: RSI_SECTION_HEIGHT,
-        }
+/// 根据工作区高度推导图表卡片主体可用高度。
+pub(super) fn chart_body_height(workspace_height: f32) -> Option<f32> {
+    if !workspace_height.is_finite() || workspace_height <= 0.0 {
+        return None;
     }
+    let chrome =
+        CHART_CARD_PADDING * 2.0 + CHART_CARD_BORDER * 2.0 + CHART_CARD_GAP + HEADER_HEIGHT;
+    let body_height = workspace_height - chrome;
+    if !body_height.is_finite() || body_height <= 0.0 {
+        return None;
+    }
+    Some(body_height)
+}
+
+/// 根据图表主体可用高度计算四视图共用布局；主体过矮时返回 `None`。
+pub(super) fn chart_layout(body_height: f32) -> Option<ChartLayout> {
+    if !body_height.is_finite() || body_height <= 0.0 {
+        return None;
+    }
+    let fixed = TIME_AXIS_HEIGHT + VOLUME_SECTION_HEIGHT + MACD_SECTION_HEIGHT + RSI_SECTION_HEIGHT;
+    let main_height = body_height - fixed;
+    if !main_height.is_finite() || main_height < MIN_MAIN_CHART_HEIGHT {
+        return None;
+    }
+    Some(ChartLayout {
+        main_height,
+        time_axis_height: TIME_AXIS_HEIGHT,
+        volume_section_height: VOLUME_SECTION_HEIGHT,
+        macd_section_height: MACD_SECTION_HEIGHT,
+        rsi_section_height: RSI_SECTION_HEIGHT,
+    })
 }
 
 /// 图表横轴映射方式：K 线固定槽位，分时等宽。
@@ -478,6 +527,8 @@ impl AxisGeometry {
 /// 经过边界裁剪与相邻避让后的时间轴标签。
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct AxisLabel {
+    /// 对应 `ticks` 中的下标，绘制时直接复用同下标已测量的文本。
+    pub(super) tick_index: usize,
     pub(super) tick_x: f32,
     pub(super) text_x: f32,
     pub(super) text_width: f32,
@@ -485,11 +536,13 @@ pub(super) struct AxisLabel {
 }
 
 /// 在 `[left, right]` 内裁剪并跳过重叠的时间标签。
+///
+/// `measure` 接收刻度下标与文本，避免相同文本标签之间的歧义和重复查找。
 pub(super) fn layout_axis_labels(
     left: f32,
     right: f32,
     ticks: &[AxisTick],
-    measure: &impl Fn(&str) -> f32,
+    measure: &impl Fn(usize, &str) -> f32,
 ) -> Vec<AxisLabel> {
     if !left.is_finite() || !right.is_finite() || right <= left {
         return Vec::new();
@@ -497,11 +550,11 @@ pub(super) fn layout_axis_labels(
     let available = right - left;
     let mut labels: Vec<AxisLabel> = Vec::new();
     let mut last_right = f32::NEG_INFINITY;
-    for tick in ticks {
+    for (index, tick) in ticks.iter().enumerate() {
         if !tick.x.is_finite() {
             continue;
         }
-        let width = measure(&tick.label);
+        let width = measure(index, &tick.label);
         if !width.is_finite() || width <= 0.0 || width > available {
             continue;
         }
@@ -510,6 +563,7 @@ pub(super) fn layout_axis_labels(
             continue;
         }
         labels.push(AxisLabel {
+            tick_index: index,
             tick_x: tick.x,
             text_x,
             text_width: width,
@@ -610,16 +664,13 @@ pub(super) fn paint_time_axis(
             .text_system()
             .shape_line(label, font_size, &[run], None);
         let width = line.width().as_f32();
-        shaped.push((tick.label.clone(), width, line));
+        shaped.push((width, line));
     }
-    let labels = layout_axis_labels(left, right, &geometry.ticks, &|text| {
-        shaped
-            .iter()
-            .find(|(label, _, _)| label == text)
-            .map_or(0.0, |(_, width, _)| *width)
+    let labels = layout_axis_labels(left, right, &geometry.ticks, &|index, _| {
+        shaped.get(index).map_or(0.0, |(width, _)| *width)
     });
     for label in labels {
-        let Some((_, _, line)) = shaped.iter().find(|(text, _, _)| text == &label.label) else {
+        let Some((_, line)) = shaped.get(label.tick_index) else {
             continue;
         };
         let _ = line.paint(
@@ -678,11 +729,11 @@ pub(super) fn build_intraday_points(items: &[ExchangeKline]) -> Vec<IntradayPoin
             let close_decimal = kline.close.max(Decimal::ZERO);
             let high_decimal = kline.high.max(Decimal::ZERO);
             let low_decimal = kline.low.max(Decimal::ZERO);
-            let volume_decimal = kline.volume.max(Decimal::ZERO);
+            let volume_decimal = display_volume(kline.volume);
             let close = kline_price(close_decimal);
             let high = kline_price(high_decimal);
             let low = kline_price(low_decimal);
-            let volume = kline_price(volume_decimal);
+            let volume = kline_volume(kline.volume);
             cumulative_turnover += f64::from(close) * f64::from(volume);
             cumulative_volume += f64::from(volume);
             let average = if cumulative_volume > 0.0 && cumulative_volume.is_finite() {
@@ -731,9 +782,19 @@ pub(super) struct ChartDerivedData {
 }
 
 impl ChartDerivedData {
+    #[cfg(test)]
     pub(super) fn from_items(items: &[ExchangeKline]) -> Self {
+        Self::from_items_for_view(items, true)
+    }
+
+    /// 按视图构造派生数据；K 线视图跳过无用的分时累计均价计算。
+    pub(super) fn from_items_for_view(items: &[ExchangeKline], is_intraday: bool) -> Self {
         Self {
-            intraday: build_intraday_points(items),
+            intraday: if is_intraday {
+                build_intraday_points(items)
+            } else {
+                Vec::new()
+            },
             macd: MacdSeries::from_klines(items),
             rsi: RsiSeries::from_klines(items),
         }
@@ -814,10 +875,27 @@ impl ChartHeaderModel {
     /// 根据视图类型、周期、数据与悬停索引生成头部字段。
     ///
     /// 悬停索引越界或未悬停时回落为最新一根。
+    #[cfg(test)]
     pub(super) fn from_items(
         is_intraday: bool,
         interval: KlineInterval,
         items: &[ExchangeKline],
+        hover_index: Option<usize>,
+    ) -> Option<Self> {
+        let points = if is_intraday {
+            build_intraday_points(items)
+        } else {
+            Vec::new()
+        };
+        Self::from_items_with_points(is_intraday, interval, items, &points, hover_index)
+    }
+
+    /// 使用已计算的分时点生成头部字段，避免分时视图重复构造累计均价。
+    pub(super) fn from_items_with_points(
+        is_intraday: bool,
+        interval: KlineInterval,
+        items: &[ExchangeKline],
+        points: &[IntradayPoint],
         hover_index: Option<usize>,
     ) -> Option<Self> {
         if items.is_empty() {
@@ -829,8 +907,7 @@ impl ChartHeaderModel {
         let kline = &items[selected];
         let time_label = chart_time_label(interval, kline.open_time);
         let fields = if is_intraday {
-            let points = build_intraday_points(items);
-            let point = points[selected];
+            let point = *points.get(selected)?;
             let baseline = items[0].open;
             let pct = if baseline > Decimal::ZERO {
                 point
@@ -867,7 +944,7 @@ impl ChartHeaderModel {
                 },
                 HeaderField {
                     label: "量",
-                    value: format_volume_decimal(kline.volume),
+                    value: format_display_volume(kline.volume),
                     tone: HeaderTone::Default,
                 },
             ]
@@ -895,7 +972,7 @@ impl ChartHeaderModel {
                 },
                 HeaderField {
                     label: "量",
-                    value: format_volume_decimal(kline.volume),
+                    value: format_display_volume(kline.volume),
                     tone: HeaderTone::Default,
                 },
             ]
@@ -1489,6 +1566,55 @@ fn tag_positions_for(
     (high, low)
 }
 
+/// 按可用宽度裁剪极值标签文本，超宽时保留前缀并追加省略号。
+pub(super) fn fit_extreme_label(
+    text: &str,
+    max_width: f32,
+    measure: &impl Fn(&str) -> f32,
+) -> String {
+    if !max_width.is_finite() || max_width <= 0.0 {
+        return String::new();
+    }
+    if measure(text) <= max_width {
+        return text.to_owned();
+    }
+    let ellipsis = "…";
+    let mut fitted = String::new();
+    for ch in text.chars() {
+        let mut candidate = fitted.clone();
+        candidate.push(ch);
+        candidate.push_str(ellipsis);
+        if measure(&candidate) > max_width {
+            break;
+        }
+        fitted.push(ch);
+    }
+    if fitted.is_empty() {
+        if measure(ellipsis) <= max_width {
+            ellipsis.to_owned()
+        } else {
+            String::new()
+        }
+    } else {
+        fitted.push_str(ellipsis);
+        fitted
+    }
+}
+
+/// 计算极值标签在右侧价格轴内的绘制起点；文本超出可用宽度时不绘制。
+pub(super) fn extreme_label_text_x(tag_x: f32, tag_width: f32, text_width: f32) -> Option<f32> {
+    if !tag_x.is_finite()
+        || !tag_width.is_finite()
+        || !text_width.is_finite()
+        || tag_width <= 0.0
+        || text_width < 0.0
+        || text_width > tag_width
+    {
+        return None;
+    }
+    Some(tag_x + ((tag_width - text_width) / 2.0).max(0.0))
+}
+
 /// 绘制成熟交易所风格的极值标记：
 /// 绘图区细参考线 + 极值位置小三角指示 + 右侧价格轴上的实心价格标签。
 #[allow(clippy::too_many_arguments)]
@@ -1547,12 +1673,33 @@ fn paint_extreme_marker(
         },
         color,
     ));
-    let label: SharedString = text.into();
     let font_size = px(9.);
+    let text_color: Hsla = rgb(0xFFFFFF).into();
+    let measure_width = |value: &str| {
+        let label: SharedString = value.to_owned().into();
+        let run = TextRun {
+            len: label.len(),
+            font: Font::default(),
+            color: text_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window
+            .text_system()
+            .shape_line(label, font_size, &[run], None)
+            .width()
+            .as_f32()
+    };
+    let fitted = fit_extreme_label(&text, tag_width, &measure_width);
+    if fitted.is_empty() {
+        return;
+    }
+    let label: SharedString = fitted.into();
     let run = TextRun {
         len: label.len(),
         font: Font::default(),
-        color: rgb(0xFFFFFF).into(),
+        color: text_color,
         background_color: None,
         underline: None,
         strikethrough: None,
@@ -1561,7 +1708,9 @@ fn paint_extreme_marker(
         .text_system()
         .shape_line(label, font_size, &[run], None);
     let text_width = line.width().as_f32();
-    let text_x = tag_x + ((tag_width - text_width) / 2.0).max(2.0);
+    let Some(text_x) = extreme_label_text_x(tag_x, tag_width, text_width) else {
+        return;
+    };
     let _ = line.paint(
         point(px(text_x), px(tag_y + 1.5)),
         px(11.0),
@@ -1602,7 +1751,7 @@ pub(super) fn paint_volume(
 
     let max_volume = items[start..end]
         .iter()
-        .map(|kline| kline_price(kline.volume).max(0.0))
+        .map(|kline| kline_volume(kline.volume))
         .fold(0.0_f32, f32::max);
     if max_volume > 0.0 {
         let slot = CANDLE_SLOT_WIDTH;
@@ -1614,7 +1763,7 @@ pub(super) fn paint_volume(
             let Some(center) = mapping.x_of(index) else {
                 continue;
             };
-            let volume = kline_price(kline.volume).max(0.0);
+            let volume = kline_volume(kline.volume);
             let bar_height = (volume / max_volume * max_bar_height).max(f32::from(volume > 0.0));
             let x = center - slot / 2.0 + gap / 2.0;
             let color = if kline.close >= kline.open {
@@ -1643,6 +1792,32 @@ pub(super) fn paint_volume(
             palette.crosshair,
         ));
     }
+}
+
+/// 计算 MACD 柱体宽度：K 线固定槽位半宽；分时按相邻点间距取半宽，
+/// 并限制在 `[2, CANDLE_SLOT_WIDTH / 2]`，避免 1～2 点等稀疏序列柱体横跨绘图区。
+pub(super) fn macd_histogram_bar_width(
+    plot_width: f32,
+    total: usize,
+    mode: ChartMappingMode,
+) -> f32 {
+    let slot_bar_width = (CANDLE_SLOT_WIDTH * 0.5).max(2.0);
+    match mode {
+        ChartMappingMode::Slot => slot_bar_width,
+        ChartMappingMode::Even => {
+            if !plot_width.is_finite() || plot_width <= 0.0 || total <= 1 {
+                return slot_bar_width;
+            }
+            let spacing = plot_width / (total - 1) as f32;
+            (spacing * 0.5).clamp(2.0, slot_bar_width)
+        }
+    }
+}
+
+/// 把柱体左边界限制在绘图区 `[left, right]` 内，避免首尾柱体越出边界。
+pub(super) fn clamp_bar_left(center: f32, bar_width: f32, left: f32, right: f32) -> f32 {
+    let max_left = (right - bar_width).max(left);
+    (center - bar_width / 2.0).clamp(left, max_left)
 }
 
 /// 绘制 MACD(12, 26, 9)：柱状图、DIF 线与 DEA 线。
@@ -1692,13 +1867,8 @@ pub(super) fn paint_macd(
     paint_horizontal_grid(left, top, width, height, 4, palette.grid, window);
     paint_vertical_grid(&geometry.ticks, top, height, palette.grid, window);
 
-    let slot = CANDLE_SLOT_WIDTH;
-    let bar_width = (slot * 0.5).max(2.0);
-    let histogram_scale = if mode == ChartMappingMode::Even {
-        ((geometry.plot_width / total.max(1) as f32) * 0.5).max(2.0)
-    } else {
-        bar_width
-    };
+    let bar_width = macd_histogram_bar_width(geometry.plot_width, total, mode);
+    let plot_right = left + geometry.plot_width;
     for (offset, raw_histogram) in macd.histogram[start..end].iter().enumerate() {
         let index = start + offset;
         let Some(center) = mapping.x_of(index) else {
@@ -1717,10 +1887,11 @@ pub(super) fn paint_macd(
         } else {
             palette.bearish
         };
+        let bar_left = clamp_bar_left(center, bar_width, left, plot_right);
         window.paint_quad(fill(
             Bounds {
-                origin: point(px(center - histogram_scale / 2.0), px(bar_top)),
-                size: size(px(histogram_scale), px((bar_bottom - bar_top).max(1.0))),
+                origin: point(px(bar_left), px(bar_top)),
+                size: size(px(bar_width), px((bar_bottom - bar_top).max(1.0))),
             },
             color,
         ));
@@ -1875,14 +2046,17 @@ fn paint_pane_crosshair(
 #[cfg(test)]
 mod tests {
     use super::{
-        AXIS_LABEL_GAP, AxisGeometry, AxisTick, CANDLE_SLOT_WIDTH, CandlePlot, ChartDataState,
-        ChartDerivedData, ChartHeaderModel, ChartLayout, EXTREME_TAG_HEIGHT, ExchangeKlineSeries,
-        HeaderTone, KLINE_RIGHT_GUTTER_RATIO, MACD_SECTION_HEIGHT, RSI_SECTION_HEIGHT,
-        TIME_AXIS_HEIGHT, VOLUME_SECTION_HEIGHT, build_intraday_points, chart_data_state,
-        chart_plot_width, chart_time_label, format_change_percent, format_extreme_label,
-        format_macd_value, format_price_decimal, format_price_f32, format_rsi_value,
-        format_volume_decimal, kline_price, kline_tick_margin, layout_axis_labels, price_range,
-        tag_positions_for, visible_extreme_indices, visible_kline_count,
+        AXIS_LABEL_GAP, AxisGeometry, AxisTick, CANDLE_SLOT_WIDTH, CHART_CARD_BORDER,
+        CHART_CARD_GAP, CHART_CARD_PADDING, CandlePlot, ChartDataState, ChartDerivedData,
+        ChartHeaderModel, ChartMappingMode, EXTREME_TAG_HEIGHT, ExchangeKlineSeries, HEADER_HEIGHT,
+        HeaderTone, KLINE_RIGHT_GUTTER_RATIO, MACD_SECTION_HEIGHT, MARKET_WORKSPACE_HEIGHT,
+        MIN_MAIN_CHART_HEIGHT, RSI_SECTION_HEIGHT, TIME_AXIS_HEIGHT, VOLUME_SECTION_HEIGHT,
+        build_intraday_points, chart_body_height, chart_data_state, chart_layout, chart_plot_width,
+        chart_time_label, clamp_bar_left, extreme_label_text_x, fit_extreme_label,
+        format_change_percent, format_display_volume, format_extreme_label, format_macd_value,
+        format_price_decimal, format_price_f32, format_rsi_value, format_volume_decimal,
+        kline_price, kline_tick_margin, kline_volume, layout_axis_labels, macd_histogram_bar_width,
+        price_range, tag_positions_for, visible_extreme_indices, visible_kline_count,
     };
     use chrono::{DateTime, TimeZone as _, Utc};
     use gpui_kit::{Bounds, Pixels, point, px, size};
@@ -2022,7 +2196,15 @@ mod tests {
 
     #[test]
     fn layout_heights_are_identical_for_all_views() {
-        let layout = ChartLayout::fixed();
+        let body = chart_body_height(MARKET_WORKSPACE_HEIGHT).expect("workspace body height");
+        let expected_body = MARKET_WORKSPACE_HEIGHT
+            - CHART_CARD_PADDING * 2.0
+            - CHART_CARD_BORDER * 2.0
+            - CHART_CARD_GAP
+            - HEADER_HEIGHT;
+        assert!((body - expected_body).abs() < 1e-4);
+
+        let layout = chart_layout(body).expect("layout fits workspace");
         assert_eq!(layout.time_axis_height, TIME_AXIS_HEIGHT);
         assert_eq!(layout.volume_section_height, VOLUME_SECTION_HEIGHT);
         assert_eq!(layout.macd_section_height, MACD_SECTION_HEIGHT);
@@ -2031,8 +2213,66 @@ mod tests {
             + layout.volume_section_height
             + layout.macd_section_height
             + layout.rsi_section_height;
-        assert!(460.0 - fixed > 0.0);
-        assert!(100.0 - fixed <= 0.0);
+        assert!((layout.main_height - (body - fixed)).abs() < 1e-4);
+        assert!(layout.main_height >= MIN_MAIN_CHART_HEIGHT);
+        assert_eq!(chart_layout(body), Some(layout));
+
+        // 主体过矮或非法高度时降级为 None，避免副图溢出。
+        assert_eq!(chart_layout(fixed + MIN_MAIN_CHART_HEIGHT - 0.1), None);
+        assert_eq!(chart_layout(fixed), None);
+        assert_eq!(chart_layout(0.0), None);
+        assert_eq!(chart_layout(-10.0), None);
+        assert_eq!(chart_layout(f32::NAN), None);
+        assert_eq!(chart_body_height(60.0), None);
+        assert_eq!(chart_body_height(0.0), None);
+        assert_eq!(chart_body_height(f32::NAN), None);
+    }
+
+    #[test]
+    fn macd_histogram_bars_stay_bounded_for_sparse_even_series() {
+        let plot_width = chart_plot_width(686.0).expect("valid plot width");
+        let slot_bar_width = CANDLE_SLOT_WIDTH * 0.5;
+        for total in [0, 1, 2, 3, 5, 10, 500] {
+            let width = macd_histogram_bar_width(plot_width, total, ChartMappingMode::Even);
+            assert!(width >= 2.0 && width <= slot_bar_width);
+        }
+        assert_eq!(
+            macd_histogram_bar_width(plot_width, 1, ChartMappingMode::Even),
+            slot_bar_width
+        );
+        assert_eq!(
+            macd_histogram_bar_width(plot_width, 2, ChartMappingMode::Even),
+            slot_bar_width
+        );
+        assert_eq!(
+            macd_histogram_bar_width(plot_width, 5, ChartMappingMode::Even),
+            slot_bar_width
+        );
+        assert_eq!(
+            macd_histogram_bar_width(plot_width, 500, ChartMappingMode::Even),
+            ((plot_width / 499.0) * 0.5).clamp(2.0, slot_bar_width)
+        );
+        assert_eq!(
+            macd_histogram_bar_width(plot_width, 500, ChartMappingMode::Slot),
+            slot_bar_width
+        );
+        assert_eq!(
+            macd_histogram_bar_width(f32::NAN, 2, ChartMappingMode::Even),
+            slot_bar_width
+        );
+
+        // 1～2 点分时柱体同样被限制在绘图区左右边界内。
+        let plot = CandlePlot::from_parts(100.0, 686.0);
+        let mapping = plot.even_mapping(2).expect("valid mapping");
+        let bar_width = macd_histogram_bar_width(plot_width, 2, ChartMappingMode::Even);
+        let left = 100.0;
+        let right = left + plot_width;
+        for index in 0..2 {
+            let center = mapping.x_of(index).expect("point x");
+            let bar_left = clamp_bar_left(center, bar_width, left, right);
+            assert!(bar_left >= left);
+            assert!(bar_left + bar_width <= right + 1e-4);
+        }
     }
 
     #[test]
@@ -2130,7 +2370,7 @@ mod tests {
             geometry.left,
             geometry.left + geometry.plot_width,
             &geometry.ticks,
-            &|text| text.len() as f32 * 6.0,
+            &|_, text| text.len() as f32 * 6.0,
         );
         for label in &labels {
             let tick = geometry
@@ -2163,10 +2403,116 @@ mod tests {
                 label: "08:10".to_owned(),
             },
         ];
-        let labels = layout_axis_labels(100.0, 300.0, &ticks, &|_| 30.0);
+        let labels = layout_axis_labels(100.0, 300.0, &ticks, &|_, _| 30.0);
         assert_eq!(labels.len(), 2);
         assert_eq!(labels[0].text_x, 100.0);
         assert!(labels[1].text_x + labels[1].text_width <= 300.0);
+    }
+
+    #[test]
+    fn axis_labels_track_tick_index_for_duplicate_text() {
+        let ticks = vec![
+            AxisTick {
+                x: 150.0,
+                label: "08:00".to_owned(),
+            },
+            AxisTick {
+                x: 400.0,
+                label: "08:00".to_owned(),
+            },
+        ];
+        let labels = layout_axis_labels(100.0, 500.0, &ticks, &|index, _| {
+            if index == 0 { 30.0 } else { 60.0 }
+        });
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels[0].tick_index, 0);
+        assert_eq!(labels[0].text_width, 30.0);
+        assert_eq!(labels[1].tick_index, 1);
+        assert_eq!(labels[1].text_width, 60.0);
+        assert!(labels[1].text_x + labels[1].text_width <= 500.0);
+    }
+
+    #[test]
+    fn extreme_labels_fit_narrow_gutter_without_overflow() {
+        let measure = |text: &str| text.chars().count() as f32 * 8.0;
+        assert_eq!(
+            fit_extreme_label("高 44310.99", 200.0, &measure),
+            "高 44310.99"
+        );
+        let fitted = fit_extreme_label("高 12345678901234567890", 60.0, &measure);
+        assert!(fitted.ends_with('…'));
+        assert!(measure(&fitted) <= 60.0);
+        assert_eq!(fit_extreme_label("高 1", 0.0, &measure), "");
+        assert_eq!(fit_extreme_label("高 1", -5.0, &measure), "");
+        assert_eq!(fit_extreme_label("高 1", 2.0, &measure), "");
+
+        let tag_x = 700.0;
+        let tag_width = 60.0;
+        let width = measure(&fitted);
+        let text_x = extreme_label_text_x(tag_x, tag_width, width).expect("fitted text fits");
+        assert!(text_x >= tag_x);
+        assert!(text_x + width <= tag_x + tag_width + 1e-4);
+        assert_eq!(
+            extreme_label_text_x(tag_x, tag_width, tag_width + 1.0),
+            None
+        );
+    }
+
+    #[test]
+    fn negative_volume_display_and_derived_points_use_clean_value() {
+        let items = [
+            kline("10", "12", "9", "11", "-5"),
+            kline("11", "13", "10", "12", "-1"),
+        ];
+        let points = build_intraday_points(&items);
+        assert_eq!(points[0].volume, 0.0);
+        assert_eq!(points[1].volume, 0.0);
+        assert_eq!(kline_volume(Decimal::from(-5)), 0.0);
+        assert_eq!(format_display_volume(Decimal::from(-5)), "0");
+        assert_eq!(
+            format_display_volume(Decimal::from_str("100.2500").unwrap()),
+            "100.25"
+        );
+        let intraday =
+            ChartHeaderModel::from_items(true, KlineInterval::OneMinute, &items, None).unwrap();
+        assert_eq!(intraday.fields[3].value, "0");
+        let kline_model =
+            ChartHeaderModel::from_items(false, KlineInterval::OneMinute, &items, None).unwrap();
+        assert_eq!(kline_model.fields[4].value, "0");
+    }
+
+    #[test]
+    fn header_reuses_derived_points_and_kline_view_skips_intraday() {
+        let items = [
+            kline("10", "12", "9", "11", "5"),
+            kline("11", "13", "10", "12", "6"),
+        ];
+        let intraday_derived = ChartDerivedData::from_items_for_view(&items, true);
+        assert_eq!(intraday_derived.intraday.len(), items.len());
+        let header = ChartHeaderModel::from_items_with_points(
+            true,
+            KlineInterval::OneMinute,
+            &items,
+            &intraday_derived.intraday,
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(header.fields[0].value, "11");
+        assert!(
+            ChartHeaderModel::from_items_with_points(
+                true,
+                KlineInterval::OneMinute,
+                &items,
+                &[],
+                None
+            )
+            .is_none()
+        );
+
+        let kline_derived = ChartDerivedData::from_items_for_view(&items, false);
+        assert!(kline_derived.intraday.is_empty());
+        assert_eq!(kline_derived.macd.len(), items.len());
+        assert_eq!(kline_derived.rsi.len(), items.len());
     }
 
     #[test]
@@ -2386,8 +2732,9 @@ mod tests {
         let one_minute =
             ChartHeaderModel::from_items(false, KlineInterval::OneMinute, &items, None);
         assert_eq!(intraday.unwrap().time_label, one_minute.unwrap().time_label);
-        let layout = ChartLayout::fixed();
-        assert_eq!(layout, ChartLayout::fixed());
+        let body = chart_body_height(MARKET_WORKSPACE_HEIGHT).expect("workspace body height");
+        let layout = chart_layout(body).expect("layout fits workspace");
+        assert_eq!(chart_layout(body), Some(layout));
         for index in 0..items.len() {
             let texts = derived.indicator_texts(index);
             assert!(!texts.dif.contains("NaN"));
