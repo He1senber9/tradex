@@ -1,0 +1,13 @@
+{
+  "name": "opencode-agents-team",
+  "version": "0.1.0",
+  "description": "OpenCode plugin that registers the Tradex Agents Team /team command and Lead agent",
+  "type": "module",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "files": [
+    "index.ts",
+    "team-intake.md"
+  ]
+}

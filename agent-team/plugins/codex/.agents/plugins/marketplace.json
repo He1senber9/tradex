@@ -1,0 +1,20 @@
+{
+  "name": "tradex-agents-team",
+  "interface": {
+    "displayName": "Tradex Agents Team"
+  },
+  "plugins": [
+    {
+      "name": "agents-team",
+      "source": {
+        "source": "local",
+        "path": "./plugins/agents-team"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}
