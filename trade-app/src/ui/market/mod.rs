@@ -9,6 +9,8 @@ mod chart;
 mod indicators;
 mod table;
 
+#[cfg(test)]
+use std::cell::RefCell;
 use std::{cell::Cell, rc::Rc, str::FromStr, sync::Arc, time::Duration};
 
 use gpui_kit::component::ActiveTheme as _;
@@ -33,10 +35,9 @@ use chart::{
     CHART_CARD_BORDER, CHART_CARD_GAP, CHART_CARD_PADDING, CandlePalette, CandlePlot,
     ChartDataState, ChartDerivedData, ChartHeaderModel, ChartMappingMode, DATA_ROW_HEIGHT,
     HEADER_HEIGHT, HEADER_TOP_ROW_HEIGHT, HeaderField, HeaderTone, MACD_DEA_COLOR, MACD_DIF_COLOR,
-    MARKET_WORKSPACE_HEIGHT, RSI_COLOR, SECTION_TITLE_HEIGHT, STATUS_SLOT_HEIGHT,
-    chart_body_height, chart_data_state, chart_layout, format_display_volume, kline_price,
-    paint_candles, paint_intraday, paint_intraday_volume, paint_macd, paint_rsi, paint_time_axis,
-    paint_volume,
+    MARKET_WORKSPACE_HEIGHT, RSI_COLOR, SECTION_TITLE_HEIGHT, STATUS_SLOT_HEIGHT, chart_data_state,
+    chart_layout, format_display_volume, kline_price, paint_candles, paint_intraday,
+    paint_intraday_volume, paint_macd, paint_rsi, paint_time_axis, paint_volume,
 };
 use table::MarketRows;
 
@@ -93,7 +94,7 @@ struct KlineState {
 }
 
 /// 图表顶部的视图标签：分时图或某个 K 线周期。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChartTab {
     Intraday,
     Kline(KlineInterval),
@@ -162,6 +163,15 @@ fn ticker_banner<'a>(
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct ChartLayoutProbe {
+    header_bounds: Option<Bounds<Pixels>>,
+    body_bounds: Option<Bounds<Pixels>>,
+    period_tabs: Vec<Bounds<Pixels>>,
+    data_rows: [Vec<Bounds<Pixels>>; 2],
+}
+
 /// 行情报价管理视图。
 pub struct MarketPanel {
     exchange: ExchangeMarket,
@@ -192,8 +202,11 @@ pub struct MarketPanel {
     chart_tab: ChartTab,
     /// 最新一帧画布布局，用于把鼠标位置映射为 K 线索引。
     chart_plot: Rc<Cell<CandlePlot>>,
-    /// 最近一次 prepaint 测得的图表卡片主体实际高度，用于驱动布局与矮窗口降级。
-    chart_body_height: Rc<Cell<f32>>,
+    /// 最近一次 prepaint 测得的图表卡片主体实际高度；尚未测量时为 `None`。
+    chart_body_height: Rc<Cell<Option<f32>>>,
+    /// 运行期测试用于核对 960px 窗口下头部控件与字段的完整可见性。
+    #[cfg(test)]
+    chart_layout_probe: Rc<RefCell<ChartLayoutProbe>>,
     /// 当前鼠标悬停的 K 线索引（相对当前周期序列）。
     hovered_kline: Option<usize>,
     /// 最近一次拉取到的盘口快照。
@@ -271,8 +284,6 @@ impl MarketPanel {
             TableState::new(delegate, window, cx)
         });
 
-        let default_chart_body_height =
-            chart_body_height(MARKET_WORKSPACE_HEIGHT).unwrap_or_default();
         Self {
             exchange,
             market_symbol: symbol_option.symbol,
@@ -295,7 +306,9 @@ impl MarketPanel {
             klines: KLINE_INTERVALS.into_iter().map(KlineState::new).collect(),
             chart_tab: ChartTab::Intraday,
             chart_plot: Rc::new(Cell::new(CandlePlot::default())),
-            chart_body_height: Rc::new(Cell::new(default_chart_body_height)),
+            chart_body_height: Rc::new(Cell::new(None)),
+            #[cfg(test)]
+            chart_layout_probe: Rc::new(RefCell::new(ChartLayoutProbe::default())),
             hovered_kline: None,
             order_book: None,
             order_book_error: None,
@@ -597,7 +610,9 @@ impl MarketPanel {
         ];
         for (index, tab) in tab_options.into_iter().enumerate() {
             let selected = tab == self.chart_tab;
-            let mut button = Button::new(("kline-tab", index)).small().label(tab.label());
+            let mut button = Button::new(("kline-tab", index))
+                .xsmall()
+                .label(tab.label());
             button = if selected {
                 button.primary()
             } else {
@@ -611,13 +626,20 @@ impl MarketPanel {
                 },
             )));
         }
+        #[cfg(test)]
+        let tabs = {
+            let probe = self.chart_layout_probe.clone();
+            tabs.on_children_prepainted(move |bounds, _, _| {
+                probe.borrow_mut().period_tabs = bounds.to_vec();
+            })
+        };
 
         let mut symbol_tabs = h_flex().gap_1().items_center();
         if self.symbol_options.len() > 1 {
             for (index, option) in self.symbol_options.iter().copied().enumerate() {
                 let active = self.market_symbol == option.symbol;
                 let mut button = Button::new(("market-symbol", index))
-                    .small()
+                    .xsmall()
                     .label(option.display);
                 button = if active {
                     button.primary()
@@ -631,20 +653,27 @@ impl MarketPanel {
                 )));
             }
         }
-        let top_row = h_flex()
+        let mut top_row = h_flex()
             .w_full()
             .h(px(HEADER_TOP_ROW_HEIGHT))
             .flex_none()
-            .gap_3()
+            .gap_2()
             .items_center()
-            .overflow_hidden()
-            .child(
-                div()
-                    .text_sm()
-                    .child(format!("{} · {}", self.venue_label, self.display_symbol)),
-            )
-            .child(symbol_tabs)
-            .child(tabs);
+            .justify_between()
+            .overflow_hidden();
+        if self.symbol_options.len() > 1 {
+            top_row = top_row.child(symbol_tabs).child(tabs);
+        } else {
+            top_row = top_row
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .child(format!("{} · {}", self.venue_label, self.display_symbol)),
+                )
+                .child(tabs);
+        }
 
         let series = state.and_then(|state| state.series.as_ref());
         let state_error = state.and_then(|state| state.error.as_deref());
@@ -666,25 +695,59 @@ impl MarketPanel {
             )
         });
 
-        let mut data_row = h_flex()
+        let mut first_data_row = h_flex()
             .w_full()
             .h(px(DATA_ROW_HEIGHT))
             .flex_none()
-            .gap_3()
+            .gap_2()
             .items_center()
-            .text_xs()
-            .overflow_hidden();
+            .min_w_0()
+            .text_xs();
+        let mut second_data_row = h_flex()
+            .w_full()
+            .h(px(DATA_ROW_HEIGHT))
+            .flex_none()
+            .gap_2()
+            .items_center()
+            .min_w_0()
+            .text_xs();
         if let Some(model) = &header_model {
-            data_row = data_row.child(
+            first_data_row = first_data_row.child(
                 div()
                     .flex_none()
                     .text_color(cx.theme().muted_foreground)
                     .child(model.time_label.clone()),
             );
-            for field in &model.fields {
-                data_row = data_row.child(kline_stat_field(field, cx));
+            for (index, field) in model.fields.iter().enumerate() {
+                let field = kline_stat_field(field, cx);
+                if index < 3 {
+                    first_data_row = first_data_row.child(field);
+                } else {
+                    second_data_row = second_data_row.child(field);
+                }
             }
         }
+        #[cfg(test)]
+        let (first_data_row, second_data_row) = {
+            let first_probe = self.chart_layout_probe.clone();
+            let second_probe = self.chart_layout_probe.clone();
+            (
+                first_data_row.on_children_prepainted(move |bounds, _, _| {
+                    first_probe.borrow_mut().data_rows[0] = bounds.to_vec();
+                }),
+                second_data_row.on_children_prepainted(move |bounds, _, _| {
+                    second_probe.borrow_mut().data_rows[1] = bounds.to_vec();
+                }),
+            )
+        };
+        let data_row = v_flex()
+            .w_full()
+            .h(px(DATA_ROW_HEIGHT * 2.0))
+            .flex_none()
+            .gap_0()
+            .overflow_hidden()
+            .child(first_data_row)
+            .child(second_data_row);
 
         let mut status_slot = div()
             .w_full()
@@ -710,7 +773,8 @@ impl MarketPanel {
             .child(data_row)
             .child(status_slot);
 
-        let layout = chart_layout(self.chart_body_height.get());
+        let measured_body_height = self.chart_body_height.get();
+        let layout = measured_body_height.and_then(chart_layout);
         let body: AnyElement = match (data_state, series, ready, layout) {
             (
                 ChartDataState::Ready | ChartDataState::ReadyWithStaleError(_),
@@ -904,6 +968,7 @@ impl MarketPanel {
                             .min_h_0()
                             .w_full()
                             .gap_0()
+                            .overflow_hidden()
                             .child(div().flex_1().min_h_0().w_full().child(main_canvas))
                             .child(
                                 div()
@@ -1004,6 +1069,14 @@ impl MarketPanel {
                     )
                     .into_any_element()
             }
+            (ChartDataState::Ready | ChartDataState::ReadyWithStaleError(_), Some(_), _, None)
+                if measured_body_height.is_none() =>
+            {
+                placeholder_text(
+                    "正在计算图表布局...".to_owned(),
+                    cx.theme().muted_foreground,
+                )
+            }
             (ChartDataState::Ready | ChartDataState::ReadyWithStaleError(_), Some(_), _, None) => {
                 placeholder_text("窗口高度不足，无法显示图表".to_owned(), cx.theme().danger)
             }
@@ -1022,6 +1095,8 @@ impl MarketPanel {
         };
 
         let measured_body_height = self.chart_body_height.clone();
+        #[cfg(test)]
+        let measured_layout_probe = self.chart_layout_probe.clone();
         let panel = cx.weak_entity();
         v_flex()
             .flex_1()
@@ -1032,18 +1107,37 @@ impl MarketPanel {
             .border(px(CHART_CARD_BORDER))
             .border_color(cx.theme().border)
             .rounded_md()
+            .overflow_hidden()
             .child(header)
-            .child(body)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(body),
+            )
             .on_children_prepainted(move |bounds, _window, app| {
                 let Some(body_bounds) = bounds.last() else {
                     return;
                 };
                 let height = body_bounds.size.height.as_f32();
-                if !height.is_finite() || height <= 0.0 {
+                if !height.is_finite() {
                     return;
                 }
-                if (height - measured_body_height.get()).abs() > 0.5 {
-                    measured_body_height.set(height);
+                let height = height.max(0.0);
+                #[cfg(test)]
+                {
+                    let mut probe = measured_layout_probe.borrow_mut();
+                    probe.header_bounds = bounds.first().copied();
+                    probe.body_bounds = Some(*body_bounds);
+                }
+                if measured_body_height
+                    .get()
+                    .is_none_or(|previous| (height - previous).abs() > 0.5)
+                {
+                    measured_body_height.set(Some(height));
                     let _ = panel.update(app, |_, cx| cx.notify());
                 }
             })
@@ -1522,17 +1616,19 @@ mod tests {
 
     use chrono::{DateTime, Utc};
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, WindowBounds,
-        WindowOptions, point, px, size,
+        AnyWindowHandle, AppContext as _, AsyncApp, Bounds, Entity, InputEvent as _, Modifiers,
+        MouseButton, MouseDownEvent, MouseUpEvent, QuitMode, WindowBounds, WindowOptions, point,
+        px, size,
     };
     use rust_decimal::Decimal;
     use trade_contract::models::market::{ExchangeKlineSeries, ExchangeTicker};
     use trade_domain::models::market::{ExchangeKline, KlineInterval};
 
-    use super::{
-        MARKET_WORKSPACE_HEIGHT, MarketPanel, TickerBanner, chart_body_height, chart_layout,
-        ticker_banner,
+    use super::chart::{
+        HorizontalPaintKind, chart_body_height, chart_layout, chart_plot_width, paint_probe,
     };
+    use super::{MARKET_WORKSPACE_HEIGHT, MarketPanel, TickerBanner, ticker_banner};
+    use crate::app::{MarketTab, Page, TradeApp};
     use crate::gateway::HttpGateway;
 
     const HEADLESS_RUNTIME_SCENARIO: &str = "TRADEX_HEADLESS_CHART_RUNTIME_SCENARIO";
@@ -1649,21 +1745,89 @@ mod tests {
         Ok((window, panel))
     }
 
+    async fn open_trade_app_window(
+        cx: &mut AsyncApp,
+        width: f32,
+        height: f32,
+    ) -> Result<(AnyWindowHandle, Entity<TradeApp>), String> {
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| TradeApp::new_for_test(window, cx)),
+            )
+        });
+        let (window, app) = opening.await.map_err(|error| error.to_string())?;
+        Ok((window, app))
+    }
+
+    fn draw_window_frame(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
+        window
+            .update(cx, |_, window, app| {
+                window.refresh();
+                window.draw(app).clear(app);
+            })
+            .map_err(|error| error.to_string())
+    }
+
     async fn draw_frames(
         window: AnyWindowHandle,
         panel: &Entity<MarketPanel>,
         cx: &mut AsyncApp,
     ) -> Result<(), String> {
         for _ in 0..3 {
-            panel.update(cx, |_, cx| cx.notify());
-            window
-                .update(cx, |_, window, app| {
-                    window.refresh();
-                    window.draw(app).clear(app);
-                })
-                .map_err(|error| error.to_string())?;
+            draw_frame(window, panel, cx)?;
         }
         Ok(())
+    }
+
+    fn draw_frame(
+        window: AnyWindowHandle,
+        panel: &Entity<MarketPanel>,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
+        panel.update(cx, |_, cx| cx.notify());
+        draw_window_frame(window, cx)
+    }
+
+    fn click_at(
+        window: AnyWindowHandle,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
+        window
+            .update(cx, |_, window, app| {
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position,
+                        modifiers: Modifiers::default(),
+                        button: MouseButton::Left,
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    app,
+                );
+                window.dispatch_event(
+                    MouseUpEvent {
+                        position,
+                        modifiers: Modifiers::default(),
+                        button: MouseButton::Left,
+                        click_count: 1,
+                    }
+                    .to_platform_input(),
+                    app,
+                );
+            })
+            .map_err(|error| error.to_string())
     }
 
     async fn resize_and_draw(
@@ -1682,7 +1846,7 @@ mod tests {
         draw_frames(window, panel, cx).await
     }
 
-    fn chart_body(panel: &Entity<MarketPanel>, cx: &AsyncApp) -> f32 {
+    fn chart_body(panel: &Entity<MarketPanel>, cx: &AsyncApp) -> Option<f32> {
         panel.read_with(cx, |panel, _| panel.chart_body_height.get())
     }
 
@@ -1705,12 +1869,191 @@ mod tests {
         chart_body_height(MARKET_WORKSPACE_HEIGHT).expect("standard workspace body height")
     }
 
+    fn require_chart_body(body: Option<f32>, context: &str) -> Result<f32, String> {
+        body.ok_or_else(|| format!("{context} did not produce a measured chart body height"))
+    }
+
+    fn require_inside(
+        container: Bounds<gpui_kit::Pixels>,
+        child: Bounds<gpui_kit::Pixels>,
+        label: &str,
+    ) -> Result<(), String> {
+        let left = container.origin.x.as_f32();
+        let right = left + container.size.width.as_f32();
+        let child_left = child.origin.x.as_f32();
+        let child_right = child_left + child.size.width.as_f32();
+        if child.size.width.as_f32() <= 0.0
+            || child.size.height.as_f32() <= 0.0
+            || child_left < left - 0.5
+            || child_right > right + 0.5
+        {
+            return Err(format!(
+                "{label} bounds {child_left:.1}..={child_right:.1} escaped chart header {left:.1}..={right:.1}"
+            ));
+        }
+        Ok(())
+    }
+
+    async fn verify_horizontal_paint_widths(
+        window: AnyWindowHandle,
+        panel: &Entity<MarketPanel>,
+        cx: &mut AsyncApp,
+        label: &str,
+    ) -> Result<(), String> {
+        paint_probe::reset();
+        draw_frame(window, panel, cx)?;
+        let paints = paint_probe::take();
+        let header_width = panel.read_with(cx, |panel, _| {
+            panel
+                .chart_layout_probe
+                .borrow()
+                .header_bounds
+                .map(|bounds| bounds.size.width.as_f32())
+        });
+        let header_width =
+            header_width.ok_or_else(|| format!("{label} did not expose measured header bounds"))?;
+        let expected_plot_width = chart_plot_width(header_width)
+            .ok_or_else(|| format!("{label} header width {header_width:.1}px was invalid"))?;
+        let grid_count = paints
+            .iter()
+            .filter(|(kind, _)| *kind == HorizontalPaintKind::Grid)
+            .count();
+        let rsi_count = paints
+            .iter()
+            .filter(|(kind, _)| *kind == HorizontalPaintKind::RsiReference)
+            .count();
+        if grid_count != 4 || rsi_count != 2 {
+            return Err(format!(
+                "{label} painted unexpected horizontal line counts: grid={grid_count}, rsi={rsi_count}"
+            ));
+        }
+        if let Some((_, width)) = paints
+            .iter()
+            .find(|(_, width)| (*width - expected_plot_width).abs() > 0.5)
+        {
+            return Err(format!(
+                "{label} painted horizontal line width {width:.1}px instead of plot width {expected_plot_width:.1}px"
+            ));
+        }
+        Ok(())
+    }
+
+    async fn run_full_app_min_width_check(cx: &mut AsyncApp) -> Result<(), String> {
+        let (window, app) = open_trade_app_window(cx, 960.0, 760.0).await?;
+        app.update(cx, |app, cx| {
+            app.page = Page::Market;
+            app.market_tab = MarketTab::Spot;
+            app.market.update(cx, |panel, cx| {
+                install_public_gateway(panel);
+                panel.ticker = Some(sample_ticker());
+                for state in &mut panel.klines {
+                    state.series = Some(sample_series(state.interval, 40, false));
+                    state.error = None;
+                }
+                panel.chart_tab = super::ChartTab::Intraday;
+                panel.hovered_kline = None;
+                cx.notify();
+            });
+            cx.notify();
+        });
+        for _ in 0..2 {
+            app.update(cx, |_, cx| cx.notify());
+            draw_window_frame(window, cx)?;
+        }
+
+        let market = app.read_with(cx, |app, _| app.market.clone());
+        let (header, period_tabs) = market.read_with(cx, |panel, _| {
+            let probe = panel.chart_layout_probe.borrow();
+            (probe.header_bounds, probe.period_tabs.clone())
+        });
+        let header = header.ok_or("trade app did not measure chart header bounds")?;
+        if period_tabs.len() != 4 {
+            return Err(format!(
+                "trade app rendered {} period buttons at 960px instead of 4",
+                period_tabs.len()
+            ));
+        }
+        let mut previous_right = f32::NEG_INFINITY;
+        for (index, bounds) in period_tabs.iter().copied().enumerate() {
+            require_inside(header, bounds, &format!("period button {index}"))?;
+            let left = bounds.origin.x.as_f32();
+            if left < previous_right - 0.5 {
+                return Err(format!(
+                    "period button {index} overlapped the previous button at 960px"
+                ));
+            }
+            previous_right = left + bounds.size.width.as_f32();
+        }
+
+        let expected_tabs = [
+            super::ChartTab::Intraday,
+            super::ChartTab::Kline(KlineInterval::OneMinute),
+            super::ChartTab::Kline(KlineInterval::FiveMinutes),
+            super::ChartTab::Kline(KlineInterval::OneHour),
+        ];
+        for (index, expected) in expected_tabs.into_iter().enumerate() {
+            let bounds = period_tabs[index];
+            let center = point(
+                px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0),
+                px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0),
+            );
+            click_at(window, center, cx)?;
+            draw_window_frame(window, cx)?;
+            let actual = market.read_with(cx, |panel, _| panel.chart_tab);
+            if actual != expected {
+                return Err(format!(
+                    "clicking period button {index} at 960px selected {actual:?} instead of {expected:?}"
+                ));
+            }
+        }
+
+        let (header, data_rows) = market.read_with(cx, |panel, _| {
+            let probe = panel.chart_layout_probe.borrow();
+            (probe.header_bounds, probe.data_rows.clone())
+        });
+        let header = header.ok_or("trade app did not expose hourly chart header bounds")?;
+        if data_rows[0].len() != 4 || data_rows[1].len() != 2 {
+            return Err(format!(
+                "hourly header at 960px rendered rows with {} and {} children instead of 4 and 2",
+                data_rows[0].len(),
+                data_rows[1].len()
+            ));
+        }
+        for (row_index, row) in data_rows.iter().enumerate() {
+            let mut previous_right = f32::NEG_INFINITY;
+            for (field_index, bounds) in row.iter().copied().enumerate() {
+                require_inside(
+                    header,
+                    bounds,
+                    &format!("hourly header row {row_index} field {field_index}"),
+                )?;
+                let left = bounds.origin.x.as_f32();
+                if left < previous_right - 0.5 {
+                    return Err(format!(
+                        "hourly header row {row_index} field {field_index} overlapped at 960px"
+                    ));
+                }
+                previous_right = left + bounds.size.width.as_f32();
+            }
+        }
+
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .map_err(|error| error.to_string())?;
+        eprintln!(
+            "headless 960px TradeApp check: chart_header_width={:.1}px period_buttons={} hourly_rows=4+2",
+            header.size.width.as_f32(),
+            period_tabs.len()
+        );
+        Ok(())
+    }
+
     async fn run_headless_chart_matrix(cx: &mut AsyncApp) -> Result<(), String> {
         let standard_body = expected_standard_body();
 
         let (window, panel) = open_panel_window(cx, PanelKind::Futures, 1_600.0, 1_000.0).await?;
         draw_frames(window, &panel, cx).await?;
-        let normal_body = chart_body(&panel, cx);
+        let normal_body = require_chart_body(chart_body(&panel, cx), "standard panel")?;
         if (normal_body - standard_body).abs() > 0.5 {
             return Err(format!(
                 "standard chart body {normal_body:.1}px did not match expected {standard_body:.1}px"
@@ -1722,8 +2065,21 @@ mod tests {
             ));
         }
 
+        panel.update(cx, |panel, cx| {
+            panel.chart_tab = super::ChartTab::Intraday;
+            panel.hovered_kline = None;
+            cx.notify();
+        });
+        verify_horizontal_paint_widths(window, &panel, cx, "intraday").await?;
+        panel.update(cx, |panel, cx| {
+            panel.chart_tab = super::ChartTab::Kline(KlineInterval::OneMinute);
+            panel.hovered_kline = None;
+            cx.notify();
+        });
+        verify_horizontal_paint_widths(window, &panel, cx, "candlestick").await?;
+
         resize_and_draw(window, &panel, 1_200.0, 360.0, cx).await?;
-        let compressed_body = chart_body(&panel, cx);
+        let compressed_body = require_chart_body(chart_body(&panel, cx), "compressed panel")?;
         if compressed_body >= normal_body {
             return Err(format!(
                 "compressed chart body {compressed_body:.1}px did not shrink below {normal_body:.1}px"
@@ -1736,7 +2092,7 @@ mod tests {
         }
 
         resize_and_draw(window, &panel, 1_600.0, 1_000.0, cx).await?;
-        let restored_body = chart_body(&panel, cx);
+        let restored_body = require_chart_body(chart_body(&panel, cx), "restored panel")?;
         if (restored_body - normal_body).abs() > 0.5 {
             return Err(format!(
                 "restored chart body {restored_body:.1}px did not recover to {normal_body:.1}px"
@@ -1748,11 +2104,48 @@ mod tests {
             ));
         }
 
-        // 低高度窗口首帧也必须从默认高度回写到实际高度并进入降级，再恢复。
+        // 单帧收紧到零主体高度时也必须立即回写测量值，不能永久保留旧布局。
+        window
+            .update(cx, |_, window, app| {
+                window.resize(size(px(1_200.0), px(100.0)));
+                window.bounds_changed(app);
+            })
+            .map_err(|error| error.to_string())?;
+        draw_frame(window, &panel, cx)?;
+        let zero_body =
+            require_chart_body(chart_body(&panel, cx), "single-frame zero-height panel")?;
+        if zero_body > 0.5 || chart_layout(zero_body).is_some() {
+            return Err(format!(
+                "single-frame zero-height panel kept stale body height {zero_body:.1}px"
+            ));
+        }
+        resize_and_draw(window, &panel, 1_600.0, 1_000.0, cx).await?;
+        let zero_restored =
+            require_chart_body(chart_body(&panel, cx), "restored from zero height")?;
+        if (zero_restored - normal_body).abs() > 0.5 {
+            return Err(format!(
+                "zero-height panel did not recover to {normal_body:.1}px (got {zero_restored:.1}px)"
+            ));
+        }
+
+        // 未测量状态首帧先渲染占位，不按标称高度绘制旧图表。
         let (small_window, small_panel) =
             open_panel_window(cx, PanelKind::Futures, 1_200.0, 360.0).await?;
-        draw_frames(small_window, &small_panel, cx).await?;
-        let initial_compressed_body = chart_body(&small_panel, cx);
+        small_panel.update(cx, |panel, _| {
+            panel.chart_body_height.set(None);
+            panel.chart_plot.set(Default::default());
+        });
+        if chart_body(&small_panel, cx).is_some() {
+            return Err("new panel unexpectedly started with a measured chart body".to_owned());
+        }
+        draw_frame(small_window, &small_panel, cx)?;
+        if !small_panel.read_with(cx, |panel, _| panel.chart_plot.get().is_unset()) {
+            return Err(
+                "unmeasured first frame rendered a chart canvas before measuring".to_owned(),
+            );
+        }
+        let initial_compressed_body =
+            require_chart_body(chart_body(&small_panel, cx), "short first frame")?;
         if initial_compressed_body >= normal_body || chart_layout(initial_compressed_body).is_some()
         {
             return Err(format!(
@@ -1760,7 +2153,8 @@ mod tests {
             ));
         }
         resize_and_draw(small_window, &small_panel, 1_600.0, 1_000.0, cx).await?;
-        let initial_restored_body = chart_body(&small_panel, cx);
+        let initial_restored_body =
+            require_chart_body(chart_body(&small_panel, cx), "short window restore")?;
         if (initial_restored_body - normal_body).abs() > 0.5 {
             return Err(format!(
                 "short window did not recover from {initial_compressed_body:.1}px to {normal_body:.1}px (got {initial_restored_body:.1}px)"
@@ -1774,10 +2168,11 @@ mod tests {
         let narrow_right = canvas_right_edge(&panel, cx, 40);
         resize_and_draw(window, &panel, 2_400.0, 1_000.0, cx).await?;
         let wide_right = canvas_right_edge(&panel, cx, 40);
-        if wide_right <= narrow_right || (chart_body(&panel, cx) - normal_body).abs() > 0.5 {
+        let wide_body = require_chart_body(chart_body(&panel, cx), "wide panel")?;
+        if wide_right <= narrow_right || (wide_body - normal_body).abs() > 0.5 {
             return Err(format!(
                 "width resize did not grow canvas width while keeping body stable: narrow={narrow_right:.1}px wide={wide_right:.1}px body={:.1}px",
-                chart_body(&panel, cx)
+                wide_body
             ));
         }
 
@@ -1832,7 +2227,7 @@ mod tests {
                 cx.notify();
             });
             draw_frames(window, &panel, cx).await?;
-            let body = chart_body(&panel, cx);
+            let body = require_chart_body(chart_body(&panel, cx), label)?;
             if (body - standard_body).abs() > 0.5 || chart_layout(body).is_none() {
                 return Err(format!("{label} state changed chart body to {body:.1}px"));
             }
@@ -1858,7 +2253,7 @@ mod tests {
         for kind in [PanelKind::Spot, PanelKind::UsStockToken] {
             let (window, panel) = open_panel_window(cx, kind, 1_600.0, 1_100.0).await?;
             draw_frames(window, &panel, cx).await?;
-            let body = chart_body(&panel, cx);
+            let body = require_chart_body(chart_body(&panel, cx), "market panel")?;
             if (body - standard_body).abs() > 0.5 {
                 return Err(format!(
                     "market panel produced chart body {body:.1}px instead of {standard_body:.1}px"
@@ -1869,8 +2264,10 @@ mod tests {
                 .map_err(|error| error.to_string())?;
         }
 
+        run_full_app_min_width_check(cx).await?;
+
         eprintln!(
-            "headless runtime matrix: normal_body={normal_body:.1} compressed_body={compressed_body:.1} restored_body={restored_body:.1} initial_compressed_body={initial_compressed_body:.1} initial_restored_body={initial_restored_body:.1} canvas_right_narrow={narrow_right:.1} canvas_right_wide={wide_right:.1} states={}",
+            "headless runtime matrix: normal_body={normal_body:.1} compressed_body={compressed_body:.1} restored_body={restored_body:.1} zero_body={zero_body:.1} initial_compressed_body={initial_compressed_body:.1} initial_restored_body={initial_restored_body:.1} canvas_right_narrow={narrow_right:.1} canvas_right_wide={wide_right:.1} states={}",
             state_count
         );
         Ok(())

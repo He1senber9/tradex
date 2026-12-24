@@ -6,7 +6,7 @@
 use chrono::{DateTime, Utc};
 use gpui_kit::*;
 use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive as _;
+use rust_decimal::prelude::{FromPrimitive as _, ToPrimitive as _};
 
 use trade_contract::models::market::ExchangeKlineSeries;
 use trade_domain::models::market::{ExchangeKline, KlineInterval};
@@ -36,7 +36,8 @@ pub(super) const STATUS_SLOT_HEIGHT: f32 = 16.0;
 /// 顶部标题/周期切换行固定高度。
 pub(super) const HEADER_TOP_ROW_HEIGHT: f32 = 24.0;
 /// 图表卡片头部总固定高度（标题行 + 数据行 + 状态槽位 + 间距）。
-pub(super) const HEADER_HEIGHT: f32 = 68.0;
+pub(super) const HEADER_HEIGHT: f32 =
+    HEADER_TOP_ROW_HEIGHT + DATA_ROW_HEIGHT * 2.0 + STATUS_SLOT_HEIGHT + 8.0;
 /// 行情工作区固定高度。
 pub(super) const MARKET_WORKSPACE_HEIGHT: f32 = 560.0;
 /// 图表卡片内边距（与渲染 `p(px(CHART_CARD_PADDING))` 保持一致）。
@@ -67,17 +68,40 @@ const AXIS_LABEL_GAP: f32 = 6.0;
 // ---------------------------------------------------------------------------
 
 fn trim_fixed_text(text: &str) -> String {
-    let trimmed = text.trim_end_matches('0').trim_end_matches('.');
-    if trimmed.is_empty() || trimmed == "-" || trimmed == "-0" {
+    let mut normalized = String::new();
+    if let Some((whole, fraction)) = text.split_once('.') {
+        let fraction = fraction.trim_end_matches('0');
+        normalized.push_str(whole);
+        if !fraction.is_empty() {
+            normalized.push('.');
+            normalized.push_str(fraction);
+        }
+    } else {
+        normalized.push_str(text);
+    }
+    if normalized.is_empty() || normalized == "-" || normalized == "-0" {
         "0".to_owned()
     } else {
-        trimmed.to_owned()
+        normalized
     }
 }
 
 /// 按最多 4 位小数格式化价格，去除末尾多余的 0，不使用科学计数法。
 pub(super) fn format_price_decimal(value: Decimal) -> String {
-    trim_fixed_text(&format!("{value:.4}"))
+    // `Decimal::MAX` 等满量程值无法再扩到 4 位 scale，直接精确格式化会在
+    // rust_decimal 中容量溢出；对 Display 文本截取前 4 位小数即可保留既有口径。
+    let text = value.to_string();
+    let text = if let Some((whole, fraction)) = text.split_once('.') {
+        let fraction = &fraction[..fraction.len().min(4)];
+        if fraction.is_empty() {
+            whole.to_owned()
+        } else {
+            format!("{whole}.{fraction}")
+        }
+    } else {
+        text
+    };
+    trim_fixed_text(&text)
 }
 
 /// 按最多 4 位小数格式化价格；非有限值与负零统一回落为 `"0"`。
@@ -119,6 +143,7 @@ pub(super) fn kline_volume(value: Decimal) -> f32 {
 }
 
 /// 涨跌幅统一带正负号并保留 2 位小数，例如 `+1.23%` / `-0.50%`。
+#[cfg(test)]
 pub(super) fn format_change_percent(value: f32) -> String {
     let value = if value.is_finite() && value != 0.0 {
         value
@@ -126,6 +151,47 @@ pub(super) fn format_change_percent(value: f32) -> String {
         0.0
     };
     format!("{value:+.2}%")
+}
+
+/// `f64` 路径的涨跌幅格式，用于 Decimal 中间运算溢出时的数值降级。
+fn format_change_percent_f64(value: f64) -> String {
+    let value = if value.is_finite() && value != 0.0 {
+        value
+    } else {
+        0.0
+    };
+    format!("{value:+.2}%")
+}
+
+/// 计算相对基线的涨跌幅。
+///
+/// 优先使用 Decimal 的精确除法与乘法；仅在 Decimal 中间结果溢出时切换到
+/// `f64`，保留真实方向与量级，而不是静默回落为 `+0.00%`。
+fn decimal_change_percent(close: Decimal, baseline: Decimal) -> f64 {
+    if baseline <= Decimal::ZERO {
+        return 0.0;
+    }
+    if let Some(value) = close
+        .checked_sub(baseline)
+        .and_then(|change| change.checked_div(baseline))
+        .and_then(|ratio| ratio.checked_mul(Decimal::from(100)))
+        .and_then(|value| value.to_f32())
+        .filter(|value| value.is_finite())
+    {
+        return f64::from(value);
+    }
+
+    let Some(close) = close.to_f64() else {
+        return 0.0;
+    };
+    let Some(baseline) = baseline.to_f64() else {
+        return 0.0;
+    };
+    if baseline <= 0.0 {
+        return 0.0;
+    }
+    let value = (close - baseline) / baseline * 100.0;
+    if value.is_finite() { value } else { 0.0 }
 }
 
 /// 极值标记文案统一为 `高 <价格>` / `低 <价格>`。
@@ -220,6 +286,7 @@ pub(super) struct ChartLayout {
 }
 
 /// 根据工作区高度推导图表卡片主体可用高度。
+#[cfg(test)]
 pub(super) fn chart_body_height(workspace_height: f32) -> Option<f32> {
     if !workspace_height.is_finite() || workspace_height <= 0.0 {
         return None;
@@ -382,6 +449,11 @@ impl CandlePlot {
     #[cfg(test)]
     pub(super) fn from_parts(left: f32, width: f32) -> Self {
         Self { left, width }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_unset(&self) -> bool {
+        self.width <= 0.0
     }
 
     fn slot_mapping(&self, total: usize) -> Option<ChartMapping> {
@@ -598,6 +670,37 @@ fn paint_vertical_grid(
     }
 }
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HorizontalPaintKind {
+    Grid,
+    RsiReference,
+}
+
+#[cfg(test)]
+pub(super) mod paint_probe {
+    use std::cell::RefCell;
+
+    use super::HorizontalPaintKind;
+
+    thread_local! {
+        static HORIZONTAL_WIDTHS: RefCell<Vec<(HorizontalPaintKind, f32)>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(kind: HorizontalPaintKind, width: f32) {
+        HORIZONTAL_WIDTHS.with_borrow_mut(|widths| widths.push((kind, width)));
+    }
+
+    pub(crate) fn reset() {
+        HORIZONTAL_WIDTHS.with_borrow_mut(Vec::clear);
+    }
+
+    pub(crate) fn take() -> Vec<(HorizontalPaintKind, f32)> {
+        HORIZONTAL_WIDTHS.with_borrow_mut(std::mem::take)
+    }
+}
+
 /// 在绘图区绘制等距水平参考线（不包含上下边界）。
 fn paint_horizontal_grid(
     left: f32,
@@ -611,6 +714,8 @@ fn paint_horizontal_grid(
     if divisions < 2 || width <= 0.0 || height <= 0.0 {
         return;
     }
+    #[cfg(test)]
+    paint_probe::record(HorizontalPaintKind::Grid, width);
     for index in 1..divisions {
         let y = top + height * index as f32 / divisions as f32;
         window.paint_quad(fill(
@@ -746,17 +851,26 @@ pub(super) fn build_intraday_points(items: &[ExchangeKline]) -> Vec<IntradayPoin
                 .checked_mul(volume_decimal)
                 .and_then(|value| cumulative_turnover_decimal.checked_add(value));
             let next_volume = cumulative_volume_decimal.checked_add(volume_decimal);
-            if let (Some(turnover), Some(total_volume)) = (next_turnover, next_volume) {
-                cumulative_turnover_decimal = turnover;
-                cumulative_volume_decimal = total_volume;
-            }
-            let average_decimal = if cumulative_volume_decimal > Decimal::ZERO {
-                cumulative_turnover_decimal
-                    .checked_div(cumulative_volume_decimal)
-                    .unwrap_or(close_decimal)
-            } else {
-                close_decimal
-            };
+            let average_decimal =
+                if let (Some(turnover), Some(total_volume)) = (next_turnover, next_volume) {
+                    cumulative_turnover_decimal = turnover;
+                    cumulative_volume_decimal = total_volume;
+                    if cumulative_volume_decimal > Decimal::ZERO {
+                        cumulative_turnover_decimal
+                            .checked_div(cumulative_volume_decimal)
+                            .unwrap_or(close_decimal)
+                    } else {
+                        close_decimal
+                    }
+                } else {
+                    // Decimal 累计一旦溢出，就同步清空 Decimal 与 f64 路径，
+                    // 并用当前曲线均价回填本条展示值，避免后续点继续基于旧累计。
+                    cumulative_turnover_decimal = Decimal::ZERO;
+                    cumulative_volume_decimal = Decimal::ZERO;
+                    cumulative_turnover = 0.0;
+                    cumulative_volume = 0.0;
+                    Decimal::from_f32(average).unwrap_or(close_decimal)
+                };
             IntradayPoint {
                 close,
                 high,
@@ -909,18 +1023,7 @@ impl ChartHeaderModel {
         let fields = if is_intraday {
             let point = *points.get(selected)?;
             let baseline = items[0].open;
-            let pct = if baseline > Decimal::ZERO {
-                point
-                    .close_decimal
-                    .checked_sub(baseline)
-                    .and_then(|change| change.checked_mul(Decimal::from(100)))
-                    .and_then(|change| change.checked_div(baseline))
-                    .and_then(|value| value.to_f32())
-                    .filter(|value| value.is_finite())
-                    .unwrap_or(0.0)
-            } else {
-                0.0
-            };
+            let pct = decimal_change_percent(point.close_decimal, baseline);
             let tone = if pct >= 0.0 {
                 HeaderTone::Bullish
             } else {
@@ -939,7 +1042,7 @@ impl ChartHeaderModel {
                 },
                 HeaderField {
                     label: "涨跌",
-                    value: format_change_percent(pct),
+                    value: format_change_percent_f64(pct),
                     tone,
                 },
                 HeaderField {
@@ -1050,7 +1153,6 @@ pub(super) fn paint_candles(
     let visible = &items[start..end];
     let left = geometry.left;
     let top = bounds.origin.y.as_f32();
-    let width = bounds.size.width.as_f32();
     let height = bounds.size.height.as_f32();
     let plot_width = geometry.plot_width;
 
@@ -1071,7 +1173,7 @@ pub(super) fn paint_candles(
     let y_of = |price: f32| top + pad + (max_price - price) / range * plot_height;
 
     // 背景网格先行绘制，避免遮挡蜡烛。
-    paint_horizontal_grid(left, top, width, height, 4, palette.grid, window);
+    paint_horizontal_grid(left, top, plot_width, height, 4, palette.grid, window);
     paint_vertical_grid(&geometry.ticks, top, height, palette.grid, window);
 
     let slot = CANDLE_SLOT_WIDTH;
@@ -1212,7 +1314,6 @@ pub(super) fn paint_intraday(
     };
     let left = geometry.left;
     let top = bounds.origin.y.as_f32();
-    let width = bounds.size.width.as_f32();
     let height = bounds.size.height.as_f32();
     let plot_width = geometry.plot_width;
 
@@ -1245,7 +1346,7 @@ pub(super) fn paint_intraday(
     let y_of = |price: f32| top + pad + (max_price - price) / range * plot_height;
     let x_of = |index: usize| mapping.x_of(index).unwrap_or(left);
 
-    paint_horizontal_grid(left, top, width, height, 4, palette.grid, window);
+    paint_horizontal_grid(left, top, plot_width, height, 4, palette.grid, window);
     paint_vertical_grid(&geometry.ticks, top, height, palette.grid, window);
     if let Some(baseline) = baseline
         && baseline.is_finite()
@@ -1408,15 +1509,7 @@ pub(super) fn paint_intraday_volume(
     let height = bounds.size.height.as_f32();
     let plot_width = geometry.plot_width;
 
-    paint_horizontal_grid(
-        left,
-        top,
-        bounds.size.width.as_f32(),
-        height,
-        2,
-        palette.grid,
-        window,
-    );
+    paint_horizontal_grid(left, top, plot_width, height, 2, palette.grid, window);
     paint_vertical_grid(&geometry.ticks, top, height, palette.grid, window);
 
     let max_volume = points
@@ -1754,10 +1847,10 @@ pub(super) fn paint_volume(
     }
     let left = geometry.left;
     let top = bounds.origin.y.as_f32();
-    let width = bounds.size.width.as_f32();
     let height = bounds.size.height.as_f32();
+    let plot_width = geometry.plot_width;
 
-    paint_horizontal_grid(left, top, width, height, 4, palette.grid, window);
+    paint_horizontal_grid(left, top, plot_width, height, 4, palette.grid, window);
     paint_vertical_grid(&geometry.ticks, top, height, palette.grid, window);
 
     let max_volume = items[start..end]
@@ -1867,8 +1960,8 @@ pub(super) fn paint_macd(
     }
     let left = geometry.left;
     let top = bounds.origin.y.as_f32();
-    let width = bounds.size.width.as_f32();
     let height = bounds.size.height.as_f32();
+    let plot_width = geometry.plot_width;
 
     let max_abs = macd.dif[start..end]
         .iter()
@@ -1882,7 +1975,7 @@ pub(super) fn paint_macd(
     let scale = ((height / 2.0) - 2.0).max(1.0) / max_abs;
     let y_of = |value: f32| center_y - value * scale;
 
-    paint_horizontal_grid(left, top, width, height, 4, palette.grid, window);
+    paint_horizontal_grid(left, top, plot_width, height, 4, palette.grid, window);
     paint_vertical_grid(&geometry.ticks, top, height, palette.grid, window);
 
     let bar_width = macd_histogram_bar_width(geometry.plot_width, total, mode);
@@ -1968,22 +2061,24 @@ pub(super) fn paint_rsi(
     }
     let left = geometry.left;
     let top = bounds.origin.y.as_f32();
-    let width = bounds.size.width.as_f32();
     let height = bounds.size.height.as_f32();
+    let plot_width = geometry.plot_width;
 
     let y_of = |value: f32| {
         let value = if value.is_finite() { value } else { 50.0 };
         top + (100.0 - value.clamp(0.0, 100.0)) / 100.0 * height
     };
 
-    paint_horizontal_grid(left, top, width, height, 4, palette.grid, window);
+    paint_horizontal_grid(left, top, plot_width, height, 4, palette.grid, window);
     paint_vertical_grid(&geometry.ticks, top, height, palette.grid, window);
     for level in [RSI_OVERBOUGHT, RSI_OVERSOLD] {
+        #[cfg(test)]
+        paint_probe::record(HorizontalPaintKind::RsiReference, plot_width);
         let y = y_of(level);
         window.paint_quad(fill(
             Bounds {
                 origin: point(px(left), px(y - 0.5)),
-                size: size(px(width), px(1.0)),
+                size: size(px(plot_width), px(1.0)),
             },
             palette.crosshair,
         ));
@@ -2082,6 +2177,7 @@ mod tests {
     use chrono::{DateTime, TimeZone as _, Utc};
     use gpui_kit::{Bounds, Pixels, point, px, size};
     use rust_decimal::Decimal;
+    use rust_decimal::prelude::FromPrimitive as _;
     use std::str::FromStr as _;
     use trade_domain::models::market::{ExchangeKline, KlineInterval};
 
@@ -2140,6 +2236,7 @@ mod tests {
         let text = format_price_decimal(huge);
         assert!(!text.contains('e') && !text.contains('E'));
         assert!(text.starts_with("123456789012345678901234.5"));
+        assert_eq!(format_price_decimal(Decimal::MAX), Decimal::MAX.to_string());
     }
 
     #[test]
@@ -2763,6 +2860,75 @@ mod tests {
         assert_eq!(points[2].average, 11.25);
         assert!(points[0].bullish);
         assert!(!points[2].bullish);
+    }
+
+    #[test]
+    fn intraday_decimal_overflow_falls_back_and_resets_cumulative_state() {
+        let time = DateTime::from_timestamp(1_766_044_800, 0).unwrap();
+        let make = |open: Decimal, close: Decimal, volume: Decimal| ExchangeKline {
+            open_time: time,
+            open,
+            high: close,
+            low: open.min(close),
+            close,
+            volume,
+        };
+        let items = [
+            make(Decimal::from(100), Decimal::from(100), Decimal::from(1)),
+            make(Decimal::MAX, Decimal::MAX, Decimal::from(2)),
+            make(Decimal::from(10), Decimal::from(10), Decimal::from(1)),
+        ];
+
+        let points = build_intraday_points(&items);
+        let expected_fallback =
+            Decimal::from_f32(points[1].average).expect("finite f32 average converts to Decimal");
+        assert_eq!(points[1].average_decimal, expected_fallback);
+        assert!(points[1].average_decimal > Decimal::from(100));
+        assert!(points[1].average.is_finite());
+
+        // 溢出后 f64 与 Decimal 累计同时重置，下一条普通数据重新收敛。
+        assert_eq!(points[2].average, 10.0);
+        assert_eq!(points[2].average_decimal, Decimal::from(10));
+        let header = ChartHeaderModel::from_items_with_points(
+            true,
+            KlineInterval::OneMinute,
+            &items,
+            &points,
+            Some(1),
+        )
+        .expect("header model");
+        assert_eq!(
+            header.fields[1].value,
+            format_price_decimal(points[1].average_decimal)
+        );
+        assert_ne!(header.fields[1].value, "100");
+    }
+
+    #[test]
+    fn intraday_change_percent_overflow_keeps_direction_and_scale() {
+        let item = ExchangeKline {
+            open_time: DateTime::from_timestamp(1_766_044_800, 0).unwrap(),
+            open: Decimal::from(1),
+            high: Decimal::MAX,
+            low: Decimal::from(1),
+            close: Decimal::MAX,
+            volume: Decimal::from(1),
+        };
+        let items = [item];
+        let points = build_intraday_points(&items);
+        let header = ChartHeaderModel::from_items_with_points(
+            true,
+            KlineInterval::OneMinute,
+            &items,
+            &points,
+            None,
+        )
+        .expect("header model");
+        let change = &header.fields[2];
+        assert_eq!(change.tone, HeaderTone::Bullish);
+        assert!(change.value.starts_with('+'));
+        assert_ne!(change.value, "+0.00%");
+        assert!(change.value.ends_with('%'));
     }
 
     #[test]
