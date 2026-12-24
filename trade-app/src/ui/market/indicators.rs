@@ -26,13 +26,13 @@ impl MacdSeries {
         let dif: Vec<f32> = fast
             .iter()
             .zip(&slow)
-            .map(|(fast, slow)| fast - slow)
+            .map(|(fast, slow)| finite_or_zero(fast - slow))
             .collect();
         let dea = ema(&dif, 9);
         let histogram: Vec<f32> = dif
             .iter()
             .zip(&dea)
-            .map(|(dif, dea)| (dif - dea) * 2.0)
+            .map(|(dif, dea)| finite_or_zero((dif - dea) * 2.0))
             .collect();
         Self {
             dif,
@@ -74,18 +74,20 @@ impl RsiSeries {
         let mut avg_gain = 0.0_f32;
         let mut avg_loss = 0.0_f32;
         for index in 1..closes.len() {
-            let change = closes[index] - closes[index - 1];
+            let previous = finite_or_zero(closes[index - 1]);
+            let current = finite_or_zero(closes[index]);
+            let change = finite_or_zero(current - previous);
             let gain = change.max(0.0);
             let loss = (-change).max(0.0);
             if index <= period {
                 // 预热阶段样本不足，按已有变化量的简单平均逐步累积。
                 let count = index as f32;
-                avg_gain += (gain - avg_gain) / count;
-                avg_loss += (loss - avg_loss) / count;
+                avg_gain = finite_or_zero(avg_gain + (gain - avg_gain) / count);
+                avg_loss = finite_or_zero(avg_loss + (loss - avg_loss) / count);
             } else {
                 let period = period as f32;
-                avg_gain = (avg_gain * (period - 1.0) + gain) / period;
-                avg_loss = (avg_loss * (period - 1.0) + loss) / period;
+                avg_gain = finite_or_zero((avg_gain * (period - 1.0) + gain) / period);
+                avg_loss = finite_or_zero((avg_loss * (period - 1.0) + loss) / period);
             }
             values.push(rsi_value(avg_gain, avg_loss));
         }
@@ -118,16 +120,21 @@ fn ema(values: &[f32], period: usize) -> Vec<f32> {
     }
     let alpha = 2.0 / (period as f32 + 1.0);
     let mut result = Vec::with_capacity(values.len());
-    let mut previous = values[0];
+    let mut previous = finite_or_zero(values[0]);
     for (index, value) in values.iter().copied().enumerate() {
+        let value = finite_or_zero(value);
         if index == 0 {
             previous = value;
         } else {
-            previous = alpha * value + (1.0 - alpha) * previous;
+            previous = finite_or_zero(alpha * value + (1.0 - alpha) * previous);
         }
         result.push(previous);
     }
     result
+}
+
+fn finite_or_zero(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
 }
 
 #[cfg(test)]
@@ -184,6 +191,31 @@ mod tests {
         let rsi = RsiSeries::from_klines(&items);
         assert_eq!(rsi.len(), 40);
         assert!(rsi.values.iter().all(|value| (value - 50.0).abs() < 1e-4));
+    }
+
+    #[test]
+    fn indicators_stay_finite_for_extreme_or_non_finite_inputs() {
+        let max = "79228162514264337593543950335".parse::<Decimal>().unwrap();
+        let min = "-79228162514264337593543950335".parse::<Decimal>().unwrap();
+        let items: Vec<_> = (0..40)
+            .map(|index| {
+                let value = if index % 2 == 0 { max } else { min };
+                ExchangeKline {
+                    open_time: DateTime::from_timestamp(1_766_044_800 + index * 60, 0).unwrap(),
+                    open: value,
+                    high: value,
+                    low: value,
+                    close: value,
+                    volume: Decimal::ONE,
+                }
+            })
+            .collect();
+        let macd = MacdSeries::from_klines(&items);
+        let rsi = RsiSeries::from_klines(&items);
+        assert!(macd.dif.iter().all(|value| value.is_finite()));
+        assert!(macd.dea.iter().all(|value| value.is_finite()));
+        assert!(macd.histogram.iter().all(|value| value.is_finite()));
+        assert!(rsi.values.iter().all(|value| value.is_finite()));
     }
 
     #[test]
