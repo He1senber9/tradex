@@ -21,9 +21,10 @@
 
 1. 判断需求类型（`feature` / `bugfix` / `refactor` / `docs` / `chore`），提炼简洁中文标题。
 2. 在仓库根目录执行 `teamctl task new --type <type> --title "<标题>"`，从输出中记录 `task_id` 与 `worktree` 路径；然后进入该 worktree。
-3. 把用户原始需求整理后写入 `<worktree>/docs/tasks/<task-id>/brief.md` 的“背景与目标”部分。
+3. 把用户原始需求整理后写入 `<worktree>/docs/tasks/<task-id>/brief.md` 的“背景与问题”部分，不要保留 `TODO` 或 `{{...}}` 模板占位符。
 4. 在 worktree 中按状态机推进：
-   - `teamctl run <task-id> --tool <tool> --role product`，生成正式 `brief.md`。
+   - `teamctl run <task-id> --tool <tool> --role product`，由 Product Agent 按 `agent-team/roles/product.md` 与用户确认需求并生成标准 `brief.md`。
+   - 校验需求文档：`teamctl requirement check <task-id>`；未通过或仍有待确认问题时先与用户澄清并修订，不能推进。
    - `teamctl task advance <task-id>` 进入 `planned`。
    - `teamctl run <task-id> --tool <tool> --role architect`，生成 `design.md`。
    - 向用户汇报 `design.md` 摘要、影响范围、测试策略、风险和待确认项，请求人工确认设计评审（`design_review`）。
