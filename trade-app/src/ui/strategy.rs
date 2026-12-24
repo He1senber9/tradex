@@ -19,7 +19,7 @@ use rust_decimal::prelude::ToPrimitive as _;
 use serde_json::Value;
 use uuid::Uuid;
 
-use trade_contract::models::backtest::{BacktestResponse, CreateBacktestRequest};
+use trade_contract::models::backtest::{BacktestResponse, BacktestSummary, CreateBacktestRequest};
 use trade_contract::models::strategy::{
     CreateStrategyRequest, StrategyResponse, UpdateStrategyRequest,
 };
@@ -30,6 +30,7 @@ use crate::ui::PanelStatus;
 use crate::ui::table::{PaginationState, paginated_table, pagination_controls};
 
 const PAGE_SIZE: u32 = 10;
+const HISTORY_PAGE_SIZE: u32 = 10;
 
 struct StrategyRows {
     rows: Vec<StrategyResponse>,
@@ -159,6 +160,14 @@ pub struct StrategyPanel {
     backtest_loading: bool,
     backtest_result: Option<BacktestResponse>,
     backtest_error: Option<String>,
+    history_open: bool,
+    history_page: u32,
+    history_total: i64,
+    history_items: Vec<BacktestSummary>,
+    history_loading: bool,
+    history_error: Option<String>,
+    history_detail: Option<BacktestResponse>,
+    history_detail_loading: bool,
     gateway: Option<Arc<dyn StrategyGateway>>,
     table: Entity<TableState<StrategyRows>>,
     pagination: PaginationState,
@@ -241,6 +250,14 @@ impl StrategyPanel {
             backtest_loading: false,
             backtest_result: None,
             backtest_error: None,
+            history_open: false,
+            history_page: 1,
+            history_total: 0,
+            history_items: Vec::new(),
+            history_loading: false,
+            history_error: None,
+            history_detail: None,
+            history_detail_loading: false,
             gateway: None,
             table,
             pagination: PaginationState::new(),
@@ -258,6 +275,14 @@ impl StrategyPanel {
         self.gateway = gateway;
         self.pagination.reset();
         self.editing = None;
+        self.history_open = false;
+        self.history_page = 1;
+        self.history_total = 0;
+        self.history_items.clear();
+        self.history_loading = false;
+        self.history_error = None;
+        self.history_detail = None;
+        self.history_detail_loading = false;
         self.table.update(cx, |table, cx| {
             table.delegate_mut().rows.clear();
             cx.notify();
@@ -603,6 +628,403 @@ impl StrategyPanel {
         .detach();
     }
 
+    fn open_history(&mut self, cx: &mut Context<Self>) {
+        self.history_open = true;
+        self.history_detail = None;
+        self.history_detail_loading = false;
+        self.history_error = None;
+        self.history_items.clear();
+        self.history_total = 0;
+        self.history_page = 1;
+        if self.gateway.is_none() {
+            self.history_error = Some("请先连接服务".to_owned());
+            self.status = PanelStatus::Error("请先连接服务".to_owned());
+            cx.notify();
+            return;
+        }
+        self.load_history_page(1, cx);
+    }
+
+    fn close_history(&mut self, cx: &mut Context<Self>) {
+        self.history_open = false;
+        self.history_loading = false;
+        self.history_error = None;
+        self.history_items.clear();
+        self.history_total = 0;
+        self.history_detail = None;
+        self.history_detail_loading = false;
+        cx.notify();
+    }
+
+    fn close_history_detail(&mut self, cx: &mut Context<Self>) {
+        self.history_detail = None;
+        self.history_detail_loading = false;
+        self.history_error = None;
+        cx.notify();
+    }
+
+    fn load_history_page(&mut self, page: u32, cx: &mut Context<Self>) {
+        let Some(gateway) = self.gateway.clone() else {
+            self.history_error = Some("请先连接服务".to_owned());
+            cx.notify();
+            return;
+        };
+        self.history_page = page;
+        self.history_loading = true;
+        self.history_error = None;
+        self.history_detail = None;
+        self.history_detail_loading = false;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { gateway.list_backtests(page, HISTORY_PAGE_SIZE) })
+                .await;
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |panel, cx| {
+                    panel.history_loading = false;
+                    match result {
+                        Ok(page_data) => {
+                            panel.history_page = page_data.page;
+                            panel.history_total = page_data.total;
+                            panel.history_items = page_data.items;
+                            panel.history_error = None;
+                            panel.status = PanelStatus::Ready;
+                        }
+                        Err(error) => {
+                            let message = error.to_string();
+                            panel.history_items.clear();
+                            panel.history_total = 0;
+                            panel.history_error = Some(message.clone());
+                            panel.status = PanelStatus::Error(message);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_history_detail(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(gateway) = self.gateway.clone() else {
+            self.history_error = Some("请先连接服务".to_owned());
+            cx.notify();
+            return;
+        };
+        self.history_detail = None;
+        self.history_detail_loading = true;
+        self.history_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { gateway.get_backtest(id) })
+                .await;
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |panel, cx| {
+                    panel.history_detail_loading = false;
+                    match result {
+                        Ok(detail) => {
+                            panel.history_detail = Some(detail);
+                            panel.history_error = None;
+                        }
+                        Err(error) => {
+                            panel.history_detail = None;
+                            panel.history_error = Some(error.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn backtest_result_view(
+        &self,
+        result: &BacktestResponse,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let metrics = &result.metrics;
+        let mut view = v_flex()
+            .gap_3()
+            .child(div().h(px(1.)).w_full().bg(border))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_4()
+                    .child(format!("最终权益 {}", format_decimal(metrics.final_equity)))
+                    .child(format!(
+                        "总收益率 {}%",
+                        format_decimal(metrics.total_return_pct)
+                    ))
+                    .child(format!(
+                        "最大回撤 {}%",
+                        format_decimal(metrics.max_drawdown_pct)
+                    ))
+                    .child(format!("胜率 {}%", format_decimal(metrics.win_rate_pct)))
+                    .child(format!("交易次数 {}", metrics.trade_count)),
+            );
+        if result.equity.len() >= 2 {
+            let equities: Vec<f32> = result
+                .equity
+                .iter()
+                .map(|point| point.equity.to_f32().unwrap_or_default())
+                .collect();
+            let curve_color = cx.theme().chart_bullish;
+            view = view.child(
+                div().h(px(120.)).w_full().child(
+                    canvas(
+                        move |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            paint_equity_curve(&bounds, &equities, border, curve_color, window);
+                        },
+                    )
+                    .size_full(),
+                ),
+            );
+        }
+        view = view.child(div().text_xs().text_color(muted).child("交易明细"));
+        if result.trades.is_empty() {
+            view = view.child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("本次回测没有成交记录"),
+            );
+        }
+        for trade in result.trades.iter().take(10) {
+            view = view.child(div().text_xs().child(format!(
+                "{} -> {}  开 {} 平 {}  数量 {}  PnL {} ({}%)",
+                trade.entry_time.format("%m-%d %H:%M"),
+                trade.exit_time.format("%m-%d %H:%M"),
+                format_decimal(trade.entry_price),
+                format_decimal(trade.exit_price),
+                format_decimal(trade.quantity),
+                format_decimal(trade.pnl),
+                format_decimal(trade.return_pct),
+            )));
+        }
+        view.child(div().text_xs().text_color(muted).child(format!(
+            "回测区间 {} ~ {} · 记录创建 {}",
+            result.start_time.format("%Y-%m-%d %H:%M"),
+            result.end_time.format("%Y-%m-%d %H:%M"),
+            result.created_at.format("%Y-%m-%d %H:%M"),
+        )))
+        .into_any_element()
+    }
+
+    fn history_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let mut card = v_flex()
+            .w(px(820.))
+            .max_h(px(760.))
+            .gap_3()
+            .p_5()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().background)
+            .id("backtest-history-scroll")
+            .overflow_y_scroll()
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(div().text_lg().child("回测历史"))
+                    .child(
+                        Button::new("close-backtest-history")
+                            .small()
+                            .label("关闭")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
+                                this.close_history(cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("按创建时间倒序展示历史回测记录，点击“查看详情”复盘完整结果。"),
+            );
+
+        if self.history_detail_loading {
+            card = card.child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("正在加载回测详情..."),
+            );
+        } else if let Some(detail) = &self.history_detail {
+            card = card
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new("back-backtest-history")
+                                .small()
+                                .label("返回列表")
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _: &mut Window, cx| {
+                                        this.close_history_detail(cx);
+                                    },
+                                )),
+                        )
+                        .child(div().text_sm().child(format!(
+                            "{} · {} · {}",
+                            detail.strategy_name,
+                            detail.symbol,
+                            detail.interval.label()
+                        ))),
+                )
+                .child(self.backtest_result_view(detail, cx));
+        } else {
+            if let Some(error) = &self.history_error {
+                card = card.child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error.clone()),
+                );
+            }
+            if self.history_loading {
+                card = card.child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("正在加载回测历史..."),
+                );
+            } else if self.history_items.is_empty() {
+                if self.history_error.is_none() {
+                    card = card.child(div().text_sm().text_color(muted).child("暂无回测历史记录"));
+                }
+            } else {
+                for (row, item) in self.history_items.iter().enumerate() {
+                    let metrics = &item.metrics;
+                    let id = item.id;
+                    card = card.child(
+                        h_flex()
+                            .w_full()
+                            .gap_3()
+                            .items_center()
+                            .p_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(border)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(div().text_sm().child(format!(
+                                        "{} · {} · {}",
+                                        item.strategy_name, item.strategy_type, item.symbol
+                                    )))
+                                    .child(div().text_xs().text_color(muted).child(format!(
+                                        "{} ~ {} · 创建 {}",
+                                        item.start_time.format("%Y-%m-%d %H:%M"),
+                                        item.end_time.format("%Y-%m-%d %H:%M"),
+                                        item.created_at.format("%Y-%m-%d %H:%M"),
+                                    ))),
+                            )
+                            .child(div().text_xs().child(format!(
+                                "收益 {}% · 回撤 {}% · 胜率 {}% · 交易 {} 次",
+                                format_decimal(metrics.total_return_pct),
+                                format_decimal(metrics.max_drawdown_pct),
+                                format_decimal(metrics.win_rate_pct),
+                                metrics.trade_count,
+                            )))
+                            .child(
+                                Button::new(("view-backtest-history", row))
+                                    .xsmall()
+                                    .label("查看详情")
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, _: &mut Window, cx| {
+                                            this.open_history_detail(id, cx);
+                                        },
+                                    )),
+                            ),
+                    );
+                }
+                let total_pages =
+                    ((self.history_total.max(0) as u64 + u64::from(HISTORY_PAGE_SIZE) - 1)
+                        / u64::from(HISTORY_PAGE_SIZE))
+                    .max(1) as u32;
+                card = card.child(
+                    h_flex()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(div().text_xs().text_color(muted).child(format!(
+                            "第 {} / {} 页 · 共 {} 条",
+                            self.history_page, total_pages, self.history_total
+                        )))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("backtest-history-prev")
+                                        .small()
+                                        .label("上一页")
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, _: &mut Window, cx| {
+                                                if this.history_page > 1 {
+                                                    this.load_history_page(
+                                                        this.history_page - 1,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    Button::new("backtest-history-next")
+                                        .small()
+                                        .label("下一页")
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, _: &mut Window, cx| {
+                                                let total_pages = ((this.history_total.max(0)
+                                                    as u64
+                                                    + u64::from(HISTORY_PAGE_SIZE)
+                                                    - 1)
+                                                    / u64::from(HISTORY_PAGE_SIZE))
+                                                .max(1)
+                                                    as u32;
+                                                if this.history_page < total_pages {
+                                                    this.load_history_page(
+                                                        this.history_page + 1,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        )),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000066))
+            .child(card)
+            .into_any_element()
+    }
+
     fn backtest_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(strategy) = &self.backtest_strategy else {
             return div().into_any_element();
@@ -725,55 +1147,7 @@ impl StrategyPanel {
             );
         }
         if let Some(result) = &self.backtest_result {
-            let metrics = &result.metrics;
-            card = card.child(div().h(px(1.)).w_full().bg(border)).child(
-                h_flex()
-                    .w_full()
-                    .gap_4()
-                    .child(format!("最终权益 {}", format_decimal(metrics.final_equity)))
-                    .child(format!(
-                        "总收益率 {}%",
-                        format_decimal(metrics.total_return_pct)
-                    ))
-                    .child(format!(
-                        "最大回撤 {}%",
-                        format_decimal(metrics.max_drawdown_pct)
-                    ))
-                    .child(format!("胜率 {}%", format_decimal(metrics.win_rate_pct)))
-                    .child(format!("交易次数 {}", metrics.trade_count)),
-            );
-            if result.equity.len() >= 2 {
-                let equities: Vec<f32> = result
-                    .equity
-                    .iter()
-                    .map(|point| point.equity.to_f32().unwrap_or_default())
-                    .collect();
-                let curve_color = cx.theme().chart_bullish;
-                card = card.child(
-                    div().h(px(120.)).w_full().child(
-                        canvas(
-                            move |_, _, _| (),
-                            move |bounds, (), window, _| {
-                                paint_equity_curve(&bounds, &equities, border, curve_color, window);
-                            },
-                        )
-                        .size_full(),
-                    ),
-                );
-            }
-            card = card.child(div().text_xs().text_color(muted).child("交易明细"));
-            for trade in result.trades.iter().take(10) {
-                card = card.child(div().text_xs().child(format!(
-                    "{} -> {}  开 {} 平 {}  数量 {}  PnL {} ({}%)",
-                    trade.entry_time.format("%m-%d %H:%M"),
-                    trade.exit_time.format("%m-%d %H:%M"),
-                    format_decimal(trade.entry_price),
-                    format_decimal(trade.exit_price),
-                    format_decimal(trade.quantity),
-                    format_decimal(trade.pnl),
-                    format_decimal(trade.return_pct),
-                )));
-            }
+            card = card.child(self.backtest_result_view(result, cx));
         }
         card = card.child(
             h_flex()
@@ -842,6 +1216,14 @@ impl StrategyPanel {
                     .label("新建策略")
                     .on_click(cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
                         this.submit(cx);
+                    })),
+            )
+            .child(
+                Button::new("open-backtest-history")
+                    .small()
+                    .label("回测历史")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
+                        this.open_history(cx);
                     })),
             )
     }
@@ -1070,6 +1452,9 @@ impl Render for StrategyPanel {
         }
         if self.backtest_strategy.is_some() {
             root = root.child(self.backtest_modal(cx));
+        }
+        if self.history_open {
+            root = root.child(self.history_modal(cx));
         }
         root
     }

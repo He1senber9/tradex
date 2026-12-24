@@ -13,8 +13,8 @@ use trade_contract::models::{
 use trade_domain::models::market::{ExchangeMarket, KlineInterval};
 
 use crate::gateway::{
-    AuthGateway, GatewayError, HttpGateway, MarketGateway, PositionGateway, StrategyGateway,
-    StrategyTemplateGateway,
+    AuthGateway, BacktestGateway, GatewayError, HttpGateway, MarketGateway, PositionGateway,
+    StrategyGateway, StrategyTemplateGateway,
 };
 
 /// 启动只响应一次的本地 HTTP 服务，返回服务地址和捕获到的完整请求文本。
@@ -328,5 +328,30 @@ fn current_user_requests_auth_me() {
         request
             .to_ascii_lowercase()
             .contains("authorization: bearer session-token")
+    );
+}
+
+#[test]
+fn backtest_history_uses_expected_paths_and_query() {
+    let history_body = r#"{"items":[],"page":2,"page_size":5,"total":0}"#;
+    let (base_url, handle) = serve_once("200 OK", "application/json", history_body);
+    let page = gateway(base_url, "secret-token")
+        .list_backtests(2, 5)
+        .expect("list backtests succeeds");
+    assert_eq!(page.page, 2);
+    assert_eq!(page.page_size, 5);
+    let request = handle.join().expect("mock server finished");
+    assert!(request.starts_with("GET /api/v1/backtests?page=2&page_size=5 HTTP/1.1"));
+
+    let id = Uuid::nil();
+    let detail_body = r#"{"id":"00000000-0000-0000-0000-000000000000","strategy_id":"00000000-0000-0000-0000-000000000001","strategy_name":"Grid","strategy_type":"GRID","symbol":"BTC-USDT","interval":"1h","start_time":"2026-01-01T00:00:00Z","end_time":"2026-01-02T00:00:00Z","created_at":"2026-01-02T01:00:00Z","metrics":{"final_equity":"10000","total_return_pct":"0","max_drawdown_pct":"0","win_rate_pct":"0","trade_count":0},"trades":[],"equity":[]}"#;
+    let (base_url, handle) = serve_once("200 OK", "application/json", detail_body);
+    let detail = gateway(base_url, "secret-token")
+        .get_backtest(id)
+        .expect("get backtest succeeds");
+    assert_eq!(detail.id, id);
+    let request = handle.join().expect("mock server finished");
+    assert!(
+        request.starts_with("GET /api/v1/backtests/00000000-0000-0000-0000-000000000000 HTTP/1.1")
     );
 }
