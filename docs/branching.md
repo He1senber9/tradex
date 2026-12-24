@@ -70,7 +70,7 @@ GitHub 远端必须配置并由管理员按 [`branch-migration-checklist.md`](br
 | 非法版本分支名（`release/1.4`、`hotfix/1.4.0.1` 等） | 拒绝创建/同步 PR，错误提示期望 `x.y.z` 三段非负整数 | `branch.rs` 单测、`workflow.rs` 集成测试 |
 | 错误 PR 目标（普通任务 -> `master`、`release`/`hotfix` -> `dev`、`backmerge/*` -> 非 `dev`） | 拒绝流向并给出可操作错误，不推送/不创建 PR | `branch.rs`、`workflow.rs` |
 | 未知前缀或空分支名 | 拒绝，不静默归类或回退到默认分支 | `branch.rs` 单测、`workflow.rs` |
-| `dev`/`master`/`main` 作为 PR 源分支 | 拒绝，不推送、不调用 `gh pr create` | `workflow.rs` 集成测试 |
+| `dev` 作为任意 PR 源、`main` 作为任意 PR 源、`master` 作为非 `dev` 目标的 PR 源 | 拒绝，不推送、不调用 `gh pr create`；`master -> dev` 为合法 `BackMerge` 流向（需人工检查、不自动合并） | `workflow.rs` 集成测试 |
 | 基线分支或目标分支不存在 | 明确报错，不留下任务目录/分支/worktree 半成品，不推送；仅本地存在同名目标分支不算远端存在 | `workflow.rs` 集成测试 |
 | 回合并冲突 | 流程停止在人工处理，在回合并 PR 或 `backmerge/*` 辅助分支解决冲突并重新通过 CI，禁止 force push | 检查单人工核对 |
 | CI 失败或评审未通过 | 保持 PR 打开，修复后重跑检查/评审；不得自动合并生产分支 | 检查单、`teamctl pr auto`（生产流向返回 `skipped`） |
