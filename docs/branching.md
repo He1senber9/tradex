@@ -17,7 +17,7 @@
 
 - `team.yaml` 中 `default_branch: dev`，`branch_policy` 固定 `integration: dev`、`production: master`、`release_prefix: release/`、`hotfix_prefix: hotfix/`、`backmerge_prefix: backmerge/`、`version_segments: 3`。
 - `x.y.z` 必须是恰好三段非负 ASCII 整数，例如 `release/1.4.0`、`hotfix/0.0.1`。`release/1.4`、`release/1.4.0.1`、`release/v1.4.0`、`release/1.4.0-beta`、`release/`、`hotfix/a.b.c` 均非法。
-- 普通任务前缀由 `config/team.yaml` 的 `branch_prefixes` 配置，不得与 `release/`、`hotfix/` 或长期分支名冲突。
+- 普通任务前缀由 `config/team.yaml` 的 `branch_prefixes` 配置，不得与 `release/`、`hotfix/`、`backmerge/` 或长期分支名冲突。
 
 ## 合入与回合并规则
 
@@ -55,7 +55,7 @@ GitHub 远端必须配置并由管理员按 [`branch-migration-checklist.md`](br
 - 仓库默认分支为 `dev`。
 - `master`、`dev` 启用保护：禁止直接推送、禁止 force push、禁止删除；合并必须通过 PR 并满足必需 CI 状态检查。
 - `master` 仅接受来自 `release/x.y.z` 或 `hotfix/x.y.z` 的 PR；GitHub 原生规则无法完整限制源分支类型，由 `teamctl` 预检、评审与发布/热修检查单双重约束。
-- `dev` 接受普通任务分支与 `master -> dev` 回合并 PR。
+- `dev` 接受普通任务分支、`master -> dev` 回合并 PR 与 `backmerge/* -> dev` 回合并 PR。
 - `release/**`、`hotfix/**` 存续期间至少禁止 force push 与删除，合入与清理遵循检查单。
 - `.github/workflows/ci.yml` 的 `push` 与 `pull_request` 触发分支为 `master`、`dev`、`release/**`、`hotfix/**`，保留 `merge_group`、Linux `test` 与 Windows `cross-platform (windows-latest)` 检查及步骤。
 - `.github/workflows/macos.yml` 的 `push` 覆盖 `master`、`dev`、`release/**`、`hotfix/**`，保留每日 `schedule` 与 `workflow_dispatch`。
