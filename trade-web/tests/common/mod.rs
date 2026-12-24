@@ -19,12 +19,18 @@ use uuid::Uuid;
 use trade_web::{
     health::ReadinessCheck,
     models::{
-        auth::UserSession, market::MarketQuote, order::Order, position::Position,
-        strategy::Strategy, strategy_template::StrategyTemplate, user::User,
+        auth::UserSession,
+        backtest::BacktestRun,
+        market::{ExchangeKline, MarketQuote},
+        order::Order,
+        position::Position,
+        strategy::Strategy,
+        strategy_template::StrategyTemplate,
+        user::User,
     },
     repository::{
-        MarketQuoteRepository, MarketQuoteUpdate, OrderRepository, OrderStatusUpdate,
-        PositionRepository, PositionUpdate, RepositoryError, StrategyRepository,
+        BacktestRepository, MarketQuoteRepository, MarketQuoteUpdate, OrderRepository,
+        OrderStatusUpdate, PositionRepository, PositionUpdate, RepositoryError, StrategyRepository,
         StrategyTemplateRepository, StrategyTemplateUpdate, StrategyUpdate, UserRepository,
         UserUpdate,
     },
@@ -808,6 +814,132 @@ impl StrategyTemplateRepository for InMemoryStrategyTemplateRepository {
                 .expect("template repository lock poisoned")
                 .remove(&id)
                 .is_some())
+        })
+    }
+}
+
+#[derive(Clone)]
+struct CachedKline {
+    exchange: String,
+    symbol: String,
+    interval: String,
+    kline: ExchangeKline,
+}
+
+#[derive(Clone, Default)]
+/// 线程安全的内存回测仓储，用于 API 与仓储契约测试。
+pub struct InMemoryBacktestRepository {
+    klines: Arc<Mutex<Vec<CachedKline>>>,
+    runs: Arc<Mutex<Vec<BacktestRun>>>,
+}
+
+impl BacktestRepository for InMemoryBacktestRepository {
+    fn load_klines(
+        &self,
+        exchange: String,
+        symbol: String,
+        interval: String,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Vec<ExchangeKline>, RepositoryError>> {
+        let klines = self.klines.clone();
+        Box::pin(async move {
+            let mut rows: Vec<ExchangeKline> = klines
+                .lock()
+                .expect("backtest kline cache lock poisoned")
+                .iter()
+                .filter(|entry| {
+                    entry.exchange == exchange
+                        && entry.symbol == symbol
+                        && entry.interval == interval
+                        && entry.kline.open_time >= start
+                        && entry.kline.open_time <= end
+                })
+                .map(|entry| entry.kline.clone())
+                .collect();
+            rows.sort_by_key(|kline| kline.open_time);
+            Ok(rows)
+        })
+    }
+
+    fn save_klines(
+        &self,
+        exchange: String,
+        symbol: String,
+        interval: String,
+        klines: Vec<ExchangeKline>,
+    ) -> BoxFuture<'_, Result<(), RepositoryError>> {
+        let cache = self.klines.clone();
+        Box::pin(async move {
+            let mut guard = cache.lock().expect("backtest kline cache lock poisoned");
+            for kline in klines {
+                if let Some(existing) = guard.iter_mut().find(|entry| {
+                    entry.exchange == exchange
+                        && entry.symbol == symbol
+                        && entry.interval == interval
+                        && entry.kline.open_time == kline.open_time
+                }) {
+                    existing.kline = kline;
+                } else {
+                    guard.push(CachedKline {
+                        exchange: exchange.clone(),
+                        symbol: symbol.clone(),
+                        interval: interval.clone(),
+                        kline,
+                    });
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn save_run(&self, run: BacktestRun) -> BoxFuture<'_, Result<(), RepositoryError>> {
+        let runs = self.runs.clone();
+        Box::pin(async move {
+            runs.lock().expect("backtest run lock poisoned").push(run);
+            Ok(())
+        })
+    }
+
+    fn list(
+        &self,
+        limit: i64,
+        offset: i64,
+        strategy_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<(Vec<BacktestRun>, i64), RepositoryError>> {
+        let runs = self.runs.clone();
+        Box::pin(async move {
+            let guard = runs.lock().expect("backtest run lock poisoned");
+            let mut items: Vec<BacktestRun> = guard
+                .iter()
+                .filter(|run| strategy_id.is_none_or(|id| run.strategy_id == id))
+                .cloned()
+                .collect();
+            items.sort_by(|left, right| {
+                right
+                    .created_at
+                    .cmp(&left.created_at)
+                    .then_with(|| right.id.cmp(&left.id))
+            });
+            let total = items.len() as i64;
+            let page = items
+                .into_iter()
+                .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+                .take(usize::try_from(limit).unwrap_or(0))
+                .collect();
+            Ok((page, total))
+        })
+    }
+
+    fn find_by_id(&self, id: Uuid) -> BoxFuture<'_, Result<Option<BacktestRun>, RepositoryError>> {
+        let runs = self.runs.clone();
+        Box::pin(async move {
+            Ok(runs
+                .lock()
+                .expect("backtest run lock poisoned")
+                .iter()
+                .find(|run| run.id == id)
+                .cloned())
         })
     }
 }

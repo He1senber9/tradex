@@ -3,7 +3,7 @@
 //! 上层依赖仓储 trait 而不是具体 PostgreSQL 类型，使业务逻辑可通过内存仓储
 //! 进行快速测试，同时保留生产环境的 SQL 实现。
 
-pub(crate) mod backtest_repository;
+mod backtest_repository;
 pub(crate) mod exchange_proxy_repository;
 mod market_repository;
 mod order_repository;
@@ -14,6 +14,7 @@ mod strategy_repository;
 mod strategy_template_repository;
 mod user_repository;
 
+pub use backtest_repository::{BacktestRepository, PgBacktestRepository};
 pub(crate) use exchange_proxy_repository::{ExchangeProxyRepository, PgExchangeProxyRepository};
 pub use market_repository::{MarketQuoteRepository, MarketQuoteUpdate, PgMarketQuoteRepository};
 pub use order_repository::{OrderRepository, OrderStatusUpdate, PgOrderRepository};

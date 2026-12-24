@@ -64,6 +64,11 @@ pub(crate) struct StrategyNotFound(ErrorBody);
 #[response(status = 404)]
 pub(crate) struct StrategyTemplateNotFound(ErrorBody);
 
+/// 回测记录不存在
+#[derive(IntoResponses)]
+#[response(status = 404)]
+pub(crate) struct BacktestNotFound(ErrorBody);
+
 /// 邮箱已存在
 #[derive(IntoResponses)]
 #[response(status = 409)]
@@ -128,6 +133,11 @@ pub(crate) struct InvalidStrategyId(ErrorBody);
 #[derive(IntoResponses)]
 #[response(status = 422)]
 pub(crate) struct InvalidStrategyTemplateId(ErrorBody);
+
+/// 回测记录 ID 格式无效
+#[derive(IntoResponses)]
+#[response(status = 422)]
+pub(crate) struct InvalidBacktestId(ErrorBody);
 
 /// 状态变更无效
 #[derive(IntoResponses)]

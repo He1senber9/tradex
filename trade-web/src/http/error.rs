@@ -87,6 +87,7 @@ impl IntoResponse for HttpError {
             AppError::StrategyTemplateNotFound => {
                 (StatusCode::NOT_FOUND, "STRATEGY_TEMPLATE_NOT_FOUND", None)
             }
+            AppError::BacktestNotFound => (StatusCode::NOT_FOUND, "BACKTEST_NOT_FOUND", None),
             AppError::Conflict(issue) => {
                 let code = match issue {
                     crate::error::ConflictIssue::EmailAlreadyExists => "USER_CONFLICT",

@@ -17,10 +17,10 @@ use crate::{
     config::{Config, DEFAULT_LOG_FILTER, LogFormat},
     health::PgReadinessCheck,
     repository::{
-        MarketQuoteRepository, OrderRepository, PgMarketQuoteRepository, PgOrderRepository,
-        PgPositionRepository, PgStrategyRepository, PgStrategyTemplateRepository, PgUserRepository,
-        PositionRepository, StrategyRepository, StrategyTemplateRepository, UserRepository,
-        backtest_repository::PgBacktestRepository, migrate,
+        MarketQuoteRepository, OrderRepository, PgBacktestRepository, PgMarketQuoteRepository,
+        PgOrderRepository, PgPositionRepository, PgStrategyRepository,
+        PgStrategyTemplateRepository, PgUserRepository, PositionRepository, StrategyRepository,
+        StrategyTemplateRepository, UserRepository, migrate,
     },
     services::{
         AuthService, BacktestService, ExchangeService, MarketQuoteService, OrderService,

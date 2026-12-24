@@ -82,6 +82,10 @@ pub enum ValidationIssue {
     /// 策略模板 ID 无法解析为 UUID。
     StrategyTemplateIdInvalid,
 
+    #[error("backtest id must be a valid UUID")]
+    /// 回测记录 ID 无法解析为 UUID。
+    BacktestIdInvalid,
+
     #[error("strategy name must be 1 to {max} characters")]
     /// 策略名称长度不合法。
     StrategyNameInvalid {
@@ -318,6 +322,10 @@ pub enum AppError {
     #[error("strategy template not found")]
     /// 目标策略模板不存在或已经被软删除，对外映射为 `404`。
     StrategyTemplateNotFound,
+
+    #[error("backtest not found")]
+    /// 目标回测记录不存在，对外映射为 `404`。
+    BacktestNotFound,
 
     #[error("conflict: {0}")]
     /// 请求与现有资源冲突，例如邮箱重复，对外映射为 `409`。

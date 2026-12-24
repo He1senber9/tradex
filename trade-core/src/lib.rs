@@ -22,6 +22,7 @@ pub mod models {
     /// 策略回测请求与结果契约。
     pub mod backtest {
         pub use trade_contract::models::backtest::*;
+        pub use trade_domain::models::backtest::*;
     }
 
     /// 币安账户仓位领域模型与查询契约。
