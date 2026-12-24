@@ -11,6 +11,7 @@ use uuid::Uuid;
 use trade_web::{
     models::{
         auth::UserSession,
+        backtest::BacktestRun,
         market::MarketQuote,
         order::{Order, OrderSide, OrderStatus},
         position::Position,
@@ -19,8 +20,8 @@ use trade_web::{
         user::User,
     },
     repository::{
-        MarketQuoteRepository, MarketQuoteUpdate, OrderRepository, OrderStatusUpdate,
-        PositionRepository, PositionUpdate, RepositoryError, StrategyRepository,
+        BacktestRepository, MarketQuoteRepository, MarketQuoteUpdate, OrderRepository,
+        OrderStatusUpdate, PositionRepository, PositionUpdate, RepositoryError, StrategyRepository,
         StrategyTemplateRepository, StrategyTemplateUpdate, StrategyUpdate, UserRepository,
         UserUpdate,
     },
@@ -928,4 +929,96 @@ pub async fn assert_user_repository_contract(repository: &dyn UserRepository) ->
     );
 
     vec![first.id, second.id]
+}
+
+/// 验证回测仓储的保存、倒序分页、策略过滤、详情与未找到契约。
+///
+/// 返回创建过的全部记录 ID，供 PostgreSQL 测试做硬删除清理。
+pub async fn assert_backtest_repository_contract(repository: &dyn BacktestRepository) -> Vec<Uuid> {
+    let strategy_a = Uuid::new_v4();
+    let strategy_b = Uuid::new_v4();
+    let base = Utc::now();
+    let make_run = |strategy_id: Uuid, created_at: chrono::DateTime<Utc>, suffix: &str| {
+        let id = Uuid::new_v4();
+        BacktestRun {
+            id,
+            strategy_id,
+            strategy_name: format!("Contract Strategy {suffix}"),
+            strategy_type: "MA_CROSS".to_owned(),
+            symbol: "BTC-USDT".to_owned(),
+            interval: "1h".to_owned(),
+            start_time: base,
+            end_time: base + Duration::hours(4),
+            initial_capital: Decimal::new(10000, 0),
+            fee_rate: Decimal::new(10, 4),
+            slippage_rate: Decimal::new(5, 4),
+            position_ratio: Decimal::ONE,
+            result_json: format!(r#"{{"id":"{id}","suffix":"{suffix}"}}"#),
+            created_at,
+        }
+    };
+
+    let older = make_run(strategy_a, base, "older");
+    let newer_one = make_run(strategy_a, base + Duration::seconds(2), "newer-one");
+    let newer_two = make_run(strategy_a, base + Duration::seconds(2), "newer-two");
+    let other_strategy = make_run(strategy_b, base + Duration::seconds(1), "other");
+
+    for run in [&older, &newer_one, &newer_two, &other_strategy] {
+        repository
+            .save_run(run.clone())
+            .await
+            .expect("backtest run should be saved");
+    }
+
+    let mut expected_a = [newer_one.clone(), newer_two.clone(), older.clone()];
+    expected_a.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| right.id.cmp(&left.id))
+    });
+
+    let (filtered, total_a) = repository
+        .list(10, 0, Some(strategy_a))
+        .await
+        .expect("filtered backtest list should succeed");
+    assert_eq!(total_a, 3);
+    assert_eq!(
+        filtered.iter().map(|run| run.id).collect::<Vec<_>>(),
+        expected_a.iter().map(|run| run.id).collect::<Vec<_>>()
+    );
+
+    let (page, page_total) = repository
+        .list(1, 1, Some(strategy_a))
+        .await
+        .expect("backtest page should succeed");
+    assert_eq!(page_total, 3);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].id, expected_a[1].id);
+
+    let (filtered_b, total_b) = repository
+        .list(10, 0, Some(strategy_b))
+        .await
+        .expect("strategy filter should succeed");
+    assert_eq!(total_b, 1);
+    assert_eq!(filtered_b.len(), 1);
+    assert_eq!(filtered_b[0].id, other_strategy.id);
+
+    let loaded = repository
+        .find_by_id(other_strategy.id)
+        .await
+        .expect("backtest lookup should succeed")
+        .expect("saved backtest should exist");
+    assert_eq!(loaded.strategy_id, strategy_b);
+    assert_eq!(loaded.result_json, other_strategy.result_json);
+
+    assert!(
+        repository
+            .find_by_id(Uuid::new_v4())
+            .await
+            .expect("missing lookup should succeed")
+            .is_none()
+    );
+
+    vec![older.id, newer_one.id, newer_two.id, other_strategy.id]
 }

@@ -3,6 +3,7 @@
 //! 只包含数据库实体、领域枚举与内部聚合数据，不包含 HTTP 请求/响应契约。
 
 pub mod auth;
+pub mod backtest;
 pub mod binance;
 pub mod exchange_account;
 pub mod market;

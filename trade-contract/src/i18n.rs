@@ -182,6 +182,10 @@ pub fn translate_error(locale: Locale, error: &AppError) -> Cow<'static, str> {
                 Locale::ZhCn => Cow::Borrowed("策略模板 ID 必须是合法的 UUID"),
                 Locale::EnUs => Cow::Borrowed("strategy template id must be a valid UUID"),
             },
+            ValidationIssue::BacktestIdInvalid => match locale {
+                Locale::ZhCn => Cow::Borrowed("回测记录 ID 必须是合法的 UUID"),
+                Locale::EnUs => Cow::Borrowed("backtest id must be a valid UUID"),
+            },
             ValidationIssue::StrategyNameInvalid { max } => match locale {
                 Locale::ZhCn => Cow::Owned(format!("策略名称不能为空且不能超过 {max} 个字符")),
                 Locale::EnUs => Cow::Owned(format!("strategy name must be 1 to {max} characters")),
@@ -372,6 +376,10 @@ pub fn translate_error(locale: Locale, error: &AppError) -> Cow<'static, str> {
         AppError::StrategyTemplateNotFound => match locale {
             Locale::ZhCn => Cow::Borrowed("策略模板不存在"),
             Locale::EnUs => Cow::Borrowed("strategy template not found"),
+        },
+        AppError::BacktestNotFound => match locale {
+            Locale::ZhCn => Cow::Borrowed("回测记录不存在"),
+            Locale::EnUs => Cow::Borrowed("backtest not found"),
         },
         AppError::Conflict(issue) => match issue {
             ConflictIssue::EmailAlreadyExists => match locale {

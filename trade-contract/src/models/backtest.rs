@@ -3,7 +3,7 @@
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use trade_domain::models::market::KlineInterval;
@@ -115,4 +115,84 @@ pub struct BacktestResponse {
     pub trades: Vec<BacktestTrade>,
     /// 权益曲线。
     pub equity: Vec<BacktestEquityPoint>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
+/// 回测历史列表中的单条摘要。
+pub struct BacktestSummary {
+    /// 回测记录 ID。
+    pub id: Uuid,
+    /// 策略实例 ID。
+    pub strategy_id: Uuid,
+    /// 策略实例名称。
+    pub strategy_name: String,
+    /// 策略类型。
+    pub strategy_type: String,
+    /// 交易对。
+    pub symbol: String,
+    /// K 线周期。
+    pub interval: KlineInterval,
+    /// 回测开始时间。
+    pub start_time: DateTime<Utc>,
+    /// 回测结束时间。
+    pub end_time: DateTime<Utc>,
+    /// 创建时间。
+    pub created_at: DateTime<Utc>,
+    /// 回测核心指标。
+    pub metrics: BacktestMetrics,
+}
+
+impl From<&BacktestResponse> for BacktestSummary {
+    fn from(response: &BacktestResponse) -> Self {
+        Self {
+            id: response.id,
+            strategy_id: response.strategy_id,
+            strategy_name: response.strategy_name.clone(),
+            strategy_type: response.strategy_type.clone(),
+            symbol: response.symbol.clone(),
+            interval: response.interval,
+            start_time: response.start_time,
+            end_time: response.end_time,
+            created_at: response.created_at,
+            metrics: response.metrics.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
+/// 回测历史分页响应。
+pub struct BacktestPage {
+    /// 当前页中的回测摘要。
+    pub items: Vec<BacktestSummary>,
+    /// 当前页码，从 1 开始。
+    pub page: u32,
+    /// 当前页大小。
+    pub page_size: u32,
+    /// 回测记录总数。
+    pub total: i64,
+}
+
+#[derive(Debug, Deserialize, IntoParams, ToSchema)]
+#[serde(default, deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+/// 回测历史列表查询参数。
+pub struct ListBacktestsQuery {
+    /// 页码，默认值为 1。
+    #[param(minimum = 1)]
+    pub page: u32,
+    /// 每页数量，默认值为 20，最大值为 100。
+    #[param(minimum = 1, maximum = 100)]
+    pub page_size: u32,
+    /// 可选策略实例 ID 过滤条件。
+    pub strategy_id: Option<Uuid>,
+}
+
+impl Default for ListBacktestsQuery {
+    fn default() -> Self {
+        Self {
+            page: 1,
+            page_size: 20,
+            strategy_id: None,
+        }
+    }
 }

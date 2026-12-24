@@ -1,67 +1,150 @@
 //! 策略回测服务（第一阶段：币安现货 BTC/USDT，1h/1d，只做多）。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
 use rust_decimal::Decimal;
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
     error::{AppError, ValidationIssue},
-    repository::{RepositoryError, backtest_repository::BacktestRepository},
+    repository::{BacktestRepository, RepositoryError},
 };
 use trade_contract::models::backtest::{
-    BacktestEquityPoint, BacktestMetrics, BacktestResponse, BacktestTrade, CreateBacktestRequest,
+    BacktestEquityPoint, BacktestMetrics, BacktestPage, BacktestResponse, BacktestSummary,
+    BacktestTrade, CreateBacktestRequest, ListBacktestsQuery,
 };
+use trade_domain::models::backtest::BacktestRun;
 use trade_domain::models::market::{ExchangeKline, KlineInterval};
 
-use super::{ExchangeService, StrategyService};
+use super::{ExchangeService, StrategyService, validation::validate_pagination};
 
 const EXCHANGE: &str = "binance";
 
-struct NoopBacktestRepository;
+#[derive(Clone)]
+struct CachedKline {
+    exchange: String,
+    symbol: String,
+    interval: String,
+    kline: ExchangeKline,
+}
 
-impl BacktestRepository for NoopBacktestRepository {
+#[derive(Clone, Default)]
+struct InMemoryBacktestRepository {
+    klines: Arc<Mutex<Vec<CachedKline>>>,
+    runs: Arc<Mutex<Vec<BacktestRun>>>,
+}
+
+impl BacktestRepository for InMemoryBacktestRepository {
     fn load_klines(
         &self,
-        _exchange: String,
-        _symbol: String,
-        _interval: String,
-        _start: DateTime<Utc>,
-        _end: DateTime<Utc>,
-    ) -> futures::future::BoxFuture<'_, Result<Vec<ExchangeKline>, RepositoryError>> {
-        Box::pin(async { Ok(Vec::new()) })
+        exchange: String,
+        symbol: String,
+        interval: String,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<Vec<ExchangeKline>, RepositoryError>> {
+        let klines = self.klines.clone();
+        Box::pin(async move {
+            let mut rows: Vec<ExchangeKline> = klines
+                .lock()
+                .expect("backtest kline cache lock poisoned")
+                .iter()
+                .filter(|entry| {
+                    entry.exchange == exchange
+                        && entry.symbol == symbol
+                        && entry.interval == interval
+                        && entry.kline.open_time >= start
+                        && entry.kline.open_time <= end
+                })
+                .map(|entry| entry.kline.clone())
+                .collect();
+            rows.sort_by_key(|kline| kline.open_time);
+            Ok(rows)
+        })
     }
 
     fn save_klines(
         &self,
-        _exchange: String,
-        _symbol: String,
-        _interval: String,
-        _klines: Vec<ExchangeKline>,
-    ) -> futures::future::BoxFuture<'_, Result<(), RepositoryError>> {
-        Box::pin(async { Ok(()) })
+        exchange: String,
+        symbol: String,
+        interval: String,
+        klines: Vec<ExchangeKline>,
+    ) -> BoxFuture<'_, Result<(), RepositoryError>> {
+        let cache = self.klines.clone();
+        Box::pin(async move {
+            let mut guard = cache.lock().expect("backtest kline cache lock poisoned");
+            for kline in klines {
+                if let Some(existing) = guard.iter_mut().find(|entry| {
+                    entry.exchange == exchange
+                        && entry.symbol == symbol
+                        && entry.interval == interval
+                        && entry.kline.open_time == kline.open_time
+                }) {
+                    existing.kline = kline;
+                } else {
+                    guard.push(CachedKline {
+                        exchange: exchange.clone(),
+                        symbol: symbol.clone(),
+                        interval: interval.clone(),
+                        kline,
+                    });
+                }
+            }
+            Ok(())
+        })
     }
 
-    fn save_run(
+    fn save_run(&self, run: BacktestRun) -> BoxFuture<'_, Result<(), RepositoryError>> {
+        let runs = self.runs.clone();
+        Box::pin(async move {
+            runs.lock().expect("backtest run lock poisoned").push(run);
+            Ok(())
+        })
+    }
+
+    fn list(
         &self,
-        _id: Uuid,
-        _strategy_id: Uuid,
-        _strategy_name: String,
-        _strategy_type: String,
-        _symbol: String,
-        _interval: String,
-        _start: DateTime<Utc>,
-        _end: DateTime<Utc>,
-        _initial_capital: Decimal,
-        _fee_rate: Decimal,
-        _slippage_rate: Decimal,
-        _position_ratio: Decimal,
-        _result_json: String,
-        _created_at: DateTime<Utc>,
-    ) -> futures::future::BoxFuture<'_, Result<(), RepositoryError>> {
-        Box::pin(async { Ok(()) })
+        limit: i64,
+        offset: i64,
+        strategy_id: Option<Uuid>,
+    ) -> BoxFuture<'_, Result<(Vec<BacktestRun>, i64), RepositoryError>> {
+        let runs = self.runs.clone();
+        Box::pin(async move {
+            let guard = runs.lock().expect("backtest run lock poisoned");
+            let mut items: Vec<BacktestRun> = guard
+                .iter()
+                .filter(|run| strategy_id.is_none_or(|id| run.strategy_id == id))
+                .cloned()
+                .collect();
+            items.sort_by(|left, right| {
+                right
+                    .created_at
+                    .cmp(&left.created_at)
+                    .then_with(|| right.id.cmp(&left.id))
+            });
+            let total = items.len() as i64;
+            let page = items
+                .into_iter()
+                .skip(usize::try_from(offset).unwrap_or(usize::MAX))
+                .take(usize::try_from(limit).unwrap_or(0))
+                .collect();
+            Ok((page, total))
+        })
+    }
+
+    fn find_by_id(&self, id: Uuid) -> BoxFuture<'_, Result<Option<BacktestRun>, RepositoryError>> {
+        let runs = self.runs.clone();
+        Box::pin(async move {
+            Ok(runs
+                .lock()
+                .expect("backtest run lock poisoned")
+                .iter()
+                .find(|run| run.id == id)
+                .cloned())
+        })
     }
 }
 
@@ -87,9 +170,13 @@ struct Position {
 }
 
 impl BacktestService {
-    /// 创建无持久化的测试用回测服务。
+    /// 创建使用进程内内存仓储的测试用回测服务。
     pub fn stub(exchange: ExchangeService, strategies: StrategyService) -> Self {
-        Self::new(Arc::new(NoopBacktestRepository), exchange, strategies)
+        Self::new(
+            Arc::new(InMemoryBacktestRepository::default()),
+            exchange,
+            strategies,
+        )
     }
 
     /// 使用仓储、行情服务和策略服务创建回测服务。
@@ -185,33 +272,71 @@ impl BacktestService {
             end_time: request.end_time,
             created_at,
             metrics,
-            trades: trades.clone(),
-            equity: equity_points.clone(),
+            trades,
+            equity: equity_points,
         };
         let result_json = serde_json::to_string(&response).map_err(AppError::internal)?;
-        if let Err(error) = self
-            .repository
-            .save_run(
-                id,
-                strategy.id,
-                response.strategy_name.clone(),
-                response.strategy_type.clone(),
-                response.symbol.clone(),
-                interval_key,
-                request.start_time,
-                request.end_time,
-                capital,
-                fee_rate,
-                slippage_rate,
-                position_ratio,
-                result_json,
-                created_at,
-            )
-            .await
-        {
+        let run = BacktestRun {
+            id,
+            strategy_id: response.strategy_id,
+            strategy_name: response.strategy_name.clone(),
+            strategy_type: response.strategy_type.clone(),
+            symbol: response.symbol.clone(),
+            interval: interval_key,
+            start_time: request.start_time,
+            end_time: request.end_time,
+            initial_capital: capital,
+            fee_rate,
+            slippage_rate,
+            position_ratio,
+            result_json,
+            created_at,
+        };
+        if let Err(error) = self.repository.save_run(run).await {
             tracing::warn!(error = %error, "failed to persist backtest run");
         }
         Ok(response)
+    }
+
+    /// 校验分页参数并查询回测历史摘要。
+    ///
+    /// # Errors
+    ///
+    /// 分页参数非法、仓储查询失败或历史结果 JSON 损坏时返回 [`AppError`]。
+    pub async fn list(&self, query: ListBacktestsQuery) -> Result<BacktestPage, AppError> {
+        let offset = validate_pagination(query.page, query.page_size)?;
+        let (runs, total) = self
+            .repository
+            .list(i64::from(query.page_size), offset, query.strategy_id)
+            .await
+            .map_err(map_repository_error)?;
+        let items = runs
+            .iter()
+            .map(parse_backtest_response)
+            .map(|result| result.map(|response| BacktestSummary::from(&response)))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(BacktestPage {
+            items,
+            page: query.page,
+            page_size: query.page_size,
+            total,
+        })
+    }
+
+    /// 按记录 ID 查询一次回测的完整结果。
+    ///
+    /// # Errors
+    ///
+    /// 记录不存在时返回 [`AppError::BacktestNotFound`]；仓储查询失败或历史
+    /// 结果 JSON 损坏时返回内部错误。
+    pub async fn get(&self, id: Uuid) -> Result<BacktestResponse, AppError> {
+        let run = self
+            .repository
+            .find_by_id(id)
+            .await
+            .map_err(map_repository_error)?
+            .ok_or(AppError::BacktestNotFound)?;
+        parse_backtest_response(&run)
     }
 
     async fn load_or_fetch_klines(
@@ -275,6 +400,24 @@ impl BacktestService {
 fn normalize_backtest_symbol(symbol: &str) -> Result<String, AppError> {
     let normalized = symbol.trim().replace('/', "-");
     super::validation::normalize_symbol(&normalized)
+}
+
+fn parse_backtest_response(run: &BacktestRun) -> Result<BacktestResponse, AppError> {
+    serde_json::from_str(&run.result_json).map_err(|error| {
+        AppError::internal(anyhow::Error::new(error).context(format!(
+            "failed to decode stored backtest result {}",
+            run.id
+        )))
+    })
+}
+
+fn map_repository_error(error: RepositoryError) -> AppError {
+    match error {
+        RepositoryError::Conflict => {
+            AppError::internal(anyhow::anyhow!("unexpected backtest repository conflict"))
+        }
+        RepositoryError::Database(error) => AppError::internal(error),
+    }
 }
 
 fn param_f32(parameters: &Value, key: &str, default: f32) -> f32 {
@@ -700,4 +843,39 @@ fn supertrend(
         result[i] = Some(next);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_backtest_response;
+    use crate::error::AppError;
+    use chrono::Utc;
+    use rust_decimal::Decimal;
+    use trade_domain::models::backtest::BacktestRun;
+    use uuid::Uuid;
+
+    #[test]
+    fn rejects_corrupt_stored_result_json_without_exposing_details() {
+        let now = Utc::now();
+        let run = BacktestRun {
+            id: Uuid::new_v4(),
+            strategy_id: Uuid::new_v4(),
+            strategy_name: "Broken".to_owned(),
+            strategy_type: "MA_CROSS".to_owned(),
+            symbol: "BTC-USDT".to_owned(),
+            interval: "1h".to_owned(),
+            start_time: now,
+            end_time: now,
+            initial_capital: Decimal::new(10000, 0),
+            fee_rate: Decimal::new(10, 4),
+            slippage_rate: Decimal::new(5, 4),
+            position_ratio: Decimal::ONE,
+            result_json: "{not valid json".to_owned(),
+            created_at: now,
+        };
+
+        let error = parse_backtest_response(&run).expect_err("corrupt JSON should fail");
+        assert!(matches!(error, AppError::Internal(_)));
+        assert_eq!(error.to_string(), "internal server error");
+    }
 }

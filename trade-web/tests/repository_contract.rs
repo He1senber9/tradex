@@ -6,18 +6,20 @@
 mod common;
 
 use common::{
-    InMemoryMarketRepository, InMemoryOrderRepository, InMemoryPositionRepository,
-    InMemoryStrategyRepository, InMemoryStrategyTemplateRepository, InMemoryUserRepository,
+    InMemoryBacktestRepository, InMemoryMarketRepository, InMemoryOrderRepository,
+    InMemoryPositionRepository, InMemoryStrategyRepository, InMemoryStrategyTemplateRepository,
+    InMemoryUserRepository,
     contract::{
-        assert_market_quote_repository_contract, assert_order_repository_contract,
-        assert_position_repository_contract, assert_strategy_repository_contract,
-        assert_strategy_template_repository_contract, assert_user_repository_contract,
+        assert_backtest_repository_contract, assert_market_quote_repository_contract,
+        assert_order_repository_contract, assert_position_repository_contract,
+        assert_strategy_repository_contract, assert_strategy_template_repository_contract,
+        assert_user_repository_contract,
     },
 };
 use sqlx::postgres::PgPoolOptions;
 use trade_web::repository::{
-    PgMarketQuoteRepository, PgOrderRepository, PgPositionRepository, PgStrategyRepository,
-    PgStrategyTemplateRepository, PgUserRepository, migrate,
+    PgBacktestRepository, PgMarketQuoteRepository, PgOrderRepository, PgPositionRepository,
+    PgStrategyRepository, PgStrategyTemplateRepository, PgUserRepository, migrate,
 };
 
 #[tokio::test]
@@ -73,6 +75,15 @@ async fn in_memory_user_repository_contract() {
 }
 
 #[tokio::test]
+async fn in_memory_backtest_repository_contract() {
+    let repository = InMemoryBacktestRepository::default();
+    assert_eq!(
+        assert_backtest_repository_contract(&repository).await.len(),
+        4
+    );
+}
+
+#[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
 /// 验证 PostgreSQL 仓储与内存替身遵循相同的分页、更新和删除契约。
 async fn postgres_repository_contract() {
@@ -97,6 +108,8 @@ async fn postgres_repository_contract() {
     )
     .await;
     let user_ids = assert_user_repository_contract(&PgUserRepository::new(pool.clone())).await;
+    let backtest_ids =
+        assert_backtest_repository_contract(&PgBacktestRepository::new(pool.clone())).await;
 
     // 仓储契约只验证软删除语义，测试结束后硬删除临时数据避免污染共享测试库。
     sqlx::query("DELETE FROM bus_market_quotes WHERE id = ANY($1)")
@@ -144,4 +157,9 @@ async fn postgres_repository_contract() {
         .execute(&pool)
         .await
         .expect("user contract rows should be removed");
+    sqlx::query("DELETE FROM bus_backtest_runs WHERE id = ANY($1)")
+        .bind(&backtest_ids)
+        .execute(&pool)
+        .await
+        .expect("backtest contract rows should be removed");
 }

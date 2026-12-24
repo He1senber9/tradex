@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use trade_contract::models::{
     auth::{LoginRequest, LoginResponse},
-    backtest::{BacktestResponse, CreateBacktestRequest},
+    backtest::{BacktestPage, BacktestResponse, CreateBacktestRequest},
     binance::{BinanceAccountPositionsRequest, BinancePositionList},
     exchange_account::{
         ExchangeAccountOverview, ExchangeAccountOverviewRequest, ExchangeEgressIp,
@@ -215,6 +215,20 @@ pub trait BacktestGateway: Send + Sync {
         &self,
         request: CreateBacktestRequest,
     ) -> Result<BacktestResponse, GatewayError>;
+
+    /// 分页查询回测历史摘要。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、分页参数非法、服务端错误或网络失败时返回 [`GatewayError`]。
+    fn list_backtests(&self, page: u32, page_size: u32) -> Result<BacktestPage, GatewayError>;
+
+    /// 按记录 ID 查询完整回测结果。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、记录不存在、服务端错误或网络失败时返回 [`GatewayError`]。
+    fn get_backtest(&self, id: Uuid) -> Result<BacktestResponse, GatewayError>;
 }
 
 /// 交易所子账户管理能力。

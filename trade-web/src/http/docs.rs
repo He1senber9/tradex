@@ -17,7 +17,7 @@ use crate::http::{
     error::ErrorBody,
     handlers::{
         auth_handler::{__path_current_user, __path_login, __path_logout, __path_register_user},
-        backtest_handler::__path_run_backtest,
+        backtest_handler::{__path_get_backtest, __path_list_backtests, __path_run_backtest},
         market_handler::{
             __path_create_market_quote, __path_delete_market_quote,
             __path_get_exchange_binance_positions, __path_get_exchange_depth,
@@ -53,8 +53,8 @@ use crate::http::{
 use trade_contract::models::{
     auth::{LoginRequest, LoginResponse},
     backtest::{
-        BacktestEquityPoint, BacktestMetrics, BacktestResponse, BacktestTrade,
-        CreateBacktestRequest,
+        BacktestEquityPoint, BacktestMetrics, BacktestPage, BacktestResponse, BacktestSummary,
+        BacktestTrade, CreateBacktestRequest, ListBacktestsQuery,
     },
     binance::{BinanceAccountPositionsRequest, BinancePositionList},
     exchange_account::{
@@ -127,7 +127,9 @@ use trade_domain::models::{
         get_order,
         update_order,
         delete_order,
+        list_backtests,
         run_backtest,
+        get_backtest,
         list_strategies,
         create_strategy,
         get_strategy,
@@ -194,7 +196,10 @@ use trade_domain::models::{
         BacktestMetrics,
         BacktestTrade,
         BacktestEquityPoint,
+        BacktestSummary,
+        BacktestPage,
         BacktestResponse,
+        ListBacktestsQuery,
         ErrorBody
     )),
     modifiers(&SecurityAddon)
