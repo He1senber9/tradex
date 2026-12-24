@@ -27,12 +27,17 @@ warn_runtime_dependencies() {
 case "$HARNESS" in
   opencode)
     PROJECT_DIR="${ARG:-$PWD}"
-    CONFIG="$PROJECT_DIR/.opencode/opencode.jsonc"
-    if [ -f "$CONFIG" ] && grep -q 'agent-team/plugins/opencode' "$CONFIG"; then
-      echo "OpenCode 已在 $CONFIG 中引用本地插件，无需复制。"
-      echo "在 OpenCode 中运行 /reload 后使用: /team <需求>"
-      exit 0
-    fi
+    for CONFIG in \
+      "$PROJECT_DIR/opencode.json" \
+      "$PROJECT_DIR/opencode.jsonc" \
+      "$PROJECT_DIR/.opencode/opencode.json" \
+      "$PROJECT_DIR/.opencode/opencode.jsonc"; do
+      if [ -f "$CONFIG" ] && grep -q 'agent-team/plugins/opencode' "$CONFIG"; then
+        echo "OpenCode 已在 $CONFIG 中引用本地插件，无需复制。"
+        echo "在 OpenCode 中运行 /reload 后使用: /team <需求>"
+        exit 0
+      fi
+    done
     TARGET="$PROJECT_DIR/.opencode/plugins/agents-team"
     if [ -e "$TARGET" ] && ! grep -q '"name"[[:space:]]*:[[:space:]]*"opencode-agents-team"' "$TARGET/package.json" 2>/dev/null; then
       echo "目标目录已存在且不是 opencode-agents-team 插件，拒绝覆盖: $TARGET" >&2

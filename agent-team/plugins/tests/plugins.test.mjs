@@ -95,6 +95,53 @@ test("deepseek harness plugin registers team skill and injects protocol on /team
   assert.equal(missing.kind, "error");
 });
 
+test("opencode plugin permissions and /team command enforce intake boundaries", async () => {
+  const { createTeamCommand, teamPermissions } = await import(
+    resolve(root, "opencode/core.js")
+  );
+
+  const findPermission = (action, resource) =>
+    teamPermissions.find((rule) => rule.action === action && rule.resource === resource);
+
+  assert.equal(findPermission("edit", "*")?.effect, "deny");
+  assert.equal(findPermission("edit", "*docs/tasks/*/*.md")?.effect, "allow");
+  assert.equal(teamPermissions.some((rule) => rule.action === "edit" && rule.resource.includes("state.json")), false);
+  assert.equal(findPermission("subagent", "*")?.effect, "deny");
+  assert.equal(findPermission("shell", "*")?.effect, "deny");
+  assert.equal(teamPermissions.some((rule) => rule.action === "shell" && rule.resource === "git diff*"), false);
+  assert.equal(findPermission("read", "*.env")?.effect, "ask");
+
+  const calls = [];
+  const ctx = {
+    session: {
+      async switchAgent(input) {
+        calls.push(["switchAgent", input]);
+      },
+      async prompt(input) {
+        calls.push(["prompt", input]);
+      },
+    },
+  };
+  const command = createTeamCommand(ctx);
+
+  await command.execute({
+    sessionID: "ses-1",
+    prompt: { text: "增加收益曲线" },
+    delivery: "queue",
+  });
+  assert.deepEqual(calls[0], ["switchAgent", { sessionID: "ses-1", agent: "team" }]);
+  assert.equal(calls[1][1].text, "## 用户需求\n\n增加收益曲线");
+
+  calls.length = 0;
+  await command.execute({
+    sessionID: "ses-2",
+    prompt: { text: "   " },
+    delivery: "steer",
+  });
+  assert.deepEqual(calls[0], ["switchAgent", { sessionID: "ses-2", agent: "team" }]);
+  assert.match(calls[1][1].text, /请提供需要 Agents Team 受理的需求内容/);
+});
+
 test("install script supports syntax and refuses unsafe claude target", () => {
   execFileSync("bash", ["-n", resolve(root, "install.sh")]);
   assert.throws(() => {

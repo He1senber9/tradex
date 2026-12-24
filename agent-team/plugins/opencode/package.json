@@ -8,6 +8,7 @@
   },
   "files": [
     "index.ts",
+    "core.js",
     "team-intake.md"
   ]
 }
