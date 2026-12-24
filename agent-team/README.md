@@ -223,6 +223,6 @@ intake(product) -> planned(architect) -> approved(lead) -> implementing(implemen
 - 状态修改使用任务级 `state.lock`，写入采用临时文件替换。
 - 每个门禁记录命令、退出码、耗时、日志、Git HEAD 与工作区指纹；代码变化后旧门禁结果自动失效。
 - `teamctl validate` 校验分支策略一致性（默认分支为集成 `dev`、长期分支/前缀/三段版本规则）、状态引用、角色文件、模板文件、Schema JSON 和工具占位符。
-- `teamctl task new` 基线解析优先本地分支、其次 `origin/<base>`；缺失基线或 worktree 创建失败不会留下任务目录/分支/worktree 半成品。
+- `teamctl task new` 基线解析优先本地分支、其次 `origin/<base>`；创建任务分支时使用 `--no-track`，不回退设置指向长期分支的上游；缺失基线或 worktree 创建失败不会留下任务目录/分支/worktree 半成品。
 - 集成测试在临时 Git 仓库中创建真实 worktree 并覆盖分支策略、默认基线、PR 目标/非法流向、自动合并保护、旧 `main` 基线兼容与重试上限。
 - 不直接推送 `master`/`dev` 等长期分支；`github sync` 只推送任务分支并按分支类型创建目标为 `dev` 或 `master` 的 PR。

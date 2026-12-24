@@ -1525,6 +1525,86 @@ fn task_new_missing_baseline_leaves_no_partial_artifacts() {
 }
 
 #[test]
+fn task_new_origin_dev_fallback_does_not_track_base_branch() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-origin-base-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    init_repo_with_dev(&repo);
+    let origin_dev_head = {
+        let output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .expect("run git rev-parse");
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+
+    let remote = temp_root.join("remote.git");
+    let remote_arg = remote.to_string_lossy().into_owned();
+    run_git(&temp_root, &["init", "--bare", &remote_arg]);
+    run_git(&repo, &["remote", "add", "origin", &remote_arg]);
+    run_git(&repo, &["push", "origin", "dev"]);
+    run_git(&repo, &["checkout", "--detach"]);
+    run_git(&repo, &["branch", "-D", "dev"]);
+    assert!(!git_ref_exists(&repo, "refs/heads/dev"));
+    assert!(git_ref_exists(&repo, "refs/remotes/origin/dev"));
+
+    let worktree = temp_root.join("wt").join("origin-fallback");
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    run_teamctl_ok(
+        &repo,
+        &[
+            "task",
+            "new",
+            "--type",
+            "feature",
+            "--title",
+            "Origin Dev Fallback",
+            "--id",
+            "feature-origin-fallback",
+            "--worktree",
+            &worktree_arg,
+        ],
+    );
+    assert!(git_ref_exists(&repo, "refs/heads/feat/origin-fallback"));
+    let head = {
+        let output = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&worktree)
+            .output()
+            .expect("run git rev-parse");
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    assert_eq!(head, origin_dev_head);
+    for key in [
+        "branch.feat/origin-fallback.remote",
+        "branch.feat/origin-fallback.merge",
+    ] {
+        let output = Command::new("git")
+            .args(["config", "--get", key])
+            .current_dir(&repo)
+            .output()
+            .expect("run git config");
+        assert!(
+            !output.status.success() || String::from_utf8_lossy(&output.stdout).trim().is_empty(),
+            "{key} must not be set: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    let state: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(worktree.join("docs/tasks/feature-origin-fallback/state.json"))
+            .expect("read created state"),
+    )
+    .expect("parse created state");
+    assert_eq!(state["baseBranch"], "dev");
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
 fn release_and_hotfix_prs_target_master() {
     let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("teamctl-release-pr-{}", Uuid::new_v4()));

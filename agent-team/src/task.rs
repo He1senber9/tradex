@@ -87,6 +87,7 @@ pub fn create_task(
         &[
             "worktree",
             "add",
+            "--no-track",
             "-b",
             &branch,
             &worktree_str,
