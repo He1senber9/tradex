@@ -59,12 +59,13 @@ $MigrationDir = "$env:TEMP\tradex-branch-migration"
 New-Item -ItemType Directory -Force -Path $MigrationDir | Out-Null
 gh repo view --json defaultBranchRef,nameWithOwner | Set-Content "$MigrationDir\repo-before.json"
 (git rev-parse origin/main).Trim() | Set-Content "$MigrationDir\main-sha.txt"
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 function Save-GhJsonBackup {
   param([string]$Endpoint, [string]$Destination)
   $tmp = "$Destination.tmp"
   $json = gh api $Endpoint 2>$null
   if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($json -join "`n"))) {
-    $json | Set-Content -Encoding utf8 -Path $tmp
+    [System.IO.File]::WriteAllText($tmp, ($json -join "`n"), $Utf8NoBom)
     if ((Test-Path $tmp) -and ((Get-Item $tmp).Length -gt 0)) {
       Move-Item -Force $tmp $Destination
       Remove-Item -Force -ErrorAction SilentlyContinue "$Destination.unavailable.txt"
@@ -72,7 +73,7 @@ function Save-GhJsonBackup {
     }
   }
   Remove-Item -Force -ErrorAction SilentlyContinue $tmp, $Destination
-  Set-Content -Encoding utf8 -Path "$Destination.unavailable.txt" -Value "迁移前未获取到有效备份（不存在、无权读取或命令失败）"
+  [System.IO.File]::WriteAllText("$Destination.unavailable.txt", "迁移前未获取到有效备份（不存在、无权读取或命令失败）", $Utf8NoBom)
 }
 Save-GhJsonBackup "repos/$Repo/branches/main/protection" (Join-Path $MigrationDir "main-protection-before.json")
 Save-GhJsonBackup "repos/$Repo/rulesets" (Join-Path $MigrationDir "rulesets-before.json")
@@ -154,7 +155,7 @@ gh api --method PUT "repos/${REPO}/branches/dev/protection" --input /tmp/tradex-
 $MigrationDir = "$env:TEMP\tradex-branch-migration"
 New-Item -ItemType Directory -Force -Path $MigrationDir | Out-Null
 $Repo = (gh repo view --json nameWithOwner --jq .nameWithOwner).Trim()
-@'
+$protectionJson = @'
 {
   "required_status_checks": { "strict": true, "contexts": ["test", "cross-platform (windows-latest)"] },
   "enforce_admins": true,
@@ -168,7 +169,8 @@ $Repo = (gh repo view --json nameWithOwner --jq .nameWithOwner).Trim()
   "lock_branch": false,
   "allow_fork_syncing": false
 }
-'@ | Set-Content "$MigrationDir\master-protection.json"
+'@
+[System.IO.File]::WriteAllText("$MigrationDir\master-protection.json", $protectionJson, [System.Text.UTF8Encoding]::new($false))
 gh api --method PUT "repos/$Repo/branches/master/protection" --input "$MigrationDir\master-protection.json"
 gh api --method PUT "repos/$Repo/branches/dev/protection" --input "$MigrationDir\master-protection.json"
 ```
@@ -210,7 +212,7 @@ gh api --method POST "repos/${REPO}/rulesets" --input /tmp/tradex-branch-migrati
 $MigrationDir = "$env:TEMP\tradex-branch-migration"
 New-Item -ItemType Directory -Force -Path $MigrationDir | Out-Null
 $Repo = (gh repo view --json nameWithOwner --jq .nameWithOwner).Trim()
-@'
+$rulesetJson = @'
 {
   "name": "release-hotfix-protection",
   "target": "branch",
@@ -226,7 +228,8 @@ $Repo = (gh repo view --json nameWithOwner --jq .nameWithOwner).Trim()
     { "type": "deletion" }
   ]
 }
-'@ | Set-Content "$MigrationDir\release-hotfix-ruleset.json"
+'@
+[System.IO.File]::WriteAllText("$MigrationDir\release-hotfix-ruleset.json", $rulesetJson, [System.Text.UTF8Encoding]::new($false))
 gh api --method POST "repos/$Repo/rulesets" --input "$MigrationDir\release-hotfix-ruleset.json"
 ```
 

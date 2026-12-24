@@ -155,22 +155,25 @@ teamctl pr auto --all --tool opencode --no-merge   # 只评审和修复，不合
 
 单次循环流程：
 
-1. 读取 PR 元数据；跳过非 OPEN、Draft 或存在合并冲突的 PR。
-2. 查找 PR 分支对应的本地 worktree，确认工作区干净；修复始终在现有 PR 分支
+1. 读取 PR 元数据并立即校验 `headRefName`/`baseRefName` 流向：`AutoMerge`（普通任务
+   分支 -> `dev`）、`ManualRelease`（`release/x.y.z`/`hotfix/x.y.z` -> `master`）与
+   `BackMerge`（`master -> dev`、`backmerge/* -> dev`）为合法；错误或非法流向始终
+   直接报错（包括 Draft、冲突或非 OPEN 的 PR），不执行后续操作。
+2. 跳过非 OPEN、Draft 或存在合并冲突的 PR。
+3. 对 `ManualRelease` 与 `BackMerge` 返回 `skipped` 并交由人工按检查单处理；仅
+   `AutoMerge` 流向继续自动评审/修复/合并。
+4. 查找 PR 分支对应的本地 worktree，确认工作区干净；修复始终在现有 PR 分支
    完成，不创建新分支。
-3. 执行 Reviewer Agent 评审；若发现问题，按 `agents.yaml` 的 `areas` 分组路由
+5. 执行 Reviewer Agent 评审；若发现问题，按 `agents.yaml` 的 `areas` 分组路由
    给具名开发者 Agent，在同一 worktree 中调用工具修复。
-4. 由 `teamctl` 统一执行 `git add/commit/push`（Agent 不直接提交或推送），然后
+6. 由 `teamctl` 统一执行 `git add/commit/push`（Agent 不直接提交或推送），然后
    自动进入下一轮评审。
-5. 读取 PR `headRefName`/`baseRefName` 并校验流向：普通任务分支 -> `dev` 才允许进入
-   自动评审/修复/合并；`release/x.y.z`/`hotfix/x.y.z` -> `master` 与 `master -> dev`
-   回合并返回 `skipped` 并交由人工按检查单处理；错误或非法流向直接报错，不执行后续操作。
-6. 评审无问题后重新读取 PR 最新 head，确认仍等于本次评审的 `reviewedHead`；
+7. 评审无问题后重新读取 PR 最新 head，确认仍等于本次评审的 `reviewedHead`；
    head 已变化则返回 `head_changed` 等待下一轮重新评审；一致时检查 `gh pr checks`：
    有 pending/failed 时保持 PR 打开，等待下次定期运行；全部通过后关闭 Agent 创建的
    评审线程，并执行 `gh pr merge --<method> --delete-branch --match-head-commit <sha>`
    （`<sha>` 为已评审且仍为最新的 head）。
-7. 超过 `auto_merge.max_rounds`（默认 3）仍未修复则退出并提示人工处理。
+8. 超过 `auto_merge.max_rounds`（默认 3）仍未修复则退出并提示人工处理。
 
 `team.yaml` 配置：
 
