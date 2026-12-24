@@ -1,7 +1,9 @@
 # 评审报告
 
 - 任务 ID：`{{TASK_ID}}`
-- 评审范围：`main...HEAD`
+- 评审范围：普通任务默认 `dev...HEAD`；发布/热修按 `master...HEAD`；回合并按 `dev...HEAD` 并核对 `master` 来源
+- PR 源/目标分支：
+- 分支流向结论（普通任务 -> `dev` / 发布热修 -> `master` / 回合并 `master -> dev`）：
 - 结论：需修改 / 通过
 
 ## Findings

@@ -15,6 +15,7 @@
 - API/OpenAPI：
 - 数据库迁移：
 - 兼容性：
+- 分支与 PR 流向：普通任务 -> `dev`；`release/x.y.z`/`hotfix/x.y.z` -> `master`；回合并 `master -> dev`（参考 `docs/branching.md` 与相关检查单）
 
 ## 实施步骤
 

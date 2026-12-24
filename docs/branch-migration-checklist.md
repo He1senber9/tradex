@@ -1,0 +1,320 @@
+# GitHub 分支迁移与保护配置清单
+
+本清单用于把现有仓库从单主干 `main` 迁移到 [`branching.md`](branching.md) 定义的分支模型：`master`（生产）、`dev`（默认集成与仓库默认分支）、`release/x.y.z`、`hotfix/x.y.z`。
+
+> **权限与凭证说明**
+>
+> - 创建分支、切换默认分支、配置保护与 ruleset 需要仓库管理员权限。
+> - 本清单不包含、不要求保存任何 Token/密码/凭证；所有命令复用本机已登录的 `gh` 与 git 凭据。
+> - 未实际执行并记录验证输出前，不得声称远端保护或默认分支已生效。
+> - 不要在验证完成前删除旧 `main`；不要 force push 或重写共享分支历史。
+
+## 0. 迁移顺序（硬性）
+
+1. 通知协作者并记录迁移前状态（默认分支、`main` SHA、现有保护与 ruleset 备份）。
+2. 以 `main` 最新提交保留历史创建远端 `master` 与 `dev`（初始内容一致）。
+3. 配置 `master`/`dev` 保护、`release/**`/`hotfix/**` ruleset、必需 CI 检查。
+4. 在切换默认分支前验证保护、必需检查和一次测试 PR 的 CI 触发。
+5. 切换 GitHub 默认分支为 `dev`。
+6. 更新本地工作区、文档与现有打开的 PR（目标 `main` 的任务 PR 改指 `dev` 或基于 `dev` 重新验证）。
+7. 人工确认后再决定保留或停用旧 `main`；验证前禁止删除。
+
+## 1. 迁移前记录与备份
+
+### Linux / macOS / Git Bash
+
+```bash
+git fetch --prune
+REPO="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
+mkdir -p /tmp/tradex-branch-migration
+gh repo view --json defaultBranchRef,nameWithOwner > /tmp/tradex-branch-migration/repo-before.json
+git rev-parse origin/main | tee /tmp/tradex-branch-migration/main-sha.txt
+gh api "repos/${REPO}/branches/main/protection" > /tmp/tradex-branch-migration/main-protection-before.json 2>/dev/null || true
+gh api "repos/${REPO}/rulesets" > /tmp/tradex-branch-migration/rulesets-before.json 2>/dev/null || true
+git ls-remote --heads origin main master dev | tee /tmp/tradex-branch-migration/remote-heads-before.txt
+```
+
+### Windows PowerShell
+
+```powershell
+git fetch --prune
+$Repo = (gh repo view --json nameWithOwner --jq .nameWithOwner).Trim()
+New-Item -ItemType Directory -Force -Path "$env:TEMP\tradex-branch-migration" | Out-Null
+gh repo view --json defaultBranchRef,nameWithOwner | Set-Content "$env:TEMP\tradex-branch-migration\repo-before.json"
+(git rev-parse origin/main).Trim() | Set-Content "$env:TEMP\tradex-branch-migration\main-sha.txt"
+try { gh api "repos/$Repo/branches/main/protection" | Set-Content "$env:TEMP\tradex-branch-migration\main-protection-before.json" } catch {}
+try { gh api "repos/$Repo/rulesets" | Set-Content "$env:TEMP\tradex-branch-migration\rulesets-before.json" } catch {}
+git ls-remote --heads origin main master dev | Tee-Object -FilePath "$env:TEMP\tradex-branch-migration\remote-heads-before.txt"
+```
+
+记录 `main` SHA 用于恢复与核对；迁移期间保持旧 `main` 存在。
+
+## 2. 保留历史创建 `master` 与 `dev`
+
+两个分支都以迁移前 `main` 最新提交为起点，不带 `+`（不 force push）。若远端已存在同名分支，先核对 SHA 是否与 `main` 一致，不要覆盖已有提交。
+
+### Linux / macOS / Git Bash
+
+```bash
+BASE_SHA="$(git rev-parse origin/main)"
+# 如输出已存在，先人工核对其 SHA 是否等于 BASE_SHA
+git push origin "${BASE_SHA}:refs/heads/master"
+git push origin "${BASE_SHA}:refs/heads/dev"
+git ls-remote --heads origin master dev
+```
+
+### Windows PowerShell
+
+```powershell
+$BaseSha = (git rev-parse origin/main).Trim()
+git push origin "${BaseSha}:refs/heads/master"
+git push origin "${BaseSha}:refs/heads/dev"
+git ls-remote --heads origin master dev
+```
+
+## 3. 配置保护规则与必需 CI 检查
+
+CI 工作流 `.github/workflows/ci.yml` 的必需状态检查上下文为：
+
+- `test`
+- `cross-platform (windows-latest)`
+
+macOS 检查在 `macos.yml` 中通过 `push`/`schedule`/`workflow_dispatch` 运行，不列为 PR 必需检查，避免 runner 排队阻塞。不要在迁移中重命名现有 job。
+
+`required_approving_review_count` 建议按团队评审能力设为 `0`（仍强制通过 PR 合并）或 `1`；单人仓库自评审可能降级为评论机制，设置过高会阻塞合法合并，请管理员结合团队情况选择并在变更记录中注明。
+
+### 3.1 `master` 与 `dev` 分支保护
+
+准备 `master-protection.json`（`dev-protection.json` 内容相同）：
+
+```json
+{
+  "required_status_checks": {
+    "strict": true,
+    "contexts": ["test", "cross-platform (windows-latest)"]
+  },
+  "enforce_admins": true,
+  "required_pull_request_reviews": {
+    "required_approving_review_count": 0,
+    "dismiss_stale_reviews": true,
+    "require_code_owner_reviews": false
+  },
+  "restrictions": null,
+  "required_linear_history": false,
+  "allow_force_pushes": false,
+  "allow_deletions": false,
+  "block_creations": false,
+  "required_conversation_resolution": true,
+  "lock_branch": false,
+  "allow_fork_syncing": false
+}
+```
+
+```bash
+# Linux / macOS / Git Bash：将同一 JSON 分别应用到 master 与 dev
+gh api --method PUT "repos/${REPO}/branches/master/protection" --input master-protection.json
+gh api --method PUT "repos/${REPO}/branches/dev/protection" --input master-protection.json
+```
+
+```powershell
+# Windows PowerShell：写入与上面相同的 JSON 后应用
+@'
+{
+  "required_status_checks": { "strict": true, "contexts": ["test", "cross-platform (windows-latest)"] },
+  "enforce_admins": true,
+  "required_pull_request_reviews": { "required_approving_review_count": 0, "dismiss_stale_reviews": true, "require_code_owner_reviews": false },
+  "restrictions": null,
+  "required_linear_history": false,
+  "allow_force_pushes": false,
+  "allow_deletions": false,
+  "required_conversation_resolution": true,
+  "lock_branch": false,
+  "allow_fork_syncing": false
+}
+'@ | Set-Content "$env:TEMP\tradex-branch-migration\master-protection.json"
+gh api --method PUT "repos/$Repo/branches/master/protection" --input "$env:TEMP\tradex-branch-migration\master-protection.json"
+gh api --method PUT "repos/$Repo/branches/dev/protection" --input "$env:TEMP\tradex-branch-migration\master-protection.json"
+```
+
+> `master` 仅接受来自 `release/x.y.z` 或 `hotfix/x.y.z` 的 PR。GitHub 原生分支保护无法完整限制源分支名，需由 `teamctl` 预检、评审与 `docs/release-checklist.md` / `docs/hotfix-checklist.md` 双重核对。
+
+### 3.2 `release/**` 与 `hotfix/**` ruleset
+
+使用仓库 ruleset 对阶段性分支禁止 force push 与删除（不存在时创建；已存在时先查看 ID 再按需更新）：
+
+准备 `release-hotfix-ruleset.json`：
+
+```json
+{
+  "name": "release-hotfix-protection",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": {
+    "ref_name": {
+      "include": ["refs/heads/release/**", "refs/heads/hotfix/**"],
+      "exclude": []
+    }
+  },
+  "rules": [
+    { "type": "non_fast_forward" },
+    { "type": "deletion" }
+  ]
+}
+```
+
+```bash
+# Linux / macOS / Git Bash
+gh api --method POST "repos/${REPO}/rulesets" --input release-hotfix-ruleset.json
+```
+
+```powershell
+# Windows PowerShell：写入与上面相同的 ruleset JSON 后创建
+@'
+{
+  "name": "release-hotfix-protection",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": {
+    "ref_name": {
+      "include": ["refs/heads/release/**", "refs/heads/hotfix/**"],
+      "exclude": []
+    }
+  },
+  "rules": [
+    { "type": "non_fast_forward" },
+    { "type": "deletion" }
+  ]
+}
+'@ | Set-Content "$env:TEMP\tradex-branch-migration\release-hotfix-ruleset.json"
+gh api --method POST "repos/$Repo/rulesets" --input "$env:TEMP\tradex-branch-migration\release-hotfix-ruleset.json"
+```
+
+## 4. 切换默认分支前验证
+
+- [ ] 核对 `master`、`dev` 均指向与迁移前 `main` 相同的提交。
+- [ ] 核对保护配置与 ruleset 已生效：
+
+```bash
+# Linux / macOS / Git Bash
+gh api "repos/${REPO}/branches/master/protection"
+gh api "repos/${REPO}/branches/dev/protection"
+gh api "repos/${REPO}/rulesets"
+git ls-remote --heads origin main master dev
+```
+
+```powershell
+# Windows PowerShell
+gh api "repos/$Repo/branches/master/protection"
+gh api "repos/$Repo/branches/dev/protection"
+gh api "repos/$Repo/rulesets"
+git ls-remote --heads origin main master dev
+```
+
+- [ ] 验证直接推送与 force push 被拒绝（仅在测试分支/测试仓库确认，勿在共享分支尝试破坏性操作）。
+- [ ] 创建一次临时测试 PR 验证 CI 触发与必需检查上下文（例如从 `dev` 建 `chore/verify-branch-protection`）：
+
+```bash
+# Linux / macOS / Git Bash
+gh pr create --base dev --head chore/verify-branch-protection --title "chore: verify branch protection" --body "验证 CI 与保护规则"
+gh pr checks <pr-number>
+```
+
+```powershell
+# Windows PowerShell
+gh pr create --base dev --head chore/verify-branch-protection --title "chore: verify branch protection" --body "验证 CI 与保护规则"
+gh pr checks <pr-number>
+```
+
+- [ ] 确认 `test` 与 `cross-platform (windows-latest)` 状态出现并通过；关闭测试 PR 并清理测试分支。
+
+## 5. 切换默认分支为 `dev`
+
+只有第 4 步验证通过后才执行：
+
+```bash
+# Linux / macOS / Git Bash
+gh api --method PATCH "repos/${REPO}" -f default_branch=dev
+gh repo view --json defaultBranchRef
+```
+
+```powershell
+# Windows PowerShell
+gh api --method PATCH "repos/$Repo" -f default_branch=dev
+gh repo view --json defaultBranchRef
+```
+
+本地工作区与协作者更新：
+
+```bash
+# Linux / macOS / Git Bash：更新远端跟踪引用，不重写历史
+git fetch --prune
+git remote set-head origin -a
+git switch dev
+git branch --set-upstream-to=origin/dev dev
+```
+
+```powershell
+# Windows PowerShell
+git fetch --prune
+git remote set-head origin -a
+git switch dev
+git branch --set-upstream-to=origin/dev dev
+```
+
+若本地只有旧 `main`，可保留为只读历史或按团队约定重命名本地引用；不要删除远端旧 `main`，不要 force push。
+
+## 6. 迁移期间打开的 PR 与历史任务
+
+- 列出目标为 `main` 的打开 PR 并由人工处理：
+
+```bash
+# Linux / macOS / Git Bash
+gh pr list --state open --base main --json number,headRefName,baseRefName,url
+gh pr edit <number> --base dev
+```
+
+```powershell
+# Windows PowerShell
+gh pr list --state open --base main --json number,headRefName,baseRefName,url
+gh pr edit <number> --base dev
+```
+
+- 改指 `dev` 后如出现差异或冲突，由用户在现有分支上基于 `dev` 合并/变基并重新通过 CI；不自动重写历史分支，不自动关闭 PR。
+- 历史任务 `state.json` 中的 `baseBranch: main` 保持原样，可继续读取、展示与推进；不批量迁移历史任务。新任务默认基线为 `dev`。
+- 通知协作者拉取最新 `dev`，后续普通任务从 `dev` 切出并按 `teamctl task new` 创建。
+
+## 7. 旧 `main` 的最终处置
+
+- [ ] 确认默认分支已为 `dev`，`master`/`dev` 保护与 CI 验证通过，打开 PR 已人工处理。
+- [ ] 由仓库管理员与团队人工确认是保留旧 `main` 作为只读历史，还是按组织策略停用/归档。
+- [ ] 在人工确认前禁止删除或 force push 旧 `main`；记录迁移前 `main` SHA 以便恢复。
+- [ ] 记录最终决定、执行人与日期。
+
+## 8. 回滚与失败恢复
+
+- **切换默认分支后发现问题且旧 `main` 仍存在**：
+
+  ```bash
+  # Linux / macOS / Git Bash
+  gh api --method PATCH "repos/${REPO}" -f default_branch=main
+  gh repo view --json defaultBranchRef
+  ```
+
+  ```powershell
+  # Windows PowerShell
+  gh api --method PATCH "repos/$Repo" -f default_branch=main
+  gh repo view --json defaultBranchRef
+  ```
+
+- **保护规则阻塞紧急操作**：使用第 1 步备份恢复或临时移除对应规则，处理完成后按第 3 步重新应用并验证；不要通过 force push 或跳过 CI 绕过。
+- **`master`/`dev` 初始分支误建**：仅当管理员确认尚未承载共享提交且仍与 `main` 初始 SHA 一致时，可按组织变更流程删除重建；已共享提交不得 force push 或重写。
+- **CI 未触发/必需检查上下文不匹配**：核对 `.github/workflows/ci.yml` 触发分支与 GitHub 实际检查名称，修正保护配置后用一个测试 PR 重新验证。
+- **回滚后复验**：重新执行
+
+  ```bash
+  cargo run -q -p agent-team -- validate
+  node agent-team/plugins/sync.mjs --check
+  git fetch --prune
+  ```
+
+  并用测试 PR 验证默认分支、CI 与保护状态，保留输出记录。不得输出或保存任何 Token/凭证内容。
