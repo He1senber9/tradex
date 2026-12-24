@@ -10,6 +10,30 @@ cd "$(dirname "$0")"
 
 PID_FILE="logs/trade-web.pid"
 
+# 判断本机是否具备启动所需命令。
+require_command() {
+  local name="$1"
+  local hint="$2"
+  if ! command -v "$name" >/dev/null 2>&1; then
+    echo "未找到 $name：$hint" >&2
+    exit 1
+  fi
+}
+
+# 探测 TCP 端口是否可连接；优先使用 Bash 内置 /dev/tcp，macOS 可回退 nc。
+port_open() {
+  local host="$1"
+  local port="$2"
+  if (exec 3<>"/dev/tcp/$host/$port") 2>/dev/null; then
+    exec 3>&- 3<&-
+    return 0
+  fi
+  if command -v nc >/dev/null 2>&1 && nc -z "$host" "$port" >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
 # 加载 docker compose 变量及可选的环境变量覆盖（主要配置来自 config.yml）。
 if [[ -f .env ]]; then
   set -a
@@ -38,17 +62,21 @@ fi
 rm -f "$PID_FILE"
 
 # 2. 确保 PostgreSQL 容器运行（幂等）。
+require_command docker "请安装 Docker Desktop 或 Docker Engine，并确保 docker 在 PATH 中。"
+require_command cargo "请安装 Rust 工具链，并确保 cargo 在 PATH 中。"
 echo "==> 确保 PostgreSQL 容器运行..."
 docker compose up -d postgres
 
 # 3. 等待数据库就绪（最多 60 秒）。
 echo "==> 等待 PostgreSQL 就绪..."
 ready=false
-for _ in $(seq 1 60); do
+attempt=1
+while (( attempt <= 60 )); do
   if docker compose exec -T postgres pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" >/dev/null 2>&1; then
     ready=true
     break
   fi
+  attempt=$((attempt + 1))
   sleep 1
 done
 if [[ "$ready" != true ]]; then
@@ -59,7 +87,7 @@ echo "==> PostgreSQL 已就绪"
 
 # 4. 编译（增量编译，已编译时很快）。
 echo "==> 编译 trade-web..."
-cargo build
+cargo build -p trade-web
 
 # 5. 后台启动服务。应用自身写入按日/按大小滚动的 APP_LOG_FILE，
 #    这里仅收集进程控制台输出（包括启动早期错误）到 CONSOLE_LOG_FILE。
@@ -77,20 +105,21 @@ PORT="${BIND_ADDRESS##*:}"
 [[ "$HOST" == "0.0.0.0" || "$HOST" == "::" ]] && HOST="127.0.0.1"
 
 echo "==> 等待服务监听 $HOST:$PORT ..."
-for _ in $(seq 1 30); do
+attempt=1
+while (( attempt <= 30 )); do
   if ! kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
     echo "trade-web 启动失败，日志如下：" >&2
     tail -n 50 "$CONSOLE_LOG_FILE" >&2
     rm -f "$PID_FILE"
     exit 1
   fi
-  if (exec 3<>"/dev/tcp/$HOST/$PORT") 2>/dev/null; then
-    exec 3>&- 3<&-
+  if port_open "$HOST" "$PORT"; then
     echo "==> trade-web 已启动 (PID $(cat "$PID_FILE"))"
     echo "    访问地址: http://$HOST:$PORT"
     echo "    日志目录: $LOG_DIR（当日文件如 trade-web_$(date +%Y-%m-%d).log）"
     exit 0
   fi
+  attempt=$((attempt + 1))
   sleep 1
 done
 

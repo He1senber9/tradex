@@ -64,31 +64,11 @@ fn accounts_path() -> Option<PathBuf> {
     {
         return Some(PathBuf::from(path));
     }
-    if let Ok(session_file) = std::env::var("TRADEX_SESSION_FILE")
-        && !session_file.trim().is_empty()
-    {
-        return PathBuf::from(session_file)
-            .parent()
-            .map(|dir| dir.join("accounts.json"));
+    if let Some(path) = crate::config_path::sibling_of_session_override("accounts.json") {
+        return Some(path);
     }
-    if cfg!(target_os = "windows") {
-        return std::env::var_os("APPDATA")
-            .map(|dir| PathBuf::from(dir).join("tradex").join("accounts.json"));
-    }
-    if let Some(config_home) = std::env::var_os("XDG_CONFIG_HOME") {
-        return Some(
-            PathBuf::from(config_home)
-                .join("tradex")
-                .join("accounts.json"),
-        );
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return Some(
-            PathBuf::from(home)
-                .join(".config")
-                .join("tradex")
-                .join("accounts.json"),
-        );
+    if let Some(path) = crate::config_path::config_file("accounts.json") {
+        return Some(path);
     }
     std::env::current_dir()
         .ok()
@@ -163,12 +143,7 @@ mod tests {
 
     #[test]
     fn saves_and_loads_exchange_accounts() {
-        let mut path = std::env::temp_dir();
-        path.push(format!(
-            "tradex-accounts-{}-{}.json",
-            std::process::id(),
-            Uuid::new_v4()
-        ));
+        let path = crate::config_path::temp_test_path("tradex-accounts");
         let accounts = vec![SavedExchangeAccount {
             id: Uuid::new_v4(),
             provider: ExchangeProvider::Binance,

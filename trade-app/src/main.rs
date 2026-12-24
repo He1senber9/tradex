@@ -4,6 +4,7 @@
 
 mod account_store;
 mod app;
+mod config_path;
 mod gateway;
 mod proxy_store;
 mod session;
