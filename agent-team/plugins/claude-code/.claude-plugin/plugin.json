@@ -1,0 +1,8 @@
+{
+  "name": "agents-team",
+  "description": "接受用户需求并按 Tradex Agents Team 协议自动创建任务、调度角色、执行门禁与人工审批。",
+  "version": "0.1.0",
+  "author": {
+    "name": "Tradex"
+  }
+}

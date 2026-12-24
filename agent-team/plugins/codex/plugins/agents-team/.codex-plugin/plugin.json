@@ -1,0 +1,31 @@
+{
+  "name": "agents-team",
+  "version": "0.1.0",
+  "description": "接受用户需求并按 Tradex Agents Team 协议自动创建任务、调度角色、执行门禁与人工审批。",
+  "author": {
+    "name": "Tradex"
+  },
+  "license": "MIT",
+  "keywords": [
+    "agents-team",
+    "teamctl",
+    "workflow",
+    "orchestration"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Agents Team",
+    "shortDescription": "用 teamctl 自动受理并编排多角色研发流程",
+    "longDescription": "通过 $team 技能把需求交给 Tradex Agents Team，自动创建独立分支与 worktree，并按状态机调度 Product、Architect、Implementer、QA、Reviewer、Release。",
+    "developerName": "Tradex",
+    "category": "Productivity",
+    "capabilities": [
+      "Write",
+      "Interactive"
+    ],
+    "defaultPrompt": [
+      "Use $team to accept a feature requirement with the Tradex Agents Team workflow."
+    ],
+    "brandColor": "#0EA5E9"
+  }
+}
