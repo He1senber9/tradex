@@ -8,6 +8,9 @@
 # 本地运行脚本产生的日志与 PID
 logs/
 
+# PR 自动评审控制面产物（保留本地审计，不纳入 PR）
+docs/tasks/pr-*-review/
+
 # 本地应用配置（包含数据库连接和 API Token）
 config.yml
 
