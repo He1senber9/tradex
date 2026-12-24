@@ -161,6 +161,11 @@ if (args[0] === 'issue' && args[1] === 'create') {
     assert!(task_dir.join("state.json").is_file());
     assert!(task_dir.join("brief.md").is_file());
 
+    // 模板占位内容未填写时不得进入 planned。
+    let incomplete_brief = run_teamctl(&worktree, &["task", "advance", "feature-test"]);
+    assert!(!incomplete_brief.status.success());
+    fs::write(task_dir.join("brief.md"), valid_brief_markdown()).expect("write brief");
+    run_teamctl_ok(&worktree, &["requirement", "check", "feature-test"]);
     // intake -> planned
     run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
     // planned 需要设计文档与人工审批
@@ -557,6 +562,33 @@ if (prompt.includes('PR Review Session')) {
     assert!(review_result.contains("APPROVE"));
 
     let _ = fs::remove_dir_all(&temp_root);
+}
+
+fn valid_brief_markdown() -> &'static str {
+    r#"# 需求文档：测试需求
+
+## 背景与问题
+当前缺少该能力。
+## 目标
+提供该能力。
+## 用户场景
+测试用户在 Windows/Linux/macOS 上使用。
+## 范围与非目标
+范围：完成该能力。
+非目标：不改权限模型。
+## 业务规则与异常场景
+非法输入返回 422。
+## 验收标准
+- [ ] AC-1：功能按预期工作。
+## 兼容性与跨平台
+三个平台行为一致。
+## 风险与依赖
+依赖 git 和 node 测试桩。
+## 待确认问题
+无
+## 需求确认
+测试用户已确认。
+"#
 }
 
 fn run_git_output(cwd: &Path, args: &[&str]) -> String {

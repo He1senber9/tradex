@@ -8,6 +8,7 @@ mod gates;
 mod git;
 mod github;
 mod process;
+mod requirement;
 mod review;
 mod state;
 mod task;
