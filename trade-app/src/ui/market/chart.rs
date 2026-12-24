@@ -71,11 +71,18 @@ pub(super) fn format_price_decimal(value: Decimal) -> String {
 }
 
 /// 按最多 4 位小数格式化价格；非有限值与负零统一回落为 `"0"`。
+///
+/// 先使用 `f32` 的最短可往返十进制表示再转为 `Decimal`，避免直接按
+/// `{:.4}` 输出时把二进制近似噪声（例如 `44310.99` 被格式化为
+/// `44310.9883`）暴露到界面。
+#[cfg(test)]
 pub(super) fn format_price_f32(value: f32) -> String {
-    if !value.is_finite() {
+    if !value.is_finite() || value == 0.0 {
         return "0".to_owned();
     }
-    let value = if value == 0.0 { 0.0 } else { value };
+    if let Ok(decimal) = format!("{value}").parse::<Decimal>() {
+        return format_price_decimal(decimal);
+    }
     trim_fixed_text(&format!("{value:.4}"))
 }
 
@@ -162,43 +169,38 @@ pub(super) fn chart_plot_width(width: f32) -> Option<f32> {
 }
 
 /// 根据可用宽度和总数据量计算当前可见的 K 线根数。
+///
+/// 宽度不足以容纳一根完整蜡烛槽位时返回 0，避免槽位越过绘图区与右侧留白。
 pub(super) fn visible_kline_count(plot_width: f32, total: usize) -> usize {
     if total == 0 || !plot_width.is_finite() || plot_width <= 0.0 {
         return 0;
     }
     let fit = (plot_width / CANDLE_SLOT_WIDTH).floor() as usize;
-    fit.clamp(1, total)
+    if fit == 0 {
+        return 0;
+    }
+    fit.min(total)
 }
 
 /// 四视图共用的固定布局高度。
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct ChartLayout {
-    pub(super) main_height: f32,
     pub(super) time_axis_height: f32,
     pub(super) volume_section_height: f32,
     pub(super) macd_section_height: f32,
     pub(super) rsi_section_height: f32,
 }
 
-/// 根据图表主体高度计算固定布局；高度非法或放不下副图时返回 `None`。
-#[allow(dead_code)]
-pub(super) fn chart_layout(body_height: f32) -> Option<ChartLayout> {
-    if !body_height.is_finite() || body_height <= 0.0 {
-        return None;
+impl ChartLayout {
+    /// 四个视图共用的固定副图与时间轴高度；主图区域吸收剩余高度。
+    pub(super) const fn fixed() -> Self {
+        Self {
+            time_axis_height: TIME_AXIS_HEIGHT,
+            volume_section_height: VOLUME_SECTION_HEIGHT,
+            macd_section_height: MACD_SECTION_HEIGHT,
+            rsi_section_height: RSI_SECTION_HEIGHT,
+        }
     }
-    let fixed = TIME_AXIS_HEIGHT + VOLUME_SECTION_HEIGHT + MACD_SECTION_HEIGHT + RSI_SECTION_HEIGHT;
-    let main_height = body_height - fixed;
-    if !main_height.is_finite() || main_height <= 0.0 {
-        return None;
-    }
-    Some(ChartLayout {
-        main_height,
-        time_axis_height: TIME_AXIS_HEIGHT,
-        volume_section_height: VOLUME_SECTION_HEIGHT,
-        macd_section_height: MACD_SECTION_HEIGHT,
-        rsi_section_height: RSI_SECTION_HEIGHT,
-    })
 }
 
 /// 图表横轴映射方式：K 线固定槽位，分时等宽。
@@ -474,7 +476,6 @@ impl AxisGeometry {
 }
 
 /// 经过边界裁剪与相邻避让后的时间轴标签。
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct AxisLabel {
     pub(super) tick_x: f32,
@@ -484,7 +485,6 @@ pub(super) struct AxisLabel {
 }
 
 /// 在 `[left, right]` 内裁剪并跳过重叠的时间标签。
-#[allow(dead_code)]
 pub(super) fn layout_axis_labels(
     left: f32,
     right: f32,
@@ -595,7 +595,7 @@ pub(super) fn paint_time_axis(
     let font_size = px(10.0);
     let line_height = px(12.0);
     let text_y = top + ((height - 12.0) / 2.0).max(0.0);
-    let mut last_right = f32::NEG_INFINITY;
+    let mut shaped = Vec::with_capacity(geometry.ticks.len());
     for tick in &geometry.ticks {
         let label: SharedString = tick.label.clone().into();
         let run = TextRun {
@@ -609,24 +609,27 @@ pub(super) fn paint_time_axis(
         let line = window
             .text_system()
             .shape_line(label, font_size, &[run], None);
-        let text_width = line.width().as_f32();
-        let available = right - left;
-        if !text_width.is_finite() || text_width <= 0.0 || text_width > available {
+        let width = line.width().as_f32();
+        shaped.push((tick.label.clone(), width, line));
+    }
+    let labels = layout_axis_labels(left, right, &geometry.ticks, &|text| {
+        shaped
+            .iter()
+            .find(|(label, _, _)| label == text)
+            .map_or(0.0, |(_, width, _)| *width)
+    });
+    for label in labels {
+        let Some((_, _, line)) = shaped.iter().find(|(text, _, _)| text == &label.label) else {
             continue;
-        }
-        let text_x = (tick.x - text_width / 2.0).clamp(left, (right - text_width).max(left));
-        if text_x < last_right + AXIS_LABEL_GAP {
-            continue;
-        }
+        };
         let _ = line.paint(
-            point(px(text_x), px(text_y)),
+            point(px(label.text_x), px(text_y)),
             line_height,
             TextAlign::Left,
             None,
             window,
             cx,
         );
-        last_right = text_x + text_width;
     }
 }
 
@@ -635,6 +638,10 @@ pub(super) fn paint_time_axis(
 // ---------------------------------------------------------------------------
 
 /// 分时图中的单个数据点。
+///
+/// `close`/`high`/`low`/`average` 供几何计算与绘制使用；对应的
+/// `*_decimal` 字段保留原始 `Decimal` 精度，专供头部与极值标签格式化，
+/// 避免 `Decimal -> f32` 转换造成显示精度丢失。
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct IntradayPoint {
     /// 该分钟收盘价。
@@ -647,6 +654,14 @@ pub(super) struct IntradayPoint {
     pub(super) average: f32,
     /// 该分钟成交量。
     pub(super) volume: f32,
+    /// 该分钟收盘价（Decimal 显示精度）。
+    pub(super) close_decimal: Decimal,
+    /// 该分钟最高价（Decimal 显示精度）。
+    pub(super) high_decimal: Decimal,
+    /// 该分钟最低价（Decimal 显示精度）。
+    pub(super) low_decimal: Decimal,
+    /// 累计成交量加权均价（Decimal 显示精度）。
+    pub(super) average_decimal: Decimal,
     /// 该分钟是否上涨（收盘 >= 开盘）。
     pub(super) bullish: bool,
 }
@@ -655,13 +670,19 @@ pub(super) struct IntradayPoint {
 pub(super) fn build_intraday_points(items: &[ExchangeKline]) -> Vec<IntradayPoint> {
     let mut cumulative_turnover = 0.0_f64;
     let mut cumulative_volume = 0.0_f64;
+    let mut cumulative_turnover_decimal = Decimal::ZERO;
+    let mut cumulative_volume_decimal = Decimal::ZERO;
     items
         .iter()
         .map(|kline| {
-            let close = kline_price(kline.close).max(0.0);
-            let high = kline_price(kline.high).max(0.0);
-            let low = kline_price(kline.low).max(0.0);
-            let volume = kline_price(kline.volume).max(0.0);
+            let close_decimal = kline.close.max(Decimal::ZERO);
+            let high_decimal = kline.high.max(Decimal::ZERO);
+            let low_decimal = kline.low.max(Decimal::ZERO);
+            let volume_decimal = kline.volume.max(Decimal::ZERO);
+            let close = kline_price(close_decimal);
+            let high = kline_price(high_decimal);
+            let low = kline_price(low_decimal);
+            let volume = kline_price(volume_decimal);
             cumulative_turnover += f64::from(close) * f64::from(volume);
             cumulative_volume += f64::from(volume);
             let average = if cumulative_volume > 0.0 && cumulative_volume.is_finite() {
@@ -670,12 +691,31 @@ pub(super) fn build_intraday_points(items: &[ExchangeKline]) -> Vec<IntradayPoin
             } else {
                 close
             };
+            let next_turnover = close_decimal
+                .checked_mul(volume_decimal)
+                .and_then(|value| cumulative_turnover_decimal.checked_add(value));
+            let next_volume = cumulative_volume_decimal.checked_add(volume_decimal);
+            if let (Some(turnover), Some(total_volume)) = (next_turnover, next_volume) {
+                cumulative_turnover_decimal = turnover;
+                cumulative_volume_decimal = total_volume;
+            }
+            let average_decimal = if cumulative_volume_decimal > Decimal::ZERO {
+                cumulative_turnover_decimal
+                    .checked_div(cumulative_volume_decimal)
+                    .unwrap_or(close_decimal)
+            } else {
+                close_decimal
+            };
             IntradayPoint {
                 close,
                 high,
                 low,
                 average,
                 volume,
+                close_decimal,
+                high_decimal,
+                low_decimal,
+                average_decimal,
                 bullish: kline.close >= kline.open,
             }
         })
@@ -791,10 +831,16 @@ impl ChartHeaderModel {
         let fields = if is_intraday {
             let points = build_intraday_points(items);
             let point = points[selected];
-            let baseline = kline_price(items[0].open);
-            let pct = if baseline > 0.0 {
-                let value = (point.close - baseline) / baseline * 100.0;
-                if value.is_finite() { value } else { 0.0 }
+            let baseline = items[0].open;
+            let pct = if baseline > Decimal::ZERO {
+                point
+                    .close_decimal
+                    .checked_sub(baseline)
+                    .and_then(|change| change.checked_mul(Decimal::from(100)))
+                    .and_then(|change| change.checked_div(baseline))
+                    .and_then(|value| value.to_f32())
+                    .filter(|value| value.is_finite())
+                    .unwrap_or(0.0)
             } else {
                 0.0
             };
@@ -806,12 +852,12 @@ impl ChartHeaderModel {
             vec![
                 HeaderField {
                     label: "价",
-                    value: format_price_f32(point.close),
+                    value: format_price_decimal(point.close_decimal),
                     tone: HeaderTone::Default,
                 },
                 HeaderField {
                     label: "均",
-                    value: format_price_f32(point.average),
+                    value: format_price_decimal(point.average_decimal),
                     tone: HeaderTone::Default,
                 },
                 HeaderField {
@@ -1206,7 +1252,7 @@ pub(super) fn paint_intraday(
             y_of(points[index].high),
             high_tag_y,
             true,
-            format_extreme_label(true, &format_price_f32(points[index].high)),
+            format_extreme_label(true, &format_price_decimal(points[index].high_decimal)),
             palette.bullish,
             window,
             cx,
@@ -1220,7 +1266,7 @@ pub(super) fn paint_intraday(
             y_of(points[index].low),
             low_tag_y,
             false,
-            format_extreme_label(false, &format_price_f32(points[index].low)),
+            format_extreme_label(false, &format_price_decimal(points[index].low_decimal)),
             palette.bearish,
             window,
             cx,
@@ -1830,9 +1876,9 @@ fn paint_pane_crosshair(
 mod tests {
     use super::{
         AXIS_LABEL_GAP, AxisGeometry, AxisTick, CANDLE_SLOT_WIDTH, CandlePlot, ChartDataState,
-        ChartDerivedData, ChartHeaderModel, EXTREME_TAG_HEIGHT, ExchangeKlineSeries, HeaderTone,
-        KLINE_RIGHT_GUTTER_RATIO, MACD_SECTION_HEIGHT, RSI_SECTION_HEIGHT, TIME_AXIS_HEIGHT,
-        VOLUME_SECTION_HEIGHT, build_intraday_points, chart_data_state, chart_layout,
+        ChartDerivedData, ChartHeaderModel, ChartLayout, EXTREME_TAG_HEIGHT, ExchangeKlineSeries,
+        HeaderTone, KLINE_RIGHT_GUTTER_RATIO, MACD_SECTION_HEIGHT, RSI_SECTION_HEIGHT,
+        TIME_AXIS_HEIGHT, VOLUME_SECTION_HEIGHT, build_intraday_points, chart_data_state,
         chart_plot_width, chart_time_label, format_change_percent, format_extreme_label,
         format_macd_value, format_price_decimal, format_price_f32, format_rsi_value,
         format_volume_decimal, kline_price, kline_tick_margin, layout_axis_labels, price_range,
@@ -1885,7 +1931,8 @@ mod tests {
             format_volume_decimal(Decimal::from_str("100.2500").unwrap()),
             "100.25"
         );
-        assert_eq!(format_price_f32(1.23456), "1.2346");
+        assert_eq!(format_price_f32(1.23456), "1.2345");
+        assert_eq!(format_price_f32(44310.99), "44310.99");
         assert_eq!(format_price_f32(0.00001), "0");
         assert_eq!(format_price_f32(-0.0), "0");
         assert_eq!(format_price_f32(f32::NAN), "0");
@@ -1953,6 +2000,7 @@ mod tests {
         assert_eq!(visible_kline_count(800.0, 10), 10);
         assert_eq!(visible_kline_count(0.0, 10), 0);
         assert_eq!(visible_kline_count(f32::NAN, 10), 0);
+        assert_eq!(visible_kline_count(CANDLE_SLOT_WIDTH - 0.1, 10), 0);
         // 300 与 500 根数据在相同宽度下的可见槽位数只受可用宽度限制。
         assert_eq!(
             visible_kline_count(400.0, 300),
@@ -1974,14 +2022,31 @@ mod tests {
 
     #[test]
     fn layout_heights_are_identical_for_all_views() {
-        let layout = chart_layout(460.0).expect("layout fits");
+        let layout = ChartLayout::fixed();
         assert_eq!(layout.time_axis_height, TIME_AXIS_HEIGHT);
         assert_eq!(layout.volume_section_height, VOLUME_SECTION_HEIGHT);
         assert_eq!(layout.macd_section_height, MACD_SECTION_HEIGHT);
         assert_eq!(layout.rsi_section_height, RSI_SECTION_HEIGHT);
-        assert!(layout.main_height > 0.0);
-        assert_eq!(chart_layout(100.0), None);
-        assert_eq!(chart_layout(f32::NAN), None);
+        let fixed = layout.time_axis_height
+            + layout.volume_section_height
+            + layout.macd_section_height
+            + layout.rsi_section_height;
+        assert!(460.0 - fixed > 0.0);
+        assert!(100.0 - fixed <= 0.0);
+    }
+
+    #[test]
+    fn narrow_canvas_keeps_slots_and_hover_inside_plot() {
+        let tiny = CandlePlot::from_parts(100.0, 4.0);
+        assert_eq!(tiny.hover_index(100.0, 10), None);
+        assert_eq!(tiny.hover_index(107.0, 10), None);
+        assert_eq!(tiny.hover_index_even(103.9, 1), Some(0));
+        assert_eq!(tiny.hover_index_even(104.0, 1), None);
+
+        // 宽度 9 时绘图区为 8，恰好容纳一根槽位，槽位右边界不与留白区重叠。
+        let minimum = CandlePlot::from_parts(100.0, 9.0);
+        assert_eq!(minimum.hover_index(107.9, 10), Some(9));
+        assert_eq!(minimum.hover_index(108.0, 10), None);
     }
 
     #[test]
@@ -2155,6 +2220,49 @@ mod tests {
     }
 
     #[test]
+    fn intraday_and_kline_share_lossless_price_precision() {
+        let mut first = kline(
+            "44310.9900",
+            "44311.1200",
+            "44310.5000",
+            "44310.9900",
+            "1.2500",
+        );
+        first.open_time = Utc.with_ymd_and_hms(2026, 12, 18, 8, 0, 0).unwrap();
+        let mut second = kline(
+            "44310.9900",
+            "44311.1200",
+            "44310.5000",
+            "44310.9900",
+            "1.2500",
+        );
+        second.open_time = Utc.with_ymd_and_hms(2026, 12, 18, 8, 1, 0).unwrap();
+        let items = [first, second];
+
+        let points = build_intraday_points(&items);
+        assert_eq!(format_price_decimal(points[0].close_decimal), "44310.99");
+        assert_eq!(format_price_decimal(points[0].average_decimal), "44310.99");
+        assert_eq!(format_price_decimal(points[0].high_decimal), "44311.12");
+        assert_eq!(
+            format_extreme_label(true, &format_price_decimal(points[0].high_decimal)),
+            "高 44311.12"
+        );
+        assert_eq!(
+            format_extreme_label(false, &format_price_decimal(points[0].low_decimal)),
+            "低 44310.5"
+        );
+
+        let intraday =
+            ChartHeaderModel::from_items(true, KlineInterval::OneMinute, &items, None).unwrap();
+        assert_eq!(intraday.fields[0].value, "44310.99");
+        assert_eq!(intraday.fields[1].value, "44310.99");
+
+        let kline_model =
+            ChartHeaderModel::from_items(false, KlineInterval::OneMinute, &items, None).unwrap();
+        assert_eq!(intraday.fields[0].value, kline_model.fields[3].value);
+    }
+
+    #[test]
     fn builds_intraday_points_with_cumulative_average() {
         let time = DateTime::from_timestamp(1_766_044_800, 0).unwrap();
         let make = |open: &str, close: &str, volume: &str| ExchangeKline {
@@ -2278,8 +2386,8 @@ mod tests {
         let one_minute =
             ChartHeaderModel::from_items(false, KlineInterval::OneMinute, &items, None);
         assert_eq!(intraday.unwrap().time_label, one_minute.unwrap().time_label);
-        let layout = chart_layout(460.0).unwrap();
-        assert_eq!(layout, chart_layout(460.0).unwrap());
+        let layout = ChartLayout::fixed();
+        assert_eq!(layout, ChartLayout::fixed());
         for index in 0..items.len() {
             let texts = derived.indicator_texts(index);
             assert!(!texts.dif.contains("NaN"));

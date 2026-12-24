@@ -30,12 +30,11 @@ use crate::gateway::MarketGateway;
 use crate::ui::PanelStatus;
 use crate::ui::table::{PaginationState, paginated_table, pagination_controls};
 use chart::{
-    CandlePalette, CandlePlot, ChartDataState, ChartDerivedData, ChartHeaderModel,
+    CandlePalette, CandlePlot, ChartDataState, ChartDerivedData, ChartHeaderModel, ChartLayout,
     ChartMappingMode, DATA_ROW_HEIGHT, HEADER_HEIGHT, HEADER_TOP_ROW_HEIGHT, HeaderField,
-    HeaderTone, MACD_DEA_COLOR, MACD_DIF_COLOR, MACD_SECTION_HEIGHT, RSI_COLOR, RSI_SECTION_HEIGHT,
-    SECTION_TITLE_HEIGHT, STATUS_SLOT_HEIGHT, TIME_AXIS_HEIGHT, VOLUME_SECTION_HEIGHT,
-    chart_data_state, format_volume_decimal, kline_price, paint_candles, paint_intraday,
-    paint_intraday_volume, paint_macd, paint_rsi, paint_time_axis, paint_volume,
+    HeaderTone, MACD_DEA_COLOR, MACD_DIF_COLOR, RSI_COLOR, SECTION_TITLE_HEIGHT,
+    STATUS_SLOT_HEIGHT, chart_data_state, format_volume_decimal, kline_price, paint_candles,
+    paint_intraday, paint_intraday_volume, paint_macd, paint_rsi, paint_time_axis, paint_volume,
 };
 use table::MarketRows;
 
@@ -703,6 +702,7 @@ impl MarketPanel {
                 } else {
                     ChartMappingMode::Slot
                 };
+                let layout = ChartLayout::fixed();
                 let plot_slot = self.chart_plot.clone();
                 let mut grid = cx.theme().muted_foreground;
                 grid.a = 0.22;
@@ -881,7 +881,7 @@ impl MarketPanel {
                             .child(div().flex_1().min_h_0().w_full().child(main_canvas))
                             .child(
                                 div()
-                                    .h(px(TIME_AXIS_HEIGHT))
+                                    .h(px(layout.time_axis_height))
                                     .w_full()
                                     .flex_none()
                                     .overflow_hidden()
@@ -891,7 +891,7 @@ impl MarketPanel {
                     .child(
                         v_flex()
                             .w_full()
-                            .h(px(VOLUME_SECTION_HEIGHT))
+                            .h(px(layout.volume_section_height))
                             .flex_none()
                             .gap_0()
                             .pt_1()
@@ -915,7 +915,7 @@ impl MarketPanel {
                     .child(
                         v_flex()
                             .w_full()
-                            .h(px(MACD_SECTION_HEIGHT))
+                            .h(px(layout.macd_section_height))
                             .flex_none()
                             .gap_0()
                             .pt_1()
@@ -952,7 +952,7 @@ impl MarketPanel {
                     .child(
                         v_flex()
                             .w_full()
-                            .h(px(RSI_SECTION_HEIGHT))
+                            .h(px(layout.rsi_section_height))
                             .flex_none()
                             .gap_0()
                             .pt_1()
