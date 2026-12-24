@@ -73,8 +73,34 @@ pub fn current_head(worktree: &Path) -> Result<String> {
 
 /// 判断本地分支是否已存在。
 pub fn branch_exists(worktree: &Path, branch: &str) -> Result<bool> {
-    let reference = format!("refs/heads/{branch}");
-    let output = run_git_raw(worktree, &["show-ref", "--verify", "--quiet", &reference])?;
+    ref_exists(worktree, &format!("refs/heads/{branch}"))
+}
+
+/// 判断分支引用是否存在（本地 `refs/heads/<branch>` 或远端跟踪 `refs/remotes/origin/<branch>`）。
+pub fn branch_ref_exists(repo_root: &Path, branch: &str) -> Result<bool> {
+    if ref_exists(repo_root, &format!("refs/heads/{branch}"))? {
+        return Ok(true);
+    }
+    ref_exists(repo_root, &format!("refs/remotes/origin/{branch}"))
+}
+
+/// 解析 `git worktree add -b <new> <path> <start-point>` 的起点。
+/// 优先使用本地 `refs/heads/<branch>`，其次使用远端跟踪 `origin/<branch>`。
+pub fn resolve_branch_start_point(repo_root: &Path, branch: &str) -> Result<String> {
+    if branch.trim().is_empty() {
+        bail!("基线分支不能为空");
+    }
+    if ref_exists(repo_root, &format!("refs/heads/{branch}"))? {
+        return Ok(branch.to_owned());
+    }
+    if ref_exists(repo_root, &format!("refs/remotes/origin/{branch}"))? {
+        return Ok(format!("origin/{branch}"));
+    }
+    bail!("基线分支不存在: `{branch}`")
+}
+
+fn ref_exists(repo_root: &Path, reference: &str) -> Result<bool> {
+    let output = run_git_raw(repo_root, &["show-ref", "--verify", "--quiet", reference])?;
     Ok(output.status.success())
 }
 

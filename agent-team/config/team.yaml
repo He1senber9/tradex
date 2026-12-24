@@ -1,5 +1,11 @@
 version: 1
-default_branch: main
+default_branch: dev
+branch_policy:
+  integration: dev
+  production: master
+  release_prefix: release/
+  hotfix_prefix: hotfix/
+  version_segments: 3
 github:
   auto_pr_on_complete: true
 auto_merge:

@@ -2,6 +2,7 @@
 
 mod adapter;
 mod auto_pr;
+mod branch;
 mod cli;
 mod config;
 mod gates;

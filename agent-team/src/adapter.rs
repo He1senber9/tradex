@@ -79,7 +79,7 @@ pub fn build_prompt(
     }
     prompt.push_str("## 输出要求\n\n");
     prompt.push_str(&format!(
-        "1. 按角色职责工作，只操作任务 worktree `{}`。\n2. 完成后将结构化交接写入 `docs/tasks/{}/handoffs/{role}.md`，格式参考 `agent-team/templates/handoff.md`。\n3. 不直接 push `main`、不 force push、不合并主干、不输出任何密钥或凭证。\n4. 结论必须包含真实执行的命令与结果，不要声称未执行的检查已通过。\n",
+        "1. 按角色职责工作，只操作任务 worktree `{}`。\n2. 完成后将结构化交接写入 `docs/tasks/{}/handoffs/{role}.md`，格式参考 `agent-team/templates/handoff.md`。\n3. 不直接 push `master`/`dev` 等长期分支、不 force push、不合并主干、不输出任何密钥或凭证。\n4. 结论必须包含真实执行的命令与结果，不要声称未执行的检查已通过。\n",
         state.worktree, state.task_id
     ));
     Ok(prompt)

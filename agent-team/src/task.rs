@@ -64,9 +64,8 @@ pub fn create_task(
         .base
         .unwrap_or(&config.team.default_branch)
         .to_owned();
-    if !git::branch_exists(repo_root, &base_branch)? {
-        bail!("基线分支不存在: {base_branch}");
-    }
+    // 所有预检必须在任何目录/分支/worktree 写入之前完成。
+    let start_point = git::resolve_branch_start_point(repo_root, &base_branch)?;
     if git::branch_exists(repo_root, &branch)? {
         bail!("分支已存在: {branch}");
     }
@@ -83,7 +82,7 @@ pub fn create_task(
             .with_context(|| format!("创建 worktree 父目录失败: {}", parent.display()))?;
     }
     let worktree_str = worktree_path.to_string_lossy().into_owned();
-    git::run_git(
+    if let Err(error) = git::run_git(
         repo_root,
         &[
             "worktree",
@@ -91,10 +90,15 @@ pub fn create_task(
             "-b",
             &branch,
             &worktree_str,
-            &base_branch,
+            &start_point,
         ],
-    )
-    .with_context(|| format!("创建任务 worktree 失败: {worktree_path:?}"))?;
+    ) {
+        // 尽力清理 worktree add 自身失败后可能遗留的半成品，不覆盖原始错误。
+        let _ = git::run_git(repo_root, &["worktree", "remove", "--force", &worktree_str]);
+        let _ = git::run_git(repo_root, &["branch", "-D", &branch]);
+        let _ = fs::remove_dir_all(&worktree_path);
+        return Err(error).with_context(|| format!("创建任务 worktree 失败: {worktree_path:?}"));
+    }
 
     let base_commit = git::current_head(&worktree_path)?;
     let store = TaskStore::new(&worktree_path, &task_id)?;

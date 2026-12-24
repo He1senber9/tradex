@@ -9,6 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 use crate::{
+    branch::{self, PrFlow},
     config::ConfigBundle,
     git,
     github::GhClient,
@@ -85,6 +86,34 @@ pub fn run_auto_pr(
         .and_then(|value| value.as_str())
         .context("PR 缺少 headRefName")?
         .to_owned();
+    let base = meta
+        .get("baseRefName")
+        .and_then(|value| value.as_str())
+        .context("PR 缺少 baseRefName")?
+        .to_owned();
+    match branch::validate_pr_flow(&branch, &base, &config.team)? {
+        PrFlow::AutoMerge => {}
+        PrFlow::ManualRelease => {
+            return Ok(AutoPrOutcome {
+                pr_number,
+                status: "skipped".to_owned(),
+                message: format!(
+                    "PR 目标为生产分支 `{base}`（`{branch}` -> `{base}`），需要人工发布评审与检查单核对，跳过自动合并"
+                ),
+                rounds: 0,
+            });
+        }
+        PrFlow::BackMerge => {
+            return Ok(AutoPrOutcome {
+                pr_number,
+                status: "skipped".to_owned(),
+                message: format!(
+                    "PR 为回合并流向（`{branch}` -> `{base}`），需要人工按检查单处理，跳过自动合并"
+                ),
+                rounds: 0,
+            });
+        }
+    }
     let worktree = git::worktree_for_branch(repo_root, &branch)?.with_context(|| {
         format!("未找到 PR 分支 `{branch}` 的本地 worktree；请在已有该分支或先 checkout 后重试")
     })?;

@@ -5,6 +5,7 @@ use std::{path::Path, process::Command};
 use anyhow::{Context, Result, bail};
 
 use crate::{
+    branch,
     config::ConfigBundle,
     git,
     state::{TaskState, TaskStore, now_string},
@@ -313,6 +314,19 @@ pub fn sync_github(store: &TaskStore, config: &ConfigBundle, create_pr: bool) ->
         bail!("任务 worktree 不存在: {}", worktree.display());
     }
 
+    let should_create_pr =
+        create_pr || matches!(state.phase.as_str(), "ready_for_release" | "released");
+    // PR 预检必须在任何推送/gh 写操作之前完成。
+    let pr_target = if should_create_pr && state.github.pr_number.is_none() {
+        let target = branch::resolve_pr_target(&state.branch, &config.team)?;
+        if !git::branch_ref_exists(&store.repo_root, &target)? {
+            bail!("目标分支不存在: `{target}`；请先创建/同步目标分支");
+        }
+        Some(target)
+    } else {
+        None
+    };
+
     if state.github.issue_number.is_none() {
         let brief = store.task_dir.join("brief.md");
         let (number, url) = client.create_issue(&worktree, &state.title, &brief, None)?;
@@ -340,15 +354,7 @@ pub fn sync_github(store: &TaskStore, config: &ConfigBundle, create_pr: bool) ->
         serde_json::json!({ "issue": issue_number, "phase": state.phase }),
     ))?;
 
-    let should_create_pr =
-        create_pr || matches!(state.phase.as_str(), "ready_for_release" | "released");
-    if should_create_pr && state.github.pr_number.is_none() {
-        if state.branch == config.team.default_branch {
-            bail!(
-                "安全保护：禁止为默认分支 `{}` 创建 PR",
-                config.team.default_branch
-            );
-        }
+    if let Some(target) = pr_target {
         git::run_git(&worktree, &["push", "-u", "origin", &state.branch])
             .with_context(|| format!("推送任务分支失败: {}", state.branch))?;
         let release_file = store.task_dir.join("release.md");
@@ -365,7 +371,7 @@ pub fn sync_github(store: &TaskStore, config: &ConfigBundle, create_pr: bool) ->
                 "pr",
                 "create",
                 "--base",
-                &config.team.default_branch,
+                &target,
                 "--head",
                 &state.branch,
                 "--title",

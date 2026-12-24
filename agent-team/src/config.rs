@@ -20,8 +20,11 @@ pub const TEAM_DIR: &str = "agent-team";
 pub struct TeamConfig {
     /// 配置协议版本。
     pub version: u32,
-    /// 默认主干分支。
+    /// 默认集成分支（也是仓库默认分支）。
     pub default_branch: String,
+    /// 长期分支、发布/热修分支与版本号规则。
+    #[serde(default)]
+    pub branch_policy: BranchPolicyConfig,
     /// 任务类型到分支前缀的映射。
     pub branch_prefixes: BTreeMap<String, String>,
     /// 状态定义。
@@ -32,6 +35,34 @@ pub struct TeamConfig {
     /// PR 自动评审/修复/合并策略。
     #[serde(default)]
     pub auto_merge: AutoMergeConfig,
+}
+
+/// 分支策略配置：集成分支、生产分支与发布/热修前缀。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BranchPolicyConfig {
+    /// 长期集成分支（也是默认分支）。
+    pub integration: String,
+    /// 长期生产分支。
+    pub production: String,
+    /// 发布分支前缀，格式 `<prefix>x.y.z`。
+    pub release_prefix: String,
+    /// 热修分支前缀，格式 `<prefix>x.y.z`。
+    pub hotfix_prefix: String,
+    /// 版本号段数，固定为 3。
+    pub version_segments: u32,
+}
+
+impl Default for BranchPolicyConfig {
+    fn default() -> Self {
+        Self {
+            integration: "dev".to_owned(),
+            production: "master".to_owned(),
+            release_prefix: "release/".to_owned(),
+            hotfix_prefix: "hotfix/".to_owned(),
+            version_segments: 3,
+        }
+    }
 }
 
 /// PR 自动修复与合并配置。
@@ -326,12 +357,77 @@ impl ConfigBundle {
         if self.team.default_branch.trim().is_empty() {
             bail!("default_branch 不能为空");
         }
+        let policy = &self.team.branch_policy;
+        for (field, value) in [
+            ("integration", &policy.integration),
+            ("production", &policy.production),
+        ] {
+            if value.trim().is_empty() {
+                bail!("branch_policy.{field} 不能为空");
+            }
+            if value.contains('/') || value.chars().any(char::is_whitespace) {
+                bail!("branch_policy.{field} 非法: `{value}`（长期分支名不能包含 `/` 或空白）");
+            }
+        }
+        if policy.integration == policy.production {
+            bail!(
+                "branch_policy.integration 与 production 不能相同: `{}`",
+                policy.integration
+            );
+        }
+        if self.team.default_branch != policy.integration {
+            bail!(
+                "默认分支必须为集成分支 `{}`，当前 default_branch: `{}`",
+                policy.integration,
+                self.team.default_branch
+            );
+        }
+        for (field, prefix) in [
+            ("release_prefix", &policy.release_prefix),
+            ("hotfix_prefix", &policy.hotfix_prefix),
+        ] {
+            if prefix.trim().is_empty() {
+                bail!("branch_policy.{field} 不能为空");
+            }
+            if !prefix.ends_with('/') {
+                bail!("branch_policy.{field} 必须以 `/` 结尾: `{prefix}`");
+            }
+            let base = prefix.trim_end_matches('/');
+            if base == policy.integration || base == policy.production {
+                bail!("branch_policy.{field} 不能与长期分支名冲突: `{prefix}`");
+            }
+        }
+        if policy.release_prefix == policy.hotfix_prefix {
+            bail!(
+                "branch_policy.release_prefix 与 hotfix_prefix 不能相同: `{}`",
+                policy.release_prefix
+            );
+        }
+        if policy.version_segments != 3 {
+            bail!(
+                "branch_policy.version_segments 仅支持 3（x.y.z 三段版本号），当前: {}",
+                policy.version_segments
+            );
+        }
         if self.team.branch_prefixes.is_empty() {
             bail!("branch_prefixes 不能为空");
         }
         for (kind, prefix) in &self.team.branch_prefixes {
             if kind.trim().is_empty() || prefix.trim().is_empty() {
                 bail!("branch_prefixes 包含空的类型或前缀");
+            }
+            if prefix.starts_with(&policy.release_prefix)
+                || prefix.starts_with(&policy.hotfix_prefix)
+            {
+                bail!(
+                    "branch_prefixes.{kind} 不能以 `{}` 或 `{}` 开头: `{prefix}`",
+                    policy.release_prefix,
+                    policy.hotfix_prefix
+                );
+            }
+            let base = prefix.trim_end_matches('/');
+            if base == policy.integration || base == policy.production {
+                bail!("branch_prefixes.{kind} 不能使用长期分支名作为前缀: `{prefix}`");
             }
         }
         if !self.team.states.contains_key("intake") {
@@ -550,7 +646,7 @@ fn load_yaml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConfigBundle, TEAM_DIR};
+    use super::{ConfigBundle, TEAM_DIR, TeamConfig};
     use std::path::Path;
 
     fn repo_root() -> &'static Path {
@@ -559,11 +655,21 @@ mod tests {
             .expect("workspace root")
     }
 
+    fn valid_config() -> ConfigBundle {
+        ConfigBundle::load(repo_root()).expect("load config")
+    }
+
     #[test]
     fn repository_team_configuration_is_valid() {
         let repo_root = repo_root();
-        let config = ConfigBundle::load(repo_root).expect("load config");
+        let config = valid_config();
         config.validate().expect("validate config");
+        assert_eq!(config.team.default_branch, "dev");
+        assert_eq!(config.team.branch_policy.integration, "dev");
+        assert_eq!(config.team.branch_policy.production, "master");
+        assert_eq!(config.team.branch_policy.release_prefix, "release/");
+        assert_eq!(config.team.branch_policy.hotfix_prefix, "hotfix/");
+        assert_eq!(config.team.branch_policy.version_segments, 3);
         assert!(config.team.states.contains_key("qa"));
         assert!(config.tools.contains_key("opencode"));
         assert!(config.tools.contains_key("codex"));
@@ -582,5 +688,62 @@ mod tests {
             Some("implementer-desktop")
         );
         assert!(repo_root.join(TEAM_DIR).join("roles/product.md").is_file());
+    }
+
+    #[test]
+    fn validates_branch_policy_consistency() {
+        let mut config = valid_config();
+        config.team.default_branch = "main".to_owned();
+        let error = config.validate().expect_err("default != integration");
+        assert!(error.to_string().contains("默认分支必须为集成分支"));
+
+        let mut config = valid_config();
+        config.team.branch_policy.integration = "master".to_owned();
+        let error = config.validate().expect_err("integration == production");
+        assert!(error.to_string().contains("不能相同"));
+
+        let mut config = valid_config();
+        config.team.branch_policy.release_prefix = "release".to_owned();
+        let error = config.validate().expect_err("prefix without slash");
+        assert!(error.to_string().contains("必须以 `/` 结尾"));
+
+        let mut config = valid_config();
+        config.team.branch_policy.hotfix_prefix = "release/".to_owned();
+        let error = config.validate().expect_err("same prefixes");
+        assert!(error.to_string().contains("不能相同"));
+
+        let mut config = valid_config();
+        config.team.branch_policy.version_segments = 2;
+        let error = config.validate().expect_err("version segments");
+        assert!(error.to_string().contains("仅支持 3"));
+
+        let mut config = valid_config();
+        config
+            .team
+            .branch_prefixes
+            .insert("feature".to_owned(), "release/foo/".to_owned());
+        let error = config.validate().expect_err("ordinary prefix conflict");
+        assert!(error.to_string().contains("不能以"));
+
+        let mut config = valid_config();
+        config
+            .team
+            .branch_prefixes
+            .insert("feature".to_owned(), "dev/".to_owned());
+        let error = config.validate().expect_err("long branch prefix");
+        assert!(error.to_string().contains("长期分支名"));
+    }
+
+    #[test]
+    fn legacy_config_without_branch_policy_reports_actionable_error() {
+        let legacy: TeamConfig = serde_norway::from_str(
+            "version: 1\ndefault_branch: main\nbranch_prefixes:\n  feature: feat/\nstates: {}\n",
+        )
+        .expect("parse legacy team config");
+        assert_eq!(legacy.branch_policy.integration, "dev");
+        let mut config = valid_config();
+        config.team = legacy;
+        let error = config.validate().expect_err("legacy default main");
+        assert!(error.to_string().contains("默认分支必须为集成分支"));
     }
 }
