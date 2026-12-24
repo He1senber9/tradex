@@ -129,7 +129,30 @@ impl GhClient {
                 "view",
                 &number,
                 "--json",
-                "number,title,body,state,isDraft,mergeable,headRefName,baseRefName,headRefOid,url,files",
+                "number,title,body,state,isDraft,mergeable,headRefName,baseRefName,headRefOid,url,files,author",
+            ],
+        )
+    }
+
+    /// 读取当前 `gh` 登录的 GitHub 账号。
+    pub fn current_user_login(&self, cwd: &Path) -> Result<String> {
+        let login = self.run(cwd, &["api", "user", "--jq", ".login"])?;
+        if login.trim().is_empty() {
+            bail!("gh api user 未返回当前登录账号");
+        }
+        Ok(login.trim().to_owned())
+    }
+
+    /// 读取两个提交之间的增量 diff。
+    pub fn compare_diff(&self, cwd: &Path, base: &str, head: &str) -> Result<String> {
+        let endpoint = format!("repos/{{owner}}/{{repo}}/compare/{base}...{head}");
+        self.run(
+            cwd,
+            &[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.diff",
+                &endpoint,
             ],
         )
     }

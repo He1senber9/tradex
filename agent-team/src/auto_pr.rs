@@ -152,10 +152,15 @@ pub fn run_auto_pr(
             if resolved > 0 {
                 eprintln!("[auto-pr] 已解决 {resolved} 个 Agent 评审线程");
             }
+            let merge_meta_raw = client.pr_view(repo_root, pr_number)?;
+            let merge_meta: serde_json::Value =
+                serde_json::from_str(&merge_meta_raw).context("解析合并前 PR 元数据失败")?;
             let merge_output = client.merge_pr(
                 repo_root,
                 pr_number,
-                meta.get("headRefOid").and_then(|value| value.as_str()),
+                merge_meta
+                    .get("headRefOid")
+                    .and_then(|value| value.as_str()),
                 &config.team.auto_merge.merge_method,
                 config.team.auto_merge.delete_branch,
             )?;

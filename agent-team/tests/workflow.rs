@@ -413,6 +413,285 @@ fs.writeFileSync(path.join(dir, 'review-findings.json'), JSON.stringify({
 }
 
 #[test]
+fn self_authored_pr_review_degrades_to_comment_event() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-self-review-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    fs::create_dir_all(&repo).expect("create repo");
+    copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
+    run_git(&repo, &["init"]);
+    run_git(&repo, &["checkout", "-b", "main"]);
+
+    let fake_gh = temp_root.join("fake-gh.js");
+    let gh_log = temp_root.join("gh.log");
+    fs::write(
+        &fake_gh,
+        r#"const fs = require('fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_GH_LOG) {
+  fs.appendFileSync(process.env.FAKE_GH_LOG, args.join(' ') + '\n');
+}
+if (args[0] === 'pr' && args[1] === 'view') {
+  console.log(JSON.stringify({
+    number: 99,
+    title: 'Self PR',
+    body: '',
+    state: 'OPEN',
+    isDraft: false,
+    mergeable: 'MERGEABLE',
+    headRefName: 'feat/self',
+    baseRefName: 'main',
+    headRefOid: 'self123',
+    url: 'https://github.com/example/repo/pull/99',
+    files: [],
+    author: { login: 'self-user' }
+  }));
+} else if (args[0] === 'pr' && args[1] === 'diff') {
+  console.log('diff --git a/trade-app/src/main.rs b/trade-app/src/main.rs\n+let x = 1;');
+} else if (args[0] === 'api' && args[1] === 'user') {
+  console.log('self-user');
+} else if (args[0] === 'issue' && args[1] === 'create') {
+  console.log('https://github.com/example/repo/issues/201');
+} else if (args[0] === 'api') {
+  console.log(JSON.stringify({ id: 9, state: 'COMMENTED' }));
+} else {
+  console.error('unexpected gh args: ' + args.join(' '));
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake gh");
+
+    let fake_tool = temp_root.join("fake-review-tool.js");
+    fs::write(
+        &fake_tool,
+        r#"const fs = require('fs');
+const path = require('path');
+const dir = path.join(process.cwd(), 'docs', 'tasks', 'pr-99-review');
+fs.mkdirSync(dir, { recursive: true });
+fs.writeFileSync(path.join(dir, 'review-findings.json'), JSON.stringify({
+  summary: '自建 PR 发现问题',
+  verdict: 'request_changes',
+  findings: [{
+    severity: 'P1',
+    file: 'trade-app/src/main.rs',
+    line: 12,
+    title: '缺少判空',
+    body: '需要补充判空。'
+  }]
+}, null, 2));
+"#,
+    )
+    .expect("write fake review tool");
+    fs::write(
+        repo.join("agent-team/config/tools/opencode.yaml"),
+        format!(
+            "name: opencode\nprogram: node\nargs:\n  - \"{}\"\n  - \"{{prompt}}\"\ntimeout_seconds: 60\n",
+            fake_tool.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .expect("write fake tool config");
+
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_log_arg = gh_log.to_string_lossy().into_owned();
+    let envs = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+        ("FAKE_GH_LOG", gh_log_arg.as_str()),
+    ];
+    let output = run_teamctl_ok_env(&repo, &["review", "pr", "99", "--tool", "opencode"], &envs);
+    assert!(output.contains("event=REQUEST_CHANGES"));
+    assert!(output.contains("githubEvent=COMMENT"));
+
+    let payload: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo.join("docs/tasks/pr-99-review/review-payload.json"))
+            .expect("read payload"),
+    )
+    .expect("parse payload");
+    assert_eq!(payload["event"], "COMMENT");
+
+    let result: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo.join("docs/tasks/pr-99-review/review-result.json"))
+            .expect("read result"),
+    )
+    .expect("parse result");
+    assert_eq!(result["event"], "REQUEST_CHANGES");
+    assert_eq!(result["githubEvent"], "COMMENT");
+    assert_eq!(result["selfAuthored"], true);
+    assert!(result["githubError"].is_null());
+
+    let gh_calls = fs::read_to_string(&gh_log).expect("read gh log");
+    assert!(gh_calls.contains("api user --jq .login"));
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn second_review_uses_incremental_diff_and_previous_findings() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-inc-review-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    fs::create_dir_all(&repo).expect("create repo");
+    copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
+    run_git(&repo, &["init"]);
+    run_git(&repo, &["checkout", "-b", "main"]);
+
+    let fake_gh = temp_root.join("fake-gh.js");
+    let gh_log = temp_root.join("gh.log");
+    let gh_counter = temp_root.join("gh-counter.txt");
+    fs::write(
+        &fake_gh,
+        r#"const fs = require('fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_GH_LOG) {
+  fs.appendFileSync(process.env.FAKE_GH_LOG, args.join(' ') + '\n');
+}
+if (args[0] === 'pr' && args[1] === 'view') {
+  const counterFile = process.env.FAKE_GH_COUNTER;
+  const count = (fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8').trim()) : 0) + 1;
+  fs.writeFileSync(counterFile, String(count));
+  const head = count === 1 ? 'aaaa1111' : 'bbbb2222';
+  console.log(JSON.stringify({
+    number: 66,
+    title: 'Incremental PR',
+    body: '',
+    state: 'OPEN',
+    isDraft: false,
+    mergeable: 'MERGEABLE',
+    headRefName: 'feat/inc',
+    baseRefName: 'main',
+    headRefOid: head,
+    url: 'https://github.com/example/repo/pull/66',
+    files: [],
+    author: { login: 'pr-author' }
+  }));
+} else if (args[0] === 'pr' && args[1] === 'diff') {
+  console.log('diff --git a/trade-app/src/inc.txt b/trade-app/src/inc.txt\n+full diff');
+} else if (args[0] === 'api' && args[1] === 'user') {
+  console.log('reviewer-user');
+} else if (args[0] === 'api' && args.some((arg) => arg.includes('/compare/'))) {
+  if (!args.some((arg) => arg.includes('/compare/aaaa1111...bbbb2222'))) {
+    console.error('unexpected compare args: ' + args.join(' '));
+    process.exit(2);
+  }
+  console.log('diff --git a/trade-app/src/inc.txt b/trade-app/src/inc.txt\n+incremental fix');
+} else if (args[0] === 'api') {
+  console.log(JSON.stringify({ id: 1 }));
+} else if (args[0] === 'issue' && args[1] === 'create') {
+  console.log('https://github.com/example/repo/issues/301');
+} else {
+  console.error('unexpected gh args: ' + args.join(' '));
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake gh");
+
+    let fake_tool = temp_root.join("fake-review-tool.js");
+    let tool_log = temp_root.join("tool.log");
+    fs::write(
+        &fake_tool,
+        r#"const fs = require('fs');
+const path = require('path');
+const prompt = process.argv[2] || '';
+if (process.env.FAKE_TOOL_LOG) {
+  fs.appendFileSync(process.env.FAKE_TOOL_LOG, '===CALL===\n' + prompt + '\n');
+}
+const dir = path.join(process.cwd(), 'docs', 'tasks', 'pr-66-review');
+fs.mkdirSync(dir, { recursive: true });
+if (prompt.includes('增量评审')) {
+  fs.writeFileSync(path.join(dir, 'review-findings.json'), JSON.stringify({
+    summary: '增量复审通过',
+    verdict: 'approve',
+    findings: []
+  }, null, 2));
+} else {
+  fs.writeFileSync(path.join(dir, 'review-findings.json'), JSON.stringify({
+    summary: '全量评审发现问题',
+    verdict: 'request_changes',
+    findings: [{
+      severity: 'P2',
+      file: 'trade-app/src/inc.txt',
+      line: 1,
+      title: '问题',
+      body: '请修复。'
+    }]
+  }, null, 2));
+}
+"#,
+    )
+    .expect("write fake review tool");
+    fs::write(
+        repo.join("agent-team/config/tools/opencode.yaml"),
+        format!(
+            "name: opencode\nprogram: node\nargs:\n  - \"{}\"\n  - \"{{prompt}}\"\ntimeout_seconds: 60\n",
+            fake_tool.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .expect("write fake tool config");
+
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_log_arg = gh_log.to_string_lossy().into_owned();
+    let gh_counter_arg = gh_counter.to_string_lossy().into_owned();
+    let tool_log_arg = tool_log.to_string_lossy().into_owned();
+    let envs = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+        ("FAKE_GH_LOG", gh_log_arg.as_str()),
+        ("FAKE_GH_COUNTER", gh_counter_arg.as_str()),
+        ("FAKE_TOOL_LOG", tool_log_arg.as_str()),
+    ];
+    let first = run_teamctl_ok_env(&repo, &["review", "pr", "66", "--tool", "opencode"], &envs);
+    assert!(first.contains("event=REQUEST_CHANGES"));
+    let second = run_teamctl_ok_env(&repo, &["review", "pr", "66", "--tool", "opencode"], &envs);
+    assert!(second.contains("event=APPROVE"));
+    assert!(second.contains("githubEvent=APPROVE"));
+
+    let result: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo.join("docs/tasks/pr-66-review/review-result.json"))
+            .expect("read result"),
+    )
+    .expect("parse result");
+    assert_eq!(result["reviewScope"], "incremental");
+    assert_eq!(result["previousReviewedHead"], "aaaa1111");
+    assert_eq!(result["reviewedHead"], "bbbb2222");
+    assert_eq!(result["githubEvent"], "APPROVE");
+    assert!(result["githubError"].is_null());
+
+    let progress: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo.join("docs/tasks/pr-66-review/review-progress.json"))
+            .expect("read progress"),
+    )
+    .expect("parse progress");
+    assert_eq!(progress["lastReviewedHead"], "bbbb2222");
+    assert_eq!(progress["scope"], "incremental");
+
+    let previous = fs::read_to_string(repo.join("docs/tasks/pr-66-review/previous-findings.json"))
+        .expect("read previous findings");
+    assert!(previous.contains("全量评审发现问题"));
+    let incremental_diff =
+        fs::read_to_string(repo.join("docs/tasks/pr-66-review/pr-incremental.diff"))
+            .expect("read incremental diff");
+    assert!(incremental_diff.contains("incremental fix"));
+
+    let prompts = fs::read_to_string(&tool_log).expect("read tool log");
+    let calls: Vec<&str> = prompts
+        .split("===CALL===\n")
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].contains("全量评审"));
+    assert!(calls[1].contains("增量评审 `aaaa1111..bbbb2222`"));
+    assert!(calls[1].contains("pr-incremental.diff"));
+    assert!(calls[1].contains("previous-findings.json"));
+
+    let gh_calls = fs::read_to_string(&gh_log).expect("read gh log");
+    assert!(gh_calls.contains("/compare/aaaa1111...bbbb2222"));
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
 fn pr_auto_fixes_in_place_reviews_and_merges_same_branch() {
     let temp_root =
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("teamctl-auto-{}", Uuid::new_v4()));
@@ -455,6 +734,9 @@ if (args[0] === 'pr' && args[1] === 'view') {
   console.log('example/repo');
 } else if (args[0] === 'api' && args[1] === 'graphql') {
   console.log(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { nodes: [] } } } } }));
+} else if (args[0] === 'api' && args.includes('POST')) {
+  console.error('gh: Unprocessable Entity (simulated self-PR review rejection)');
+  process.exit(1);
 } else if (args[0] === 'api') {
   console.log(JSON.stringify({ id: 1 }));
 } else if (args[0] === 'issue' && args[1] === 'create') {
@@ -557,9 +839,17 @@ if (prompt.includes('PR Review Session')) {
     assert!(gh_calls.contains("pr merge 88 --squash --delete-branch"));
     assert!(gh_calls.contains("--match-head-commit deadbeef"));
 
-    let review_result = fs::read_to_string(repo.join("docs/tasks/pr-88-review/review-result.json"))
-        .expect("read review result");
-    assert!(review_result.contains("APPROVE"));
+    let review_result: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo.join("docs/tasks/pr-88-review/review-result.json"))
+            .expect("read review result"),
+    )
+    .expect("parse review result");
+    assert_eq!(review_result["event"], "APPROVE");
+    assert!(
+        review_result["githubError"]
+            .as_str()
+            .is_some_and(|error| error.contains("Unprocessable Entity"))
+    );
 
     let _ = fs::remove_dir_all(&temp_root);
 }

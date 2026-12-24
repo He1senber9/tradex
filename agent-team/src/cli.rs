@@ -460,9 +460,12 @@ fn cmd_review_pr(parsed: &Parsed) -> Result<()> {
         true,
     )?;
     println!(
-        "PR #{} 评审完成: event={}，摘要: {}",
-        pr_number, outcome.event, outcome.summary
+        "PR #{} 评审完成: event={} githubEvent={}，摘要: {}",
+        pr_number, outcome.event, outcome.github_event, outcome.summary
     );
+    if let Some(error) = &outcome.github_error {
+        println!("GitHub 评审提交失败（本地 findings 已保留，可继续自动修复）: {error}");
+    }
     println!("评审产物: {}", outcome.artifact_dir.display());
     if !outcome.issues.is_empty() {
         println!("已创建跟踪 Issue:");
