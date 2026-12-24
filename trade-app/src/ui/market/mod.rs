@@ -1157,11 +1157,13 @@ impl MarketPanel {
 
     /// 渲染 20 档盘口卡片：卖盘在上、最新价居中、买盘在下。
     fn order_book_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let live_color = if self.order_book_error.is_some() {
-            cx.theme().danger_foreground
-        } else {
-            cx.theme().chart_bullish
-        };
+        let live_color =
+            match order_book_live_state(self.order_book.as_ref(), self.order_book_error.as_deref())
+            {
+                OrderBookLiveState::Error => cx.theme().danger,
+                OrderBookLiveState::Loading => cx.theme().muted_foreground,
+                OrderBookLiveState::Ready => cx.theme().chart_bullish,
+            };
         let mut card = v_flex()
             .w(px(300.))
             .h_full()
@@ -1600,6 +1602,30 @@ fn cumulative_depths(levels: &[ExchangeOrderBookLevel]) -> Vec<f32> {
         .collect()
 }
 
+/// 盘口状态指示灯的三种状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrderBookLiveState {
+    /// 请求失败（包括首次加载失败与刷新失败）。
+    Error,
+    /// 尚未拿到首个快照或切换交易对后的加载阶段。
+    Loading,
+    /// 已有可用快照。
+    Ready,
+}
+
+fn order_book_live_state(
+    book: Option<&ExchangeOrderBook>,
+    error: Option<&str>,
+) -> OrderBookLiveState {
+    if error.is_some() {
+        OrderBookLiveState::Error
+    } else if book.is_none() {
+        OrderBookLiveState::Loading
+    } else {
+        OrderBookLiveState::Ready
+    }
+}
+
 fn depth_ratio(value: f32, max: f32) -> f32 {
     if value <= 0.0 || max <= f32::EPSILON || !max.is_finite() {
         0.0
@@ -1718,7 +1744,7 @@ mod tests {
     };
     use rust_decimal::Decimal;
     use trade_contract::models::market::{
-        ExchangeKlineSeries, ExchangeOrderBookLevel, ExchangeTicker,
+        ExchangeKlineSeries, ExchangeOrderBook, ExchangeOrderBookLevel, ExchangeTicker,
     };
     use trade_domain::models::market::{ExchangeKline, KlineInterval};
 
@@ -1726,8 +1752,8 @@ mod tests {
         HorizontalPaintKind, chart_body_height, chart_layout, chart_plot_width, paint_probe,
     };
     use super::{
-        MARKET_WORKSPACE_HEIGHT, MarketPanel, TickerBanner, cumulative_depths, depth_ratio,
-        ticker_banner,
+        MARKET_WORKSPACE_HEIGHT, MarketPanel, OrderBookLiveState, TickerBanner, cumulative_depths,
+        depth_ratio, order_book_live_state, ticker_banner,
     };
     use crate::app::{MarketTab, Page, TradeApp};
     use crate::gateway::HttpGateway;
@@ -2392,6 +2418,39 @@ mod tests {
         assert_eq!(depth_ratio(0.1, 40.0), 0.05);
         assert_eq!(depth_ratio(0.0, 40.0), 0.0);
         assert_eq!(depth_ratio(10.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn maps_order_book_state_to_live_indicator() {
+        let book = ExchangeOrderBook {
+            exchange: "binance".to_owned(),
+            symbol: "BTC-USDT".to_owned(),
+            last_update_id: 1,
+            bids: Vec::new(),
+            asks: Vec::new(),
+            updated_at: DateTime::from_timestamp(1_766_100_000, 0)
+                .expect("valid order book timestamp"),
+        };
+
+        // 首次加载或切换交易对后尚未拿到快照：显示加载态而不是在线。
+        assert_eq!(
+            order_book_live_state(None, None),
+            OrderBookLiveState::Loading
+        );
+        // 首次请求失败或刷新失败：显示错误态。
+        assert_eq!(
+            order_book_live_state(None, Some("网络错误")),
+            OrderBookLiveState::Error
+        );
+        assert_eq!(
+            order_book_live_state(Some(&book), Some("网络错误")),
+            OrderBookLiveState::Error
+        );
+        // 已拿到快照且无错误：显示在线态。
+        assert_eq!(
+            order_book_live_state(Some(&book), None),
+            OrderBookLiveState::Ready
+        );
     }
 
     #[test]
