@@ -95,10 +95,13 @@ test("deepseek harness plugin registers team skill and injects protocol on /team
   assert.equal(missing.kind, "error");
 });
 
-test("opencode plugin permissions and /team command enforce intake boundaries", async () => {
-  const { createTeamCommand, teamPermissions } = await import(
-    resolve(root, "opencode/core.js")
-  );
+test("opencode plugin permissions, shell guard and /team command enforce intake boundaries", async () => {
+  const {
+    createPermissionHook,
+    createTeamCommand,
+    isAllowedTeamShell,
+    teamPermissions,
+  } = await import(resolve(root, "opencode/core.js"));
 
   const findPermission = (action, resource) =>
     teamPermissions.find((rule) => rule.action === action && rule.resource === resource);
@@ -110,6 +113,29 @@ test("opencode plugin permissions and /team command enforce intake boundaries", 
   assert.equal(findPermission("shell", "*")?.effect, "deny");
   assert.equal(teamPermissions.some((rule) => rule.action === "shell" && rule.resource === "git diff*"), false);
   assert.equal(findPermission("read", "*.env")?.effect, "ask");
+
+  assert.equal(isAllowedTeamShell('cd "/tmp/wt" && teamctl task status feature-x'), true);
+  assert.equal(isAllowedTeamShell('teamctl task status feature-x; rm -rf /'), false);
+  assert.equal(isAllowedTeamShell("cd . && sed -i 's/a/b/' src/lib.rs"), false);
+  assert.equal(isAllowedTeamShell("teamctl task status x | cat"), false);
+  assert.equal(isAllowedTeamShell("teamctl task status $(whoami)"), false);
+  assert.equal(isAllowedTeamShell("teamctl task status x > out.txt"), false);
+  assert.equal(isAllowedTeamShell("teamctl task approve feature-x --gate design_review --by user"), false);
+  assert.equal(isAllowedTeamShell("cargo run -q -p agent-team -- task approve feature-x --gate design_review"), false);
+
+  const hookEvent = {
+    action: "shell",
+    agent: "team",
+    resources: ["teamctl task status feature-x; rm -rf /"],
+    effect: "allow",
+  };
+  createPermissionHook()(hookEvent);
+  assert.equal(hookEvent.effect, "deny");
+  assert.match(hookEvent.message, /team-approve/);
+
+  const untouched = { action: "edit", agent: "team", resources: ["src/lib.rs"], effect: "allow" };
+  createPermissionHook()(untouched);
+  assert.equal(untouched.effect, "allow");
 
   const calls = [];
   const ctx = {
@@ -138,8 +164,7 @@ test("opencode plugin permissions and /team command enforce intake boundaries", 
     prompt: { text: "   " },
     delivery: "steer",
   });
-  assert.deepEqual(calls[0], ["switchAgent", { sessionID: "ses-2", agent: "team" }]);
-  assert.match(calls[1][1].text, /请提供需要 Agents Team 受理的需求内容/);
+  assert.deepEqual(calls, []);
 });
 
 test("install script supports syntax and refuses unsafe claude target", () => {

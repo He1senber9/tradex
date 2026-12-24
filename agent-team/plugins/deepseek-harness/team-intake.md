@@ -27,7 +27,7 @@
    - `teamctl task advance <task-id>` 进入 `planned`。
    - `teamctl run <task-id> --tool <tool> --role architect`，生成 `design.md`。
    - 向用户汇报 `design.md` 摘要、影响范围、测试策略、风险和待确认项，请求人工确认设计评审（`design_review`）。
-   - 用户确认后执行 `teamctl task approve <task-id> --gate design_review --by user --note "用户确认设计"`，再 `teamctl task advance <task-id>`。
+   - 不得由 Lead 自行伪造审批；OpenCode 中请用户运行 `/team-approve <task-id> design_review <worktree>`，其他 harness 在用户明确回复确认后执行 `teamctl task approve <task-id> --gate design_review --by user --note "用户确认设计"`；审批完成后执行 `teamctl task advance <task-id>`。
    - 再执行 `teamctl task advance <task-id>` 从 `approved` 进入 `implementing`。
    - `teamctl run <task-id> --tool <tool> --role implementer` 完成实现与提交。
    - `teamctl task advance <task-id>` 进入 `qa`。
@@ -36,8 +36,8 @@
    - `teamctl run <task-id> --tool <tool> --role reviewer`；若结论为需修改则 `teamctl task retry` 退回实现。
    - 评审通过后 `teamctl task advance <task-id>` 进入 `ready_for_release`。
    - `teamctl run <task-id> --tool <tool> --role release`，生成 `release.md`。
-   - 向用户汇报发布说明、门禁和 PR 信息，请求人工确认发布评审（`release_review`）。
-   - 用户确认后执行 `teamctl task approve <task-id> --gate release_review --by user --note "用户确认发布"`、`teamctl gate run <task-id>`，再 `teamctl task advance <task-id>` 进入 `released`。
+   - 向用户汇报发布说明、门禁结果和待创建的 PR 计划，请求人工确认发布评审（`release_review`）。
+   - 不得由 Lead 自行伪造审批；OpenCode 中请用户运行 `/team-approve <task-id> release_review <worktree>`，其他 harness 在用户明确回复确认后执行 `teamctl task approve <task-id> --gate release_review --by user --note "用户确认发布"`；再执行 `teamctl gate run <task-id>` 与 `teamctl task advance <task-id>` 进入 `released`，随后汇报实际创建的 PR 链接（若已自动创建）。
 5. 每个阶段完成后用简短中文向用户汇报：任务 ID、分支、worktree、当前阶段、产物路径、门禁结果、下一步或需要用户确认的事项。
 6. 如果用户只是提问、查看状态或讨论方案而不是提出新需求，则不要创建新任务，直接回答或基于现有任务状态处理。
 

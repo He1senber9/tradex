@@ -64,4 +64,8 @@ bash -n agent-team/plugins/install.sh
 - 人工审批门禁 `design_review`、`release_review` 仍会暂停等待用户确认。
 - 插件协议要求 Agent 不直接修改业务代码、不在 `main` 提交、不绕过门禁。
 - OpenCode `team` Agent 已通过权限规则将 `edit` 限制在任务文档目录，并只放行
-  `cd`、`teamctl`、`cargo run`、只读 `git status/diff/log` 等主导排命令。
+  `cd`、`teamctl`、`cargo run -q -p agent-team --`、`git status` 等主导排命令；
+  permission hook 会拒绝包含 `;`、`|`、`$()`、重定向等元字符的拼接命令，并禁止
+  Agent 自行执行 `teamctl task approve`。
+- OpenCode 人工审批由用户运行 `/team-approve <task-id> <design_review|release_review> [worktree]`
+  完成，Lead Agent 不能绕过该命令自行记录审批。

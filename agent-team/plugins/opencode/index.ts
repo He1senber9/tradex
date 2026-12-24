@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
 import { Plugin } from "@opencode/plugin";
-import { createTeamCommand, teamPermissions } from "./core.js";
+import {
+  createPermissionHook,
+  createTeamApproveCommand,
+  createTeamCommand,
+  teamPermissions,
+} from "./core.js";
 
 const protocol = readFileSync(new URL("./team-intake.md", import.meta.url), "utf8");
 
@@ -16,8 +21,11 @@ export default Plugin.define({
       });
     });
 
+    await ctx.permission.hook("evaluate", createPermissionHook());
+
     await ctx.command.transform((editor) => {
       editor.add(createTeamCommand(ctx));
+      editor.add(createTeamApproveCommand(ctx));
     });
   },
 });

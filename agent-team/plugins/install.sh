@@ -53,7 +53,9 @@ case "$HARNESS" in
   codex)
     command -v codex >/dev/null || { echo "未找到 codex CLI" >&2; exit 1; }
     MARKETPLACE="$SCRIPT_DIR/codex"
-    codex plugin marketplace add "$MARKETPLACE" >/dev/null 2>&1 || true
+    if ! codex plugin marketplace list 2>/dev/null | grep -Fq "$MARKETPLACE"; then
+      codex plugin marketplace add "$MARKETPLACE"
+    fi
     codex plugin add agents-team@tradex-agents-team
     echo "Codex 插件已安装。在新线程中使用: \$team <需求>"
     warn_runtime_dependencies
