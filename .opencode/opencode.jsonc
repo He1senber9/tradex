@@ -1,0 +1,5 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  // 通过插件提供 /team 命令与 Agents Team Lead，不改变默认 Agent
+  "plugins": ["../agent-team/plugins/opencode"]
+}

@@ -40,6 +40,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Validate Agents Team plugin copies and scripts
+        run: |
+          node agent-team/plugins/sync.mjs --check
+          node --test agent-team/plugins/tests/plugins.test.mjs
+          bash -n agent-team/plugins/install.sh
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:

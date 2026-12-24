@@ -1,0 +1,18 @@
+{
+  "name": "pi-agents-team",
+  "version": "0.1.0",
+  "description": "Pi package exposing the Tradex Agents Team /team prompt template and team skill",
+  "keywords": [
+    "pi-package",
+    "agents-team",
+    "teamctl"
+  ],
+  "pi": {
+    "prompts": [
+      "./prompts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  }
+}

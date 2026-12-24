@@ -1,0 +1,28 @@
+{
+  "name": "dsh-agents-team",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness bundle exposing the Tradex Agents Team /team command and team skill",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "team-intake.md",
+    "cordis.patch.yml"
+  ],
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-bundle",
+    "agents-team",
+    "teamctl"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
