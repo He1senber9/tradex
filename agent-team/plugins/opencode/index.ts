@@ -14,7 +14,14 @@ export default Plugin.define({
         agent.permissions = [
           { action: "edit", resource: "*", effect: "deny" },
           { action: "edit", resource: "*docs/tasks/*", effect: "allow" },
-          { action: "shell", resource: "*", effect: "allow" },
+          // 仅放行主导排所需的命令，避免 Lead 通过 shell 绕过 edit 限制修改业务代码。
+          { action: "shell", resource: "*", effect: "deny" },
+          { action: "shell", resource: "cd *", effect: "allow" },
+          { action: "shell", resource: "teamctl *", effect: "allow" },
+          { action: "shell", resource: "cargo run *", effect: "allow" },
+          { action: "shell", resource: "git status*", effect: "allow" },
+          { action: "shell", resource: "git diff*", effect: "allow" },
+          { action: "shell", resource: "git log*", effect: "allow" },
         ];
       });
     });

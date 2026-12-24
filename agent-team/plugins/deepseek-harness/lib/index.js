@@ -2,14 +2,12 @@
 // Registers the embedded `team` skill and the `/team <requirement>` human command.
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { skillDescription } from "./skill-meta.js";
 
 const name = "agents-team";
 const inject = ["commands", "skills"];
 
 const protocol = readFileSync(new URL("../team-intake.md", import.meta.url), "utf8").trimEnd();
-
-const skillDescription =
-  "将用户需求交给 Tradex Agents Team 自动受理与编排：创建任务分支/worktree、通过 teamctl 调度 Product、Architect、Implementer、QA、Reviewer、Release，并保留人工审批与门禁。";
 
 function userMessage(text) {
   return Object.freeze({
@@ -44,7 +42,7 @@ export function apply(ctx) {
             text: "用法: /team <需求>",
           };
         }
-        agent.followup(userMessage(`## 用户需求\n\n${requirement}`));
+        agent.followup(userMessage(`${protocol}\n\n---\n\n## 用户需求\n\n${requirement}`));
         return {
           kind: "success",
           text: "已将需求交给 Agents Team 受理。",

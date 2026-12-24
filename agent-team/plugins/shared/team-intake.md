@@ -14,7 +14,7 @@
 
 - 优先使用 PATH 中的 `teamctl`。
 - 如果 `teamctl` 不在 PATH，把下文所有 `teamctl ...` 等价替换为 `cargo run -q -p agent-team -- ...`。
-- `teamctl run ... --tool <tool>` 的 `<tool>` 选择：OpenCode 会话用 `opencode`；Codex 会话用 `codex`；其他 harness 会话优先用当前 harness 的已配置适配器，否则用本机已安装的 `opencode` 或 `codex`。
+- `teamctl run ... --tool <tool>` 的 `<tool>` 必须是 `agent-team/config/tools/` 中已配置的适配器：OpenCode 会话用 `opencode`，Codex 会话用 `codex`；使用其他 harness 时，选择本机已安装且已配置的 `opencode` 或 `codex`；两者都不可用时向用户报告缺少工具适配器并停止后续编排。
 - 用户本次调用插件时提供的需求文本就是需求来源；如果需求为空，先询问用户要受理什么需求，不要创建任务。
 
 ## 受理流程
