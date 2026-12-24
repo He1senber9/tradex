@@ -362,6 +362,13 @@ impl MarketPanel {
         self.set_exchange_gateway(gateway, cx);
     }
 
+    /// 清空悬停索引并刷新视图，供切换市场或面板隐藏时复位头部、数值与十字线。
+    pub(crate) fn clear_hover(&mut self, cx: &mut Context<Self>) {
+        if self.hovered_kline.take().is_some() {
+            cx.notify();
+        }
+    }
+
     /// 分时图显示期间持续触发重绘，驱动最新价光点的脉冲动画。
     fn start_intraday_pulse(&mut self, generation: u64, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
@@ -546,7 +553,7 @@ impl MarketPanel {
                     bar = bar.child(
                         div()
                             .text_xs()
-                            .text_color(cx.theme().danger_foreground)
+                            .text_color(cx.theme().danger)
                             .child(format!("刷新失败：{error}")),
                     );
                 }
@@ -555,7 +562,7 @@ impl MarketPanel {
                 bar = bar.child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().danger_foreground)
+                        .text_color(cx.theme().danger)
                         .child(error.to_owned()),
                 );
             }
@@ -688,7 +695,7 @@ impl MarketPanel {
             status_slot = status_slot.child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().danger_foreground)
+                    .text_color(cx.theme().danger)
                     .child(format!("刷新失败：{error}")),
             );
         }
@@ -998,16 +1005,13 @@ impl MarketPanel {
                     .into_any_element()
             }
             (ChartDataState::Ready | ChartDataState::ReadyWithStaleError(_), Some(_), _, None) => {
-                placeholder_text(
-                    "窗口高度不足，无法显示图表".to_owned(),
-                    cx.theme().danger_foreground,
-                )
+                placeholder_text("窗口高度不足，无法显示图表".to_owned(), cx.theme().danger)
             }
             (ChartDataState::Empty, ..) => {
                 placeholder_text("暂无行情数据".to_owned(), cx.theme().muted_foreground)
             }
             (ChartDataState::Failed(error), ..) => {
-                placeholder_text(error.to_owned(), cx.theme().danger_foreground)
+                placeholder_text(error.to_owned(), cx.theme().danger)
             }
             (ChartDataState::Loading, ..) | (_, None, _, _) => {
                 placeholder_text("正在获取行情图...".to_owned(), cx.theme().muted_foreground)
@@ -1050,6 +1054,7 @@ impl MarketPanel {
         h_flex()
             .w_full()
             .h(px(MARKET_WORKSPACE_HEIGHT))
+            .min_h_0()
             .gap_3()
             .child(self.kline_chart(window, cx))
             .child(self.order_book_panel(cx))
@@ -1089,7 +1094,7 @@ impl MarketPanel {
 
         let Some(book) = &self.order_book else {
             let (message, color) = match &self.order_book_error {
-                Some(error) => (error.clone(), cx.theme().danger_foreground),
+                Some(error) => (error.clone(), cx.theme().danger),
                 None => ("正在获取盘口...".to_owned(), cx.theme().muted_foreground),
             };
             return card.child(placeholder_text(message, color));
@@ -1141,7 +1146,7 @@ impl MarketPanel {
             card = card.child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().danger_foreground)
+                    .text_color(cx.theme().danger)
                     .child(format!("刷新失败：{error}")),
             );
         }
@@ -1510,14 +1515,365 @@ impl Render for MarketPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{TickerBanner, ticker_banner};
-    use trade_contract::models::market::ExchangeTicker;
+    use std::cell::RefCell;
+    use std::process::Command;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use chrono::{DateTime, Utc};
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, AsyncApp, Bounds, Entity, QuitMode, WindowBounds,
+        WindowOptions, point, px, size,
+    };
+    use rust_decimal::Decimal;
+    use trade_contract::models::market::{ExchangeKlineSeries, ExchangeTicker};
+    use trade_domain::models::market::{ExchangeKline, KlineInterval};
+
+    use super::{
+        MARKET_WORKSPACE_HEIGHT, MarketPanel, TickerBanner, chart_body_height, chart_layout,
+        ticker_banner,
+    };
+    use crate::gateway::HttpGateway;
+
+    const HEADLESS_RUNTIME_SCENARIO: &str = "TRADEX_HEADLESS_CHART_RUNTIME_SCENARIO";
 
     fn sample_ticker() -> ExchangeTicker {
         serde_json::from_str(
             r#"{"exchange":"binance","symbol":"BTC-USDT","price":"44310.99","change_percent":"-2.752","updated_at":"2026-12-18T08:00:00Z"}"#,
         )
         .expect("sample ticker is valid JSON")
+    }
+
+    fn sample_series(
+        interval: KlineInterval,
+        count: usize,
+        degenerate: bool,
+    ) -> ExchangeKlineSeries {
+        let step = match interval {
+            KlineInterval::OneMinute => 60,
+            KlineInterval::FiveMinutes => 300,
+            KlineInterval::OneHour => 3_600,
+            KlineInterval::OneDay => 86_400,
+        };
+        let items = (0..count)
+            .map(|index| {
+                let base = 44_000 + index as i64 * 3;
+                let open = Decimal::new(base, 2);
+                let close = Decimal::new(base + if index % 2 == 0 { 5 } else { -5 }, 2);
+                let high = if degenerate {
+                    open
+                } else {
+                    Decimal::new(base + 10, 2)
+                };
+                let low = if degenerate {
+                    open
+                } else {
+                    Decimal::new(base - 10, 2)
+                };
+                ExchangeKline {
+                    open_time: DateTime::from_timestamp(1_766_044_800 + index as i64 * step, 0)
+                        .expect("valid kline timestamp"),
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume: if degenerate {
+                        Decimal::ZERO
+                    } else {
+                        Decimal::new(10_000 + index as i64, 2)
+                    },
+                }
+            })
+            .collect();
+        ExchangeKlineSeries {
+            exchange: "binance".to_owned(),
+            symbol: "BTC-USDT".to_owned(),
+            interval,
+            items,
+            updated_at: DateTime::<Utc>::from_timestamp(1_766_100_000, 0)
+                .expect("valid update timestamp"),
+        }
+    }
+
+    fn install_public_gateway(panel: &mut MarketPanel) {
+        let gateway = HttpGateway::new("http://127.0.0.1:3000".to_owned(), String::new())
+            .expect("valid public gateway");
+        panel.exchange_gateway = Some(Arc::new(gateway));
+    }
+
+    #[derive(Clone, Copy)]
+    enum PanelKind {
+        Spot,
+        Futures,
+        UsStockToken,
+    }
+
+    fn create_panel(
+        kind: PanelKind,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<MarketPanel>,
+    ) -> MarketPanel {
+        let mut panel = match kind {
+            PanelKind::Spot => MarketPanel::new(window, cx),
+            PanelKind::Futures => MarketPanel::new_binance_futures(window, cx),
+            PanelKind::UsStockToken => MarketPanel::new_okx_stock_token(window, cx),
+        };
+        install_public_gateway(&mut panel);
+        panel.ticker = Some(sample_ticker());
+        panel.klines[0].series = Some(sample_series(KlineInterval::OneMinute, 40, false));
+        panel
+    }
+
+    async fn open_panel_window(
+        cx: &mut AsyncApp,
+        kind: PanelKind,
+        width: f32,
+        height: f32,
+    ) -> Result<(AnyWindowHandle, Entity<MarketPanel>), String> {
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| create_panel(kind, window, cx)),
+            )
+        });
+        let (window, panel) = opening.await.map_err(|error| error.to_string())?;
+        Ok((window, panel))
+    }
+
+    async fn draw_frames(
+        window: AnyWindowHandle,
+        panel: &Entity<MarketPanel>,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
+        for _ in 0..3 {
+            panel.update(cx, |_, cx| cx.notify());
+            window
+                .update(cx, |_, window, app| {
+                    window.refresh();
+                    window.draw(app).clear(app);
+                })
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    async fn resize_and_draw(
+        window: AnyWindowHandle,
+        panel: &Entity<MarketPanel>,
+        width: f32,
+        height: f32,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
+        window
+            .update(cx, |_, window, app| {
+                window.resize(size(px(width), px(height)));
+                window.bounds_changed(app);
+            })
+            .map_err(|error| error.to_string())?;
+        draw_frames(window, panel, cx).await
+    }
+
+    fn chart_body(panel: &Entity<MarketPanel>, cx: &AsyncApp) -> f32 {
+        panel.read_with(cx, |panel, _| panel.chart_body_height.get())
+    }
+
+    fn canvas_right_edge(panel: &Entity<MarketPanel>, cx: &AsyncApp, total: usize) -> f32 {
+        let plot = panel.read_with(cx, |panel, _| panel.chart_plot.get());
+        let mut low = 0.0_f32;
+        let mut high = 16_000.0_f32;
+        while high - low > 0.5 {
+            let mid = (low + high) / 2.0;
+            if plot.hover_index_even(mid, total).is_some() {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+
+    fn expected_standard_body() -> f32 {
+        chart_body_height(MARKET_WORKSPACE_HEIGHT).expect("standard workspace body height")
+    }
+
+    async fn run_headless_chart_matrix(cx: &mut AsyncApp) -> Result<(), String> {
+        let standard_body = expected_standard_body();
+
+        let (window, panel) = open_panel_window(cx, PanelKind::Futures, 1_600.0, 1_000.0).await?;
+        draw_frames(window, &panel, cx).await?;
+        let normal_body = chart_body(&panel, cx);
+        if (normal_body - standard_body).abs() > 0.5 {
+            return Err(format!(
+                "standard chart body {normal_body:.1}px did not match expected {standard_body:.1}px"
+            ));
+        }
+        if chart_layout(normal_body).is_none() {
+            return Err(format!(
+                "standard chart body {normal_body:.1}px did not produce a valid layout"
+            ));
+        }
+
+        resize_and_draw(window, &panel, 1_200.0, 360.0, cx).await?;
+        let compressed_body = chart_body(&panel, cx);
+        if compressed_body >= normal_body {
+            return Err(format!(
+                "compressed chart body {compressed_body:.1}px did not shrink below {normal_body:.1}px"
+            ));
+        }
+        if chart_layout(compressed_body).is_some() {
+            return Err(format!(
+                "compressed chart body {compressed_body:.1}px unexpectedly produced a full layout"
+            ));
+        }
+
+        resize_and_draw(window, &panel, 1_600.0, 1_000.0, cx).await?;
+        let restored_body = chart_body(&panel, cx);
+        if (restored_body - normal_body).abs() > 0.5 {
+            return Err(format!(
+                "restored chart body {restored_body:.1}px did not recover to {normal_body:.1}px"
+            ));
+        }
+        if chart_layout(restored_body).is_none() {
+            return Err(format!(
+                "restored chart body {restored_body:.1}px did not recover a valid layout"
+            ));
+        }
+
+        // 低高度窗口首帧也必须从默认高度回写到实际高度并进入降级，再恢复。
+        let (small_window, small_panel) =
+            open_panel_window(cx, PanelKind::Futures, 1_200.0, 360.0).await?;
+        draw_frames(small_window, &small_panel, cx).await?;
+        let initial_compressed_body = chart_body(&small_panel, cx);
+        if initial_compressed_body >= normal_body || chart_layout(initial_compressed_body).is_some()
+        {
+            return Err(format!(
+                "first frame in a short window measured {initial_compressed_body:.1}px instead of degrading"
+            ));
+        }
+        resize_and_draw(small_window, &small_panel, 1_600.0, 1_000.0, cx).await?;
+        let initial_restored_body = chart_body(&small_panel, cx);
+        if (initial_restored_body - normal_body).abs() > 0.5 {
+            return Err(format!(
+                "short window did not recover from {initial_compressed_body:.1}px to {normal_body:.1}px (got {initial_restored_body:.1}px)"
+            ));
+        }
+        small_window
+            .update(cx, |_, window, _| window.remove_window())
+            .map_err(|error| error.to_string())?;
+
+        resize_and_draw(window, &panel, 1_000.0, 1_000.0, cx).await?;
+        let narrow_right = canvas_right_edge(&panel, cx, 40);
+        resize_and_draw(window, &panel, 2_400.0, 1_000.0, cx).await?;
+        let wide_right = canvas_right_edge(&panel, cx, 40);
+        if wide_right <= narrow_right || (chart_body(&panel, cx) - normal_body).abs() > 0.5 {
+            return Err(format!(
+                "width resize did not grow canvas width while keeping body stable: narrow={narrow_right:.1}px wide={wide_right:.1}px body={:.1}px",
+                chart_body(&panel, cx)
+            ));
+        }
+
+        let states = [
+            ("loading", None, None, 0_usize),
+            (
+                "failed",
+                None,
+                Some("网络错误：mock provider unavailable".to_owned()),
+                0,
+            ),
+            (
+                "empty",
+                Some(sample_series(KlineInterval::OneMinute, 0, false)),
+                None,
+                0,
+            ),
+            (
+                "stale-ready",
+                Some(sample_series(KlineInterval::OneMinute, 40, false)),
+                Some("网络错误：refresh failed".to_owned()),
+                40,
+            ),
+            (
+                "single",
+                Some(sample_series(KlineInterval::OneMinute, 1, false)),
+                None,
+                1,
+            ),
+            (
+                "two",
+                Some(sample_series(KlineInterval::OneMinute, 2, false)),
+                None,
+                2,
+            ),
+            (
+                "degenerate",
+                Some(sample_series(KlineInterval::OneMinute, 2, true)),
+                None,
+                2,
+            ),
+        ];
+        let state_count = states.len();
+
+        for (label, series, error, expected_points) in states {
+            panel.update(cx, |panel, cx| {
+                let state = &mut panel.klines[0];
+                state.series = series;
+                state.error = error;
+                panel.chart_tab = super::ChartTab::Intraday;
+                panel.hovered_kline = None;
+                cx.notify();
+            });
+            draw_frames(window, &panel, cx).await?;
+            let body = chart_body(&panel, cx);
+            if (body - standard_body).abs() > 0.5 || chart_layout(body).is_none() {
+                return Err(format!("{label} state changed chart body to {body:.1}px"));
+            }
+            if expected_points > 0 {
+                let hit = panel.read_with(cx, |panel, _| {
+                    panel
+                        .chart_plot
+                        .get()
+                        .hover_index_even(100.0, expected_points)
+                });
+                if hit.is_none() {
+                    return Err(format!(
+                        "{label} state did not render a canvas plot mapping"
+                    ));
+                }
+            }
+        }
+
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .map_err(|error| error.to_string())?;
+
+        for kind in [PanelKind::Spot, PanelKind::UsStockToken] {
+            let (window, panel) = open_panel_window(cx, kind, 1_600.0, 1_100.0).await?;
+            draw_frames(window, &panel, cx).await?;
+            let body = chart_body(&panel, cx);
+            if (body - standard_body).abs() > 0.5 {
+                return Err(format!(
+                    "market panel produced chart body {body:.1}px instead of {standard_body:.1}px"
+                ));
+            }
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .map_err(|error| error.to_string())?;
+        }
+
+        eprintln!(
+            "headless runtime matrix: normal_body={normal_body:.1} compressed_body={compressed_body:.1} restored_body={restored_body:.1} initial_compressed_body={initial_compressed_body:.1} initial_restored_body={initial_restored_body:.1} canvas_right_narrow={narrow_right:.1} canvas_right_wide={wide_right:.1} states={}",
+            state_count
+        );
+        Ok(())
     }
 
     #[test]
@@ -1545,6 +1901,49 @@ mod tests {
                 ticker: &ticker,
                 stale_error: Some("行情源暂时不可用，请稍后重试"),
             }
+        );
+    }
+
+    #[test]
+    fn headless_runtime_covers_height_feedback_resize_and_chart_states() {
+        const SCENARIO_NAME: &str =
+            "ui::market::tests::headless_runtime_covers_height_feedback_resize_and_chart_states";
+
+        if std::env::var(HEADLESS_RUNTIME_SCENARIO).as_deref() == Ok(SCENARIO_NAME) {
+            let outcome = Rc::new(RefCell::new(None));
+            let outcome_for_app = outcome.clone();
+            gpui_kit::platform::headless()
+                .with_assets(gpui_kit::assets::Assets)
+                .with_quit_mode(QuitMode::Explicit)
+                .run(move |cx| {
+                    gpui_kit::init(cx);
+                    cx.spawn(async move |cx| {
+                        let result = run_headless_chart_matrix(cx).await;
+                        *outcome_for_app.borrow_mut() = Some(result);
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                });
+            let result = outcome
+                .borrow_mut()
+                .take()
+                .unwrap_or_else(|| Err("headless runtime scenario did not complete".to_owned()));
+            result.unwrap();
+            return;
+        }
+
+        let output = Command::new(std::env::current_exe().expect("current test executable"))
+            .args(["--exact", SCENARIO_NAME, "--nocapture"])
+            .env(HEADLESS_RUNTIME_SCENARIO, SCENARIO_NAME)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .expect("run headless GPUI runtime scenario");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "headless runtime scenario failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
 }

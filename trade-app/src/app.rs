@@ -302,6 +302,12 @@ impl TradeApp {
         button.on_click(
             cx.listener(move |this, _: &ClickEvent, _: &mut Window, cx| {
                 this.market_tab = tab;
+                // 切换市场时清除各面板残留的悬停索引，避免返回旧市场后仍显示旧十字线与旧数据。
+                this.market.update(cx, |panel, cx| panel.clear_hover(cx));
+                this.futures_market
+                    .update(cx, |panel, cx| panel.clear_hover(cx));
+                this.us_stock_token_market
+                    .update(cx, |panel, cx| panel.clear_hover(cx));
                 cx.notify();
             }),
         )

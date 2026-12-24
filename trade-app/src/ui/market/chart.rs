@@ -1429,14 +1429,9 @@ pub(super) fn paint_intraday_volume(
             }
         })
         .fold(0.0_f32, f32::max);
-    if max_volume > 0.0 {
-        let step = if points.len() > 1 {
-            plot_width / (points.len() - 1) as f32
-        } else {
-            plot_width
-        };
-        let bar_width = (step * 0.6).max(1.0);
-        let max_left = (left + plot_width - bar_width).max(left);
+    let bar_width = intraday_volume_bar_width(plot_width, points.len());
+    if max_volume > 0.0 && bar_width > 0.0 {
+        let right = left + plot_width;
         for (index, data) in points.iter().enumerate() {
             let Some(center) = mapping.x_of(index) else {
                 continue;
@@ -1446,7 +1441,7 @@ pub(super) fn paint_intraday_volume(
             } else {
                 0.0
             };
-            let x = (center - bar_width / 2.0).clamp(left, max_left);
+            let x = clamp_bar_left(center, bar_width, left, right);
             let bar_height = (volume / max_volume * (height - 2.0)).max(f32::from(volume > 0.0));
             let color = if data.bullish {
                 palette.bullish
@@ -1473,6 +1468,22 @@ pub(super) fn paint_intraday_volume(
             palette.crosshair,
         ));
     }
+}
+
+/// 计算分时成交量柱宽：按相邻点间距取 60%，至少 1px，但不超过绘图区宽度。
+///
+/// 绘图区宽度非法或小于 1px 时返回 `0.0`，调用方应跳过柱体绘制，避免亚像素
+/// 绘图区中的最小柱宽伸入右侧留白并越过画布边界。
+pub(super) fn intraday_volume_bar_width(plot_width: f32, total: usize) -> f32 {
+    if total == 0 || !plot_width.is_finite() || plot_width < 1.0 {
+        return 0.0;
+    }
+    let spacing = if total > 1 {
+        plot_width / (total - 1) as f32
+    } else {
+        plot_width
+    };
+    (spacing * 0.6).max(1.0).min(plot_width)
 }
 
 fn paint_polyline(
@@ -2064,8 +2075,9 @@ mod tests {
         chart_time_label, clamp_bar_left, extreme_label_text_x, fit_extreme_label,
         format_change_percent, format_display_volume, format_extreme_label, format_macd_value,
         format_price_decimal, format_price_f32, format_rsi_value, format_volume_decimal,
-        kline_price, kline_tick_margin, kline_volume, layout_axis_labels, macd_histogram_bar_width,
-        price_range, tag_positions_for, visible_extreme_indices, visible_kline_count,
+        intraday_volume_bar_width, kline_price, kline_tick_margin, kline_volume,
+        layout_axis_labels, macd_histogram_bar_width, price_range, tag_positions_for,
+        visible_extreme_indices, visible_kline_count,
     };
     use chrono::{DateTime, TimeZone as _, Utc};
     use gpui_kit::{Bounds, Pixels, point, px, size};
@@ -2346,6 +2358,41 @@ mod tests {
                     let center = mapping.x_of(index).expect("point x");
                     let bar_left = clamp_bar_left(center, bar_width, 100.0, right);
                     assert!(bar_left >= 100.0);
+                    assert!(bar_left + bar_width <= right + 1e-4);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn intraday_volume_bars_stay_bounded_for_subpixel_and_tiny_series() {
+        // 亚像素绘图区跳过柱体，避免最小 1px 柱宽越过画布右边界。
+        for canvas_width in [0.25_f32, 0.5, 0.75, 0.999] {
+            let plot_width = chart_plot_width(canvas_width).expect("valid subpixel plot width");
+            for total in [1, 2, 500] {
+                assert_eq!(intraday_volume_bar_width(plot_width, total), 0.0);
+            }
+        }
+        assert_eq!(intraday_volume_bar_width(0.0, 1), 0.0);
+        assert_eq!(intraday_volume_bar_width(f32::NAN, 1), 0.0);
+        assert_eq!(intraday_volume_bar_width(8.0, 0), 0.0);
+
+        // 至少 1px 的绘图区仍可绘制，单点/多点柱宽均不得超出绘图区。
+        for canvas_width in [1.0_f32, 2.0, 3.0, 8.0] {
+            let plot_width = chart_plot_width(canvas_width).expect("valid tiny plot width");
+            for total in [1, 2, 500] {
+                let bar_width = intraday_volume_bar_width(plot_width, total);
+                assert!(bar_width > 0.0);
+                assert!(bar_width <= plot_width);
+                let mapping = CandlePlot::from_parts(100.0, canvas_width)
+                    .even_mapping(total)
+                    .expect("tiny even mapping");
+                let left = 100.0;
+                let right = left + plot_width;
+                for index in 0..total {
+                    let center = mapping.x_of(index).expect("point x");
+                    let bar_left = clamp_bar_left(center, bar_width, left, right);
+                    assert!(bar_left >= left);
                     assert!(bar_left + bar_width <= right + 1e-4);
                 }
             }
