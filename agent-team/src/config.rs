@@ -412,6 +412,20 @@ impl ConfigBundle {
                 policy.backmerge_prefix
             );
         }
+        let prefix_pairs = [
+            ("release_prefix", policy.release_prefix.as_str()),
+            ("hotfix_prefix", policy.hotfix_prefix.as_str()),
+            ("backmerge_prefix", policy.backmerge_prefix.as_str()),
+        ];
+        for (index, (field_a, prefix_a)) in prefix_pairs.iter().enumerate() {
+            for (field_b, prefix_b) in prefix_pairs.iter().skip(index + 1) {
+                if prefix_a.starts_with(prefix_b) || prefix_b.starts_with(prefix_a) {
+                    bail!(
+                        "branch_policy.{field_a} 与 {field_b} 不能存在前缀包含关系: `{prefix_a}` 与 `{prefix_b}`"
+                    );
+                }
+            }
+        }
         if policy.version_segments != 3 {
             bail!(
                 "branch_policy.version_segments 仅支持 3（x.y.z 三段版本号），当前: {}",
@@ -424,6 +438,11 @@ impl ConfigBundle {
         for (kind, prefix) in &self.team.branch_prefixes {
             if kind.trim().is_empty() || prefix.trim().is_empty() {
                 bail!("branch_prefixes 包含空的类型或前缀");
+            }
+            if matches!(kind.as_str(), "release" | "hotfix") {
+                bail!(
+                    "branch_prefixes 不得使用保留任务类型 `{kind}`（发布/热修由 branch_policy 管理）"
+                );
             }
             if prefix.starts_with(&policy.release_prefix)
                 || prefix.starts_with(&policy.hotfix_prefix)
@@ -740,6 +759,29 @@ mod tests {
         config.team.branch_policy.version_segments = 2;
         let error = config.validate().expect_err("version segments");
         assert!(error.to_string().contains("仅支持 3"));
+
+        let mut config = valid_config();
+        config.team.branch_policy.hotfix_prefix = "release/hotfix/".to_owned();
+        let error = config.validate().expect_err("nested hotfix prefix");
+        assert!(error.to_string().contains("前缀包含关系"));
+
+        let mut config = valid_config();
+        config.team.branch_policy.backmerge_prefix = "release/backmerge/".to_owned();
+        let error = config.validate().expect_err("nested backmerge prefix");
+        assert!(error.to_string().contains("前缀包含关系"));
+
+        let mut config = valid_config();
+        config.team.branch_policy.release_prefix = "hotfix/release/".to_owned();
+        let error = config.validate().expect_err("reverse nested prefix");
+        assert!(error.to_string().contains("前缀包含关系"));
+
+        let mut config = valid_config();
+        config
+            .team
+            .branch_prefixes
+            .insert("release".to_owned(), "rel/".to_owned());
+        let error = config.validate().expect_err("reserved task type");
+        assert!(error.to_string().contains("保留任务类型"));
 
         let mut config = valid_config();
         config

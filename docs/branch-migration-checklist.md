@@ -122,6 +122,7 @@ macOS 检查在 `macos.yml` 中通过 `push`/`schedule`/`workflow_dispatch` 运�
 ```bash
 # Linux / macOS / Git Bash：写入迁移目录并应用到 master 与 dev
 mkdir -p /tmp/tradex-branch-migration
+REPO="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
 cat > /tmp/tradex-branch-migration/master-protection.json <<'JSON'
 {
   "required_status_checks": {
@@ -152,6 +153,7 @@ gh api --method PUT "repos/${REPO}/branches/dev/protection" --input /tmp/tradex-
 # Windows PowerShell：写入同一迁移目录后应用
 $MigrationDir = "$env:TEMP\tradex-branch-migration"
 New-Item -ItemType Directory -Force -Path $MigrationDir | Out-Null
+$Repo = (gh repo view --json nameWithOwner --jq .nameWithOwner).Trim()
 @'
 {
   "required_status_checks": { "strict": true, "contexts": ["test", "cross-platform (windows-latest)"] },
@@ -182,6 +184,7 @@ gh api --method PUT "repos/$Repo/branches/dev/protection" --input "$MigrationDir
 ```bash
 # Linux / macOS / Git Bash：写入迁移目录并创建 ruleset
 mkdir -p /tmp/tradex-branch-migration
+REPO="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
 cat > /tmp/tradex-branch-migration/release-hotfix-ruleset.json <<'JSON'
 {
   "name": "release-hotfix-protection",
@@ -206,6 +209,7 @@ gh api --method POST "repos/${REPO}/rulesets" --input /tmp/tradex-branch-migrati
 # Windows PowerShell：写入同一迁移目录后创建
 $MigrationDir = "$env:TEMP\tradex-branch-migration"
 New-Item -ItemType Directory -Force -Path $MigrationDir | Out-Null
+$Repo = (gh repo view --json nameWithOwner --jq .nameWithOwner).Trim()
 @'
 {
   "name": "release-hotfix-protection",
@@ -233,6 +237,7 @@ gh api --method POST "repos/$Repo/rulesets" --input "$MigrationDir\release-hotfi
 
 ```bash
 # Linux / macOS / Git Bash
+REPO="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
 gh api "repos/${REPO}/branches/master/protection"
 gh api "repos/${REPO}/branches/dev/protection"
 gh api "repos/${REPO}/rulesets"
@@ -241,6 +246,7 @@ git ls-remote --heads origin main master dev
 
 ```powershell
 # Windows PowerShell
+$Repo = (gh repo view --json nameWithOwner --jq .nameWithOwner).Trim()
 gh api "repos/$Repo/branches/master/protection"
 gh api "repos/$Repo/branches/dev/protection"
 gh api "repos/$Repo/rulesets"
@@ -286,12 +292,14 @@ git branch -D chore/verify-branch-protection
 
 ```bash
 # Linux / macOS / Git Bash
+REPO="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
 gh api --method PATCH "repos/${REPO}" -f default_branch=dev
 gh repo view --json defaultBranchRef
 ```
 
 ```powershell
 # Windows PowerShell
+$Repo = (gh repo view --json nameWithOwner --jq .nameWithOwner).Trim()
 gh api --method PATCH "repos/$Repo" -f default_branch=dev
 gh repo view --json defaultBranchRef
 ```
@@ -349,12 +357,14 @@ gh pr edit <number> --base dev
 
   ```bash
   # Linux / macOS / Git Bash
+  REPO="$(gh repo view --json nameWithOwner --jq .nameWithOwner)"
   gh api --method PATCH "repos/${REPO}" -f default_branch=main
   gh repo view --json defaultBranchRef
   ```
 
   ```powershell
   # Windows PowerShell
+  $Repo = (gh repo view --json nameWithOwner --jq .nameWithOwner).Trim()
   gh api --method PATCH "repos/$Repo" -f default_branch=main
   gh repo view --json defaultBranchRef
   ```

@@ -80,8 +80,8 @@ teamctl agents assign 456 --agent Mira
 分支规则以 `docs/branching.md` 为单一事实来源：
 
 - `master`：唯一生产分支；`dev`：长期集成分支与 GitHub 默认分支。
-- 普通任务分支（`feat/`、`fix/`、`refactor/`、`docs/`、`chore/` 等已配置前缀）默认从 `dev` 创建并创建目标为 `dev` 的 PR。
-- `release/x.y.z` 从 `dev` 切出，`hotfix/x.y.z` 从 `master` 切出；两者版本号必须为三段非负整数，PR 目标为 `master`。
+- 普通任务分支（`feat/`、`fix/`、`refactor/`、`docs/`、`chore/` 等已配置前缀）默认从 `dev` 创建并创建目标为 `dev` 的 PR；新任务显式 `--base main` 会被拒绝，`main` 仅保留历史任务只读兼容。
+- 发布/热修使用 `teamctl task new --type release|hotfix --branch release/x.y.z|hotfix/x.y.z` 创建受校验的任务分支与 worktree（`release` 基线为 `dev`，`hotfix` 基线为 `master`）；`release/x.y.z` 从 `dev` 切出，`hotfix/x.y.z` 从 `master` 切出，版本号必须为三段非负整数，PR 目标为 `master`。
 - 发布/热修合入 `master` 后，通过独立 PR 将 `master` 回合并到 `dev`，再清理阶段性分支；冲突可在回合并 PR 或 `backmerge/*` 辅助分支解决，该流向不自动合并。
 - `dev`/`master` 不得作为 PR 源分支，`main` 为迁移前旧分支禁止创建 PR；非法版本命名、未知前缀或错误目标会被 `teamctl` 拒绝且不推送；目标分支须在远端存在（仅本地同名分支会被拒绝）。
 - 旧任务 `state.json` 中的 `baseBranch: main` 保持只读兼容，可继续读取和推进；新任务默认基线为 `dev`。
@@ -223,6 +223,6 @@ intake(product) -> planned(architect) -> approved(lead) -> implementing(implemen
 - 状态修改使用任务级 `state.lock`，写入采用临时文件替换。
 - 每个门禁记录命令、退出码、耗时、日志、Git HEAD 与工作区指纹；代码变化后旧门禁结果自动失效。
 - `teamctl validate` 校验分支策略一致性（默认分支为集成 `dev`、长期分支/前缀/三段版本规则）、状态引用、角色文件、模板文件、Schema JSON 和工具占位符。
-- `teamctl task new` 基线解析优先本地分支、其次 `origin/<base>`；创建任务分支时使用 `--no-track`，不回退设置指向长期分支的上游；缺失基线或 worktree 创建失败不会留下任务目录/分支/worktree 半成品。
+- `teamctl task new` 基线解析优先本地分支、其次 `origin/<base>`；创建任务分支时使用 `--no-track`，不回退设置指向长期分支的上游；新任务拒绝 `--base main`；缺失基线、非法发布/热修分支或 worktree/初始化失败不会留下任务目录/分支/worktree 半成品。
 - 集成测试在临时 Git 仓库中创建真实 worktree 并覆盖分支策略、默认基线、PR 目标/非法流向、自动合并保护、旧 `main` 基线兼容与重试上限。
 - 不直接推送 `master`/`dev` 等长期分支；`github sync` 只推送任务分支并按分支类型创建目标为 `dev` 或 `master` 的 PR。

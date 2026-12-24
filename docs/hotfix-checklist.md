@@ -7,20 +7,20 @@
 ## 1. 分支创建与来源
 
 - [ ] 确认当前 `master` 已同步最新远端（`git fetch --prune`）。
-- [ ] 热修分支从最新 `master` 创建，名称严格匹配 `hotfix/x.y.z`（三段非负整数，例如 `hotfix/1.4.1`）。
+- [ ] 热修分支从最新 `master` 创建，名称严格匹配 `hotfix/x.y.z`（三段非负整数，例如 `hotfix/1.4.1`）；创建任务时使用 `teamctl task new --type hotfix --branch hotfix/x.y.z`（默认基线与显式 `--base` 均必须为 `master`）。
   ```bash
   # Linux / macOS / Git Bash
   git switch master
   git pull --ff-only origin master
-  git switch -c hotfix/1.4.1
-  git push -u origin hotfix/1.4.1
+  teamctl task new --type hotfix --title "Hotfix 1.4.1" --branch hotfix/1.4.1 --id hotfix-1-4-1
+  # 进入输出的 worktree 目录开发、验证并提交
   ```
   ```powershell
   # Windows PowerShell
   git switch master
   git pull --ff-only origin master
-  git switch -c hotfix/1.4.1
-  git push -u origin hotfix/1.4.1
+  teamctl task new --type hotfix --title "Hotfix 1.4.1" --branch hotfix/1.4.1 --id hotfix-1-4-1
+  # 进入输出的 worktree 目录开发、验证并提交
   ```
 - [ ] 不接受 `hotfix/1.4`、`hotfix/1.4.0.1`、`hotfix/v1.4.1`、`hotfix/1.4.1-beta` 等非法名称；不得从 `dev` 或 `main` 切出。
 - [ ] 记录热修分支基线提交 SHA 与对应生产版本。

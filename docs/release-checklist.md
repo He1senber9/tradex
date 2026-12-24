@@ -7,20 +7,20 @@
 ## 1. 分支创建与来源
 
 - [ ] 确认当前 `master`、`dev` 均已同步最新远端（`git fetch --prune`）。
-- [ ] 发布分支从最新 `dev` 创建，名称严格匹配 `release/x.y.z`（三段非负整数，例如 `release/1.4.0`）。
+- [ ] 发布分支从最新 `dev` 创建，名称严格匹配 `release/x.y.z`（三段非负整数，例如 `release/1.4.0`）；创建任务时使用 `teamctl task new --type release --branch release/x.y.z`（默认基线与显式 `--base` 均必须为 `dev`）。
   ```bash
   # Linux / macOS / Git Bash
   git switch dev
   git pull --ff-only origin dev
-  git switch -c release/1.4.0
-  git push -u origin release/1.4.0
+  teamctl task new --type release --title "Release 1.4.0" --branch release/1.4.0 --id release-1-4-0
+  # 进入输出的 worktree 目录开发、验证并提交
   ```
   ```powershell
   # Windows PowerShell
   git switch dev
   git pull --ff-only origin dev
-  git switch -c release/1.4.0
-  git push -u origin release/1.4.0
+  teamctl task new --type release --title "Release 1.4.0" --branch release/1.4.0 --id release-1-4-0
+  # 进入输出的 worktree 目录开发、验证并提交
   ```
 - [ ] 不使用 `release/1.4`、`release/1.4.0.1`、`release/v1.4.0`、`release/1.4.0-beta` 等非法名称；不得从 `main` 或其他分支切出。
 - [ ] 记录发布分支基线提交 SHA。

@@ -55,6 +55,18 @@ pub fn main_repo_root(repo_root: &Path) -> Result<PathBuf> {
     Ok(repo_root.to_path_buf())
 }
 
+/// 解析主仓库 `.git` 公共目录（在主仓库与 linked worktree 中均可用）。
+pub fn common_git_dir(repo_root: &Path) -> Result<PathBuf> {
+    let common = run_git(repo_root, &["rev-parse", "--git-common-dir"])?;
+    let path = PathBuf::from(common);
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        repo_root.join(path)
+    };
+    Ok(absolute)
+}
+
 /// 计算默认 worktree 根目录，例如 `../tradex-worktrees`。
 pub fn default_worktree_root(repo_root: &Path) -> Result<PathBuf> {
     let main = main_repo_root(repo_root)?;

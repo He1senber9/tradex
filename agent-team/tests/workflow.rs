@@ -1525,6 +1525,202 @@ fn task_new_missing_baseline_leaves_no_partial_artifacts() {
 }
 
 #[test]
+fn task_new_rejects_legacy_main_and_invalid_release_hotfix_inputs_without_artifacts() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-invalid-new-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    init_repo_with_dev(&repo);
+    run_git(&repo, &["branch", "main"]);
+    run_git(&repo, &["branch", "master"]);
+
+    for (index, args, expected) in [
+        (
+            0,
+            vec![
+                "task",
+                "new",
+                "--type",
+                "feature",
+                "--title",
+                "Legacy Base",
+                "--id",
+                "feature-main-base",
+                "--base",
+                "main",
+            ],
+            "不能作为新任务基线",
+        ),
+        (
+            1,
+            vec![
+                "task",
+                "new",
+                "--type",
+                "release",
+                "--title",
+                "Bad Release Name",
+                "--id",
+                "release-bad-name",
+                "--branch",
+                "release/1.4",
+            ],
+            "x.y.z",
+        ),
+        (
+            2,
+            vec![
+                "task",
+                "new",
+                "--type",
+                "release",
+                "--title",
+                "Wrong Release Base",
+                "--id",
+                "release-wrong-base",
+                "--branch",
+                "release/1.4.0",
+                "--base",
+                "master",
+            ],
+            "基线必须为 `dev`",
+        ),
+        (
+            3,
+            vec![
+                "task",
+                "new",
+                "--type",
+                "hotfix",
+                "--title",
+                "Wrong Hotfix Base",
+                "--id",
+                "hotfix-wrong-base",
+                "--branch",
+                "hotfix/1.4.1",
+                "--base",
+                "dev",
+            ],
+            "基线必须为 `master`",
+        ),
+        (
+            4,
+            vec![
+                "task",
+                "new",
+                "--type",
+                "release",
+                "--title",
+                "Missing Branch",
+                "--id",
+                "release-missing-branch",
+            ],
+            "--branch",
+        ),
+        (
+            5,
+            vec![
+                "task",
+                "new",
+                "--type",
+                "hotfix",
+                "--title",
+                "Wrong Hotfix Prefix",
+                "--id",
+                "hotfix-wrong-prefix",
+                "--branch",
+                "release/1.4.0",
+            ],
+            "x.y.z",
+        ),
+        (
+            6,
+            vec![
+                "task",
+                "new",
+                "--type",
+                "feature",
+                "--title",
+                "Ordinary With Branch",
+                "--id",
+                "feature-with-branch",
+                "--branch",
+                "feat/custom",
+            ],
+            "仅 release/hotfix",
+        ),
+    ] {
+        let worktree = temp_root.join(format!("wt-{index}"));
+        let worktree_arg = worktree.to_string_lossy().into_owned();
+        let mut full_args = args.into_iter().map(str::to_owned).collect::<Vec<String>>();
+        full_args.extend(["--worktree".to_owned(), worktree_arg]);
+        let arg_refs = full_args.iter().map(String::as_str).collect::<Vec<_>>();
+        let output = run_teamctl(&repo, &arg_refs);
+        assert!(!output.status.success(), "case {index} must fail");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected),
+            "case {index}: expected `{expected}`, got: {stderr}"
+        );
+        assert!(!worktree.exists(), "case {index} left worktree");
+    }
+    for branch in [
+        "feat/main-base",
+        "release/1.4",
+        "hotfix/1.4.1",
+        "feat/with-branch",
+    ] {
+        assert!(
+            !git_ref_exists(&repo, &format!("refs/heads/{branch}")),
+            "branch {branch} must not be created"
+        );
+    }
+    assert!(!repo.join("docs/tasks").exists());
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn task_new_rolls_back_worktree_and_branch_when_initialization_fails() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-init-fail-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    init_repo_with_dev(&repo);
+    fs::create_dir_all(repo.join("docs")).expect("create docs");
+    // 让任务目录初始化在 worktree 创建后失败，验证统一的失败回滚路径。
+    fs::write(repo.join("docs/tasks"), "not a directory").expect("write blocking file");
+    run_git(&repo, &["add", "docs/tasks"]);
+    run_git(&repo, &["commit", "-m", "add blocking file"]);
+
+    let worktree = temp_root.join("wt-init-fail");
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    let output = run_teamctl(
+        &repo,
+        &[
+            "task",
+            "new",
+            "--type",
+            "feature",
+            "--title",
+            "Init Failure",
+            "--id",
+            "feature-init-fail",
+            "--worktree",
+            &worktree_arg,
+        ],
+    );
+    assert!(!output.status.success());
+    assert!(!worktree.exists(), "worktree must be rolled back");
+    assert!(!git_ref_exists(&repo, "refs/heads/feat/init-fail"));
+    let worktree_list = run_git_output(&repo, &["worktree", "list", "--porcelain"]);
+    assert!(
+        !worktree_list.contains(&worktree_arg),
+        "worktree registration must be rolled back: {worktree_list}"
+    );
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
 fn task_new_origin_dev_fallback_does_not_track_base_branch() {
     let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("teamctl-origin-base-{}", Uuid::new_v4()));
@@ -1630,15 +1826,49 @@ fn release_and_hotfix_prs_target_master() {
         ("FAKE_GH_LOG", gh_log_arg.as_str()),
     ];
 
-    for (branch, id, slug) in [
-        ("release/1.4.0", "release-task", "release-wt"),
-        ("hotfix/1.4.1", "hotfix-task", "hotfix-wt"),
+    for (task_type, branch, id, slug, expected_base) in [
+        (
+            "release",
+            "release/1.4.0",
+            "release-task",
+            "release-wt",
+            "dev",
+        ),
+        (
+            "hotfix",
+            "hotfix/1.4.1",
+            "hotfix-task",
+            "hotfix-wt",
+            "master",
+        ),
     ] {
-        run_git(&repo, &["branch", branch]);
         let worktree = temp_root.join(slug);
         let worktree_arg = worktree.to_string_lossy().into_owned();
-        run_git(&repo, &["worktree", "add", &worktree_arg, branch]);
-        write_task_state(&worktree, id, branch, "dev", "ready_for_release");
+        let created = run_teamctl_ok(
+            &repo,
+            &[
+                "task",
+                "new",
+                "--type",
+                task_type,
+                "--title",
+                "Test Release Task",
+                "--id",
+                id,
+                "--branch",
+                branch,
+                "--worktree",
+                &worktree_arg,
+            ],
+        );
+        assert!(created.contains(branch), "{created}");
+        let state: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(worktree.join("docs/tasks").join(id).join("state.json"))
+                .expect("read created state"),
+        )
+        .expect("parse created state");
+        assert_eq!(state["branch"], branch);
+        assert_eq!(state["baseBranch"], expected_base);
         let output = run_teamctl_ok_env(&worktree, &["github", "sync", id, "--pr"], &envs);
         assert!(output.contains("PR 已创建"), "{output}");
     }

@@ -44,7 +44,8 @@
 | `release/x.y.z` / `hotfix/x.y.z` | 非 `master` | 拒绝：发布/热修只能合入 `master` |
 | 非法版本名或未知前缀 | 任意 | 拒绝并给出期望格式/已配置前缀 |
 
-- `teamctl task new` 未指定 `--base` 时使用 `default_branch`（`dev`）；基线解析优先本地分支，其次 `origin/<base>`。创建任务分支时使用 `git worktree add --no-track`，即使起点为 `origin/<base>`（如 `origin/dev`）也不会把任务分支上游设为长期分支。基线不存在时返回 `基线分支不存在: \`<base>\``，且不会创建任务目录、分支或 worktree。显式 `--base main` 仍可用于迁移期历史起点，但不改变 PR 目标规则。
+- `teamctl task new` 未指定 `--base` 时使用 `default_branch`（`dev`）；基线解析优先本地分支，其次 `origin/<base>`。创建任务分支时使用 `git worktree add --no-track`，即使起点为 `origin/<base>`（如 `origin/dev`）也不会把任务分支上游设为长期分支。基线不存在时返回 `基线分支不存在: \`<base>\``，且不会创建任务目录、分支或 worktree。`main` 为迁移前旧分支，新任务显式 `--base main` 会被拒绝（仅历史任务 `baseBranch: main` 保持只读兼容）。
+- 发布/热修任务通过 `teamctl task new --type release|hotfix --branch release/x.y.z|hotfix/x.y.z --title <title>` 创建：`release` 强制以集成分支 `dev` 为默认基线，`hotfix` 强制以生产分支 `master` 为默认基线；非法版本名、缺失 `--branch` 或 `--base` 与规定基线不符时在创建任何任务目录/分支/worktree 之前失败。创建后可继续使用 `teamctl github sync <task-id> --pr` 推送并按分支类型创建目标为 `master` 的 PR。
 - `teamctl github sync <task-id> --pr` 在任何推送或 `gh` 写操作前解析目标分支并校验其存在于远端（`git ls-remote origin refs/heads/<target>`，仅本地同名分支不算通过）；目标分支缺失时报 `目标分支不存在: \`<target>\`；请先创建/同步目标分支`。失败不改变任务 `github` 字段，已有 `pr_number` 时不重建 PR。
 - 错误分支类型不会回退到默认分支。发布/热修与回合并 PR 由人工按检查单处理；`teamctl pr auto` 对非 `AutoMerge` 流向返回 `skipped` 并说明原因，非法流向（包括 Draft 或冲突 PR）始终报错且不执行合并。
 
