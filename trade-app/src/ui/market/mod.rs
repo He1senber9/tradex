@@ -192,6 +192,8 @@ pub struct MarketPanel {
     chart_tab: ChartTab,
     /// 最新一帧画布布局，用于把鼠标位置映射为 K 线索引。
     chart_plot: Rc<Cell<CandlePlot>>,
+    /// 最近一次 prepaint 测得的图表卡片主体实际高度，用于驱动布局与矮窗口降级。
+    chart_body_height: Rc<Cell<f32>>,
     /// 当前鼠标悬停的 K 线索引（相对当前周期序列）。
     hovered_kline: Option<usize>,
     /// 最近一次拉取到的盘口快照。
@@ -269,6 +271,8 @@ impl MarketPanel {
             TableState::new(delegate, window, cx)
         });
 
+        let default_chart_body_height =
+            chart_body_height(MARKET_WORKSPACE_HEIGHT).unwrap_or_default();
         Self {
             exchange,
             market_symbol: symbol_option.symbol,
@@ -291,6 +295,7 @@ impl MarketPanel {
             klines: KLINE_INTERVALS.into_iter().map(KlineState::new).collect(),
             chart_tab: ChartTab::Intraday,
             chart_plot: Rc::new(Cell::new(CandlePlot::default())),
+            chart_body_height: Rc::new(Cell::new(default_chart_body_height)),
             hovered_kline: None,
             order_book: None,
             order_book_error: None,
@@ -698,7 +703,7 @@ impl MarketPanel {
             .child(data_row)
             .child(status_slot);
 
-        let layout = chart_body_height(MARKET_WORKSPACE_HEIGHT).and_then(chart_layout);
+        let layout = chart_layout(self.chart_body_height.get());
         let body: AnyElement = match (data_state, series, ready, layout) {
             (
                 ChartDataState::Ready | ChartDataState::ReadyWithStaleError(_),
@@ -887,8 +892,9 @@ impl MarketPanel {
                     }))
                     .child(
                         v_flex()
+                            .flex_auto()
                             .h(px(layout.main_height + layout.time_axis_height))
-                            .flex_none()
+                            .min_h_0()
                             .w_full()
                             .gap_0()
                             .child(div().flex_1().min_h_0().w_full().child(main_canvas))
@@ -1011,6 +1017,8 @@ impl MarketPanel {
             }
         };
 
+        let measured_body_height = self.chart_body_height.clone();
+        let panel = cx.weak_entity();
         v_flex()
             .flex_1()
             .min_w_0()
@@ -1022,6 +1030,19 @@ impl MarketPanel {
             .rounded_md()
             .child(header)
             .child(body)
+            .on_children_prepainted(move |bounds, _window, app| {
+                let Some(body_bounds) = bounds.last() else {
+                    return;
+                };
+                let height = body_bounds.size.height.as_f32();
+                if !height.is_finite() || height <= 0.0 {
+                    return;
+                }
+                if (height - measured_body_height.get()).abs() > 0.5 {
+                    measured_body_height.set(height);
+                    let _ = panel.update(app, |_, cx| cx.notify());
+                }
+            })
     }
 
     /// 行情工作区：左侧 K 线大图，右侧盘口。

@@ -1795,23 +1795,30 @@ pub(super) fn paint_volume(
 }
 
 /// 计算 MACD 柱体宽度：K 线固定槽位半宽；分时按相邻点间距取半宽，
-/// 并限制在 `[2, CANDLE_SLOT_WIDTH / 2]`，避免 1～2 点等稀疏序列柱体横跨绘图区。
+/// 并限制在 `[2, CANDLE_SLOT_WIDTH / 2]`，且不超过实际绘图区宽度。
+///
+/// 绘图区宽度非法或小于 1px 时返回 `0.0`，调用方应跳过柱体绘制，避免极窄画布越界。
 pub(super) fn macd_histogram_bar_width(
     plot_width: f32,
     total: usize,
     mode: ChartMappingMode,
 ) -> f32 {
-    let slot_bar_width = (CANDLE_SLOT_WIDTH * 0.5).max(2.0);
-    match mode {
-        ChartMappingMode::Slot => slot_bar_width,
-        ChartMappingMode::Even => {
-            if !plot_width.is_finite() || plot_width <= 0.0 || total <= 1 {
-                return slot_bar_width;
-            }
-            let spacing = plot_width / (total - 1) as f32;
-            (spacing * 0.5).clamp(2.0, slot_bar_width)
-        }
+    if !plot_width.is_finite() || plot_width < 1.0 {
+        return 0.0;
     }
+    let max_bar_width = (CANDLE_SLOT_WIDTH * 0.5).max(2.0);
+    let width = match mode {
+        ChartMappingMode::Slot => max_bar_width,
+        ChartMappingMode::Even => {
+            if total <= 1 {
+                max_bar_width
+            } else {
+                let spacing = plot_width / (total - 1) as f32;
+                (spacing * 0.5).clamp(2.0, max_bar_width)
+            }
+        }
+    };
+    width.min(plot_width)
 }
 
 /// 把柱体左边界限制在绘图区 `[left, right]` 内，避免首尾柱体越出边界。
@@ -1869,32 +1876,34 @@ pub(super) fn paint_macd(
 
     let bar_width = macd_histogram_bar_width(geometry.plot_width, total, mode);
     let plot_right = left + geometry.plot_width;
-    for (offset, raw_histogram) in macd.histogram[start..end].iter().enumerate() {
-        let index = start + offset;
-        let Some(center) = mapping.x_of(index) else {
-            continue;
-        };
-        let histogram = if raw_histogram.is_finite() {
-            *raw_histogram
-        } else {
-            0.0
-        };
-        let y = y_of(histogram).clamp(top, top + height);
-        let bar_top = y.min(center_y);
-        let bar_bottom = y.max(center_y);
-        let color = if histogram >= 0.0 {
-            palette.bullish
-        } else {
-            palette.bearish
-        };
-        let bar_left = clamp_bar_left(center, bar_width, left, plot_right);
-        window.paint_quad(fill(
-            Bounds {
-                origin: point(px(bar_left), px(bar_top)),
-                size: size(px(bar_width), px((bar_bottom - bar_top).max(1.0))),
-            },
-            color,
-        ));
+    if bar_width > 0.0 {
+        for (offset, raw_histogram) in macd.histogram[start..end].iter().enumerate() {
+            let index = start + offset;
+            let Some(center) = mapping.x_of(index) else {
+                continue;
+            };
+            let histogram = if raw_histogram.is_finite() {
+                *raw_histogram
+            } else {
+                0.0
+            };
+            let y = y_of(histogram).clamp(top, top + height);
+            let bar_top = y.min(center_y);
+            let bar_bottom = y.max(center_y);
+            let color = if histogram >= 0.0 {
+                palette.bullish
+            } else {
+                palette.bearish
+            };
+            let bar_left = clamp_bar_left(center, bar_width, left, plot_right);
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(px(bar_left), px(bar_top)),
+                    size: size(px(bar_width), px((bar_bottom - bar_top).max(1.0))),
+                },
+                color,
+            ));
+        }
     }
 
     paint_indicator_line(
@@ -2229,6 +2238,46 @@ mod tests {
     }
 
     #[test]
+    fn layout_follows_constrained_card_height_and_degrades_when_too_short() {
+        let normal_body = chart_body_height(MARKET_WORKSPACE_HEIGHT).expect("normal body");
+        let normal = chart_layout(normal_body).expect("normal layout");
+        let fixed =
+            TIME_AXIS_HEIGHT + VOLUME_SECTION_HEIGHT + MACD_SECTION_HEIGHT + RSI_SECTION_HEIGHT;
+
+        // 模拟矮窗口或父容器压缩卡片高度：固定副图高度不变，仅主图收缩。
+        for constrained_workspace in [
+            MARKET_WORKSPACE_HEIGHT - 80.0,
+            MARKET_WORKSPACE_HEIGHT - 160.0,
+            400.0,
+        ] {
+            let body = chart_body_height(constrained_workspace).expect("constrained body");
+            let layout = chart_layout(body).expect("constrained layout");
+            assert_eq!(layout.time_axis_height, TIME_AXIS_HEIGHT);
+            assert_eq!(layout.volume_section_height, VOLUME_SECTION_HEIGHT);
+            assert_eq!(layout.macd_section_height, MACD_SECTION_HEIGHT);
+            assert_eq!(layout.rsi_section_height, RSI_SECTION_HEIGHT);
+            assert!(layout.main_height < normal.main_height);
+            assert!(layout.main_height >= MIN_MAIN_CHART_HEIGHT);
+            assert!((layout.main_height + fixed - body).abs() < 1e-4);
+        }
+
+        // 刚好容纳最小主图的高度可用；再低 0.1px 即降级占位。
+        let min_workspace = CHART_CARD_PADDING * 2.0
+            + CHART_CARD_BORDER * 2.0
+            + CHART_CARD_GAP
+            + HEADER_HEIGHT
+            + fixed
+            + MIN_MAIN_CHART_HEIGHT;
+        let min_body = chart_body_height(min_workspace).expect("minimal body");
+        let min_layout = chart_layout(min_body).expect("minimal layout");
+        assert!((min_layout.main_height - MIN_MAIN_CHART_HEIGHT).abs() < 1e-4);
+        assert_eq!(
+            chart_body_height(min_workspace - 0.1).and_then(chart_layout),
+            None
+        );
+    }
+
+    #[test]
     fn macd_histogram_bars_stay_bounded_for_sparse_even_series() {
         let plot_width = chart_plot_width(686.0).expect("valid plot width");
         let slot_bar_width = CANDLE_SLOT_WIDTH * 0.5;
@@ -2258,7 +2307,15 @@ mod tests {
         );
         assert_eq!(
             macd_histogram_bar_width(f32::NAN, 2, ChartMappingMode::Even),
-            slot_bar_width
+            0.0
+        );
+        assert_eq!(
+            macd_histogram_bar_width(0.0, 2, ChartMappingMode::Even),
+            0.0
+        );
+        assert_eq!(
+            macd_histogram_bar_width(0.5, 1, ChartMappingMode::Even),
+            0.0
         );
 
         // 1～2 点分时柱体同样被限制在绘图区左右边界内。
@@ -2272,6 +2329,26 @@ mod tests {
             let bar_left = clamp_bar_left(center, bar_width, left, right);
             assert!(bar_left >= left);
             assert!(bar_left + bar_width <= right + 1e-4);
+        }
+
+        // 极窄画布（width=2/3、单点序列）柱宽不得超过绘图区，绘制范围不越界。
+        for canvas_width in [2.0_f32, 3.0] {
+            let plot_width = chart_plot_width(canvas_width).expect("valid tiny plot width");
+            for total in [1, 2, 500] {
+                let bar_width = macd_histogram_bar_width(plot_width, total, ChartMappingMode::Even);
+                assert!(bar_width > 0.0);
+                assert!(bar_width <= plot_width);
+                let mapping = CandlePlot::from_parts(100.0, canvas_width)
+                    .even_mapping(total)
+                    .expect("tiny even mapping");
+                let right = 100.0 + plot_width;
+                for index in 0..total {
+                    let center = mapping.x_of(index).expect("point x");
+                    let bar_left = clamp_bar_left(center, bar_width, 100.0, right);
+                    assert!(bar_left >= 100.0);
+                    assert!(bar_left + bar_width <= right + 1e-4);
+                }
+            }
         }
     }
 
