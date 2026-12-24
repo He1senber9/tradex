@@ -88,6 +88,9 @@ pub struct ReviewOutcome {
     pub issues: Vec<CreatedReviewIssue>,
     /// 评审产物目录。
     pub artifact_dir: PathBuf,
+    /// 本次评审确认的 PR head SHA。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reviewed_head: Option<String>,
     /// GitHub 评审提交失败信息；本地 findings 仍保留用于自动修复。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub github_error: Option<String>,
@@ -102,7 +105,7 @@ enum ReviewScope {
         base: String,
         head: String,
         diff_path: PathBuf,
-        previous_findings_path: Option<PathBuf>,
+        previous_findings_path: PathBuf,
     },
 }
 
@@ -132,6 +135,12 @@ fn github_review_event(desired_event: &str, self_authored: bool) -> String {
     } else {
         desired_event.to_owned()
     }
+}
+
+fn is_self_review_rejection(error: &str) -> bool {
+    error.contains("Can not request changes on your own pull request")
+        || error.contains("Can not approve your own pull request")
+        || (error.contains("Can not") && error.contains("your own pull request"))
 }
 
 fn detect_self_authored(client: &GhClient, repo_root: &Path, meta: &serde_json::Value) -> bool {
@@ -240,43 +249,50 @@ pub fn run_pr_review(
             fs::remove_file(stale)?;
         }
     }
+    let previous_findings_snapshot = fs::read(&findings_path).ok();
 
     let mut scope = ReviewScope::Full;
     if let (Some(base), Some(head)) = (previous_head.as_deref(), head_oid.as_deref()) {
         if base == head {
             eprintln!("[review] PR #{pr_number} head 仍为 {base}，执行全量评审");
+        } else if previous_findings_snapshot.is_none() {
+            eprintln!("[review] PR #{pr_number} 缺少上一轮 findings，无法增量复审，回退全量评审");
         } else {
-            match client.compare_diff(repo_root, base, head) {
-                Ok(incremental) if !incremental.trim().is_empty() => {
-                    fs::write(&incremental_diff_path, &incremental)?;
-                    let previous_findings = if findings_path.is_file() {
-                        fs::copy(&findings_path, &previous_findings_path)?;
-                        Some(previous_findings_path.clone())
-                    } else {
+            match client.compare_is_ahead(repo_root, base, head) {
+                Ok(true) => match client.compare_diff(repo_root, base, head) {
+                    Ok(incremental) if !incremental.trim().is_empty() => {
+                        let Some(previous_findings) = previous_findings_snapshot.as_ref() else {
+                            unreachable!("previous findings checked above");
+                        };
+                        fs::write(&previous_findings_path, previous_findings)?;
+                        fs::write(&incremental_diff_path, &incremental)?;
                         eprintln!(
-                            "[review] PR #{pr_number} 增量评审缺少上一轮 findings，将按无历史问题复审"
+                            "[review] PR #{pr_number} 增量评审 {base}..{head}（复用上一轮 findings）"
                         );
-                        None
-                    };
+                        scope = ReviewScope::Incremental {
+                            base: base.to_owned(),
+                            head: head.to_owned(),
+                            diff_path: incremental_diff_path.clone(),
+                            previous_findings_path: previous_findings_path.clone(),
+                        };
+                    }
+                    Ok(_) => {
+                        eprintln!("[review] PR #{pr_number} 增量范围为空，回退全量评审");
+                    }
+                    Err(error) => {
+                        eprintln!(
+                            "[review] PR #{pr_number} 获取增量 diff 失败，回退全量评审: {error:#}"
+                        );
+                    }
+                },
+                Ok(false) => {
                     eprintln!(
-                        "[review] PR #{pr_number} 增量评审 {base}..{head}（复用上一轮 findings: {}）",
-                        previous_findings
-                            .as_ref()
-                            .map_or("否".to_owned(), |_| "是".to_owned())
+                        "[review] PR #{pr_number} 历史被改写或非快进更新（force-push/rebase），回退全量评审"
                     );
-                    scope = ReviewScope::Incremental {
-                        base: base.to_owned(),
-                        head: head.to_owned(),
-                        diff_path: incremental_diff_path.clone(),
-                        previous_findings_path: previous_findings,
-                    };
-                }
-                Ok(_) => {
-                    eprintln!("[review] PR #{pr_number} 增量范围为空，回退全量评审");
                 }
                 Err(error) => {
                     eprintln!(
-                        "[review] PR #{pr_number} 获取增量 diff 失败，回退全量评审: {error:#}"
+                        "[review] PR #{pr_number} 校验增量祖先关系失败，回退全量评审: {error:#}"
                     );
                 }
             }
@@ -319,32 +335,58 @@ pub fn run_pr_review(
         "[review] pr=#{} reviewer={} ({}) tool={tool_name}",
         pr_number, reviewer.name, reviewer.id
     );
-    let run = run_logged_process(
-        &tool.program,
-        &args,
-        repo_root,
-        &tool.env,
-        tool.timeout_seconds,
-        &log_path,
-    )
-    .with_context(|| format!("启动评审工具 {tool_name} 失败"))?;
-    if !run.success {
-        bail!(
-            "评审工具 {tool_name} 执行失败（exit={:?}, timeout={}, log={}）",
-            run.exit_code,
-            run.timed_out,
-            log_path.display()
-        );
-    }
-    let findings_raw = fs::read_to_string(&findings_path).with_context(|| {
-        format!(
-            "评审 Agent 未生成 findings 文件: {}",
-            findings_path.display()
+    let review_result: Result<ReviewDocument> = (|| {
+        let run = run_logged_process(
+            &tool.program,
+            &args,
+            repo_root,
+            &tool.env,
+            tool.timeout_seconds,
+            &log_path,
         )
-    })?;
-    let mut document: ReviewDocument = serde_json::from_str(&findings_raw)
-        .with_context(|| format!("解析评审 findings JSON 失败: {}", findings_path.display()))?;
-    normalize_and_validate(&mut document)?;
+        .with_context(|| format!("启动评审工具 {tool_name} 失败"))?;
+        if !run.success {
+            bail!(
+                "评审工具 {tool_name} 执行失败（exit={:?}, timeout={}, log={}）",
+                run.exit_code,
+                run.timed_out,
+                log_path.display()
+            );
+        }
+        let findings_raw = fs::read_to_string(&findings_path).with_context(|| {
+            format!(
+                "评审 Agent 未生成 findings 文件: {}",
+                findings_path.display()
+            )
+        })?;
+        let mut document: ReviewDocument = serde_json::from_str(&findings_raw)
+            .with_context(|| format!("解析评审 findings JSON 失败: {}", findings_path.display()))?;
+        normalize_and_validate(&mut document)?;
+        Ok(document)
+    })();
+    let document = match review_result {
+        Ok(document) => document,
+        Err(error) => {
+            match &previous_findings_snapshot {
+                Some(previous) => {
+                    if let Err(restore_error) = fs::write(&findings_path, previous) {
+                        eprintln!("[review] 恢复上一轮 findings 失败: {restore_error:#}");
+                    } else {
+                        eprintln!(
+                            "[review] 评审失败，已保留上一轮 findings: {}",
+                            findings_path.display()
+                        );
+                    }
+                }
+                None => {
+                    if findings_path.exists() {
+                        let _ = fs::remove_file(&findings_path);
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
 
     let severe_levels = &config.agents.issue_routing.issue_severities;
     let mut created_issues = Vec::new();
@@ -405,7 +447,7 @@ pub fn run_pr_review(
         "COMMENT"
     };
     let self_authored = detect_self_authored(&client, repo_root, &meta);
-    let github_event = github_review_event(event, self_authored);
+    let mut github_event = github_review_event(event, self_authored);
     if github_event != event {
         eprintln!(
             "[review] PR #{pr_number} 由当前 GitHub 账号创建，GitHub 不允许自建 PR 提交 {event}；评审结论保留 {event}，提交事件降级为 {github_event}"
@@ -443,43 +485,59 @@ pub fn run_pr_review(
             })
         })
         .collect::<Vec<_>>();
-    let payload_path = artifact_dir.join("review-payload.json");
-    let payload = ReviewPayload {
-        commit_id: commit_id.clone(),
-        body: body.clone(),
-        event: github_event.clone(),
-        comments: comments.clone(),
-    };
-    fs::write(&payload_path, serde_json::to_string_pretty(&payload)?)?;
-
     let mut github_response: Option<String> = None;
     let mut github_error: Option<String> = None;
-    match client.submit_pr_review(repo_root, pr_number, &payload_path) {
-        Ok(response) => github_response = Some(response),
-        Err(error) if !comments.is_empty() => {
-            eprintln!("[review] 行内评论提交失败，降级为仅评审正文提交: {error:#}");
-            let fallback = ReviewPayload {
-                commit_id,
-                body,
-                event: github_event.clone(),
-                comments: Vec::new(),
-            };
-            let fallback_path = artifact_dir.join("review-payload-fallback.json");
-            fs::write(&fallback_path, serde_json::to_string_pretty(&fallback)?)?;
-            match client.submit_pr_review(repo_root, pr_number, &fallback_path) {
-                Ok(response) => github_response = Some(response),
-                Err(fallback_error) => {
-                    eprintln!(
-                        "[review] GitHub 评审提交失败，保留本地 findings 继续流程: {fallback_error:#}"
-                    );
-                    github_error = Some(format!("{fallback_error:#}"));
+    let mut include_comments = !comments.is_empty();
+    for attempt in 0..4 {
+        let payload = ReviewPayload {
+            commit_id: commit_id.clone(),
+            body: body.clone(),
+            event: github_event.clone(),
+            comments: if include_comments {
+                comments.clone()
+            } else {
+                Vec::new()
+            },
+        };
+        let payload_name = if attempt == 0 {
+            "review-payload.json".to_owned()
+        } else if include_comments {
+            "review-payload-comment.json".to_owned()
+        } else {
+            "review-payload-fallback.json".to_owned()
+        };
+        let payload_path = artifact_dir.join(payload_name);
+        fs::write(&payload_path, serde_json::to_string_pretty(&payload)?)?;
+        match client.submit_pr_review(repo_root, pr_number, &payload_path) {
+            Ok(response) => {
+                github_response = Some(response);
+                github_error = None;
+                break;
+            }
+            Err(error) => {
+                let error_text = format!("{error:#}");
+                eprintln!(
+                    "[review] GitHub 评审提交失败（event={github_event}, 行内评论={include_comments}）: {error_text}"
+                );
+                github_error = Some(error_text.clone());
+                let self_rejection =
+                    github_event != "COMMENT" && is_self_review_rejection(&error_text);
+                if self_rejection {
+                    eprintln!("[review] 检测到自建 PR 评审拒绝，自动改用 COMMENT 重试");
+                    github_event = "COMMENT".to_owned();
+                    continue;
                 }
+                if include_comments {
+                    eprintln!("[review] 行内评论提交失败，降级为仅评审正文提交");
+                    include_comments = false;
+                    continue;
+                }
+                break;
             }
         }
-        Err(error) => {
-            eprintln!("[review] GitHub 评审提交失败，保留本地 findings 继续流程: {error:#}");
-            github_error = Some(format!("{error:#}"));
-        }
+    }
+    if let Some(error) = &github_error {
+        eprintln!("[review] GitHub 评审提交失败，保留本地 findings 继续流程: {error}");
     }
 
     let reviewed_at = Utc::now().to_rfc3339();
@@ -502,6 +560,7 @@ pub fn run_pr_review(
         summary: document.summary.clone(),
         issues: created_issues,
         artifact_dir: artifact_dir.clone(),
+        reviewed_head: head_oid.clone(),
         github_error: github_error.clone(),
     };
     fs::write(
@@ -762,9 +821,10 @@ fn build_review_prompt(
                 relative(incremental_diff_path),
                 relative(diff_path)
             ));
-            if let Some(path) = previous_findings_path {
-                prompt.push_str(&format!("- 上一轮 findings: `{}`\n", relative(path)));
-            }
+            prompt.push_str(&format!(
+                "- 上一轮 findings: `{}`\n",
+                relative(previous_findings_path)
+            ));
             prompt.push_str(&format!(
                 "\n这是增量复审：请重点审查自 `{base}` 之后新增的提交与变更，并核对上一轮 findings 是否已解决；只报告仍然存在或新增的问题，不要重复报告已修复的问题。不要修改任何业务代码。\n\n"
             ));
@@ -813,7 +873,21 @@ fn format_task_line(state: &TaskState) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReviewDocument, build_review_body, github_review_event, normalize_and_validate};
+    use super::{
+        ReviewDocument, build_review_body, github_review_event, is_self_review_rejection,
+        normalize_and_validate,
+    };
+
+    #[test]
+    fn detects_git_hub_self_review_rejections() {
+        assert!(is_self_review_rejection(
+            "gh: Unprocessable Entity (HTTP 422) Review Can not request changes on your own pull request"
+        ));
+        assert!(is_self_review_rejection(
+            "Review Can not approve your own pull request"
+        ));
+        assert!(!is_self_review_rejection("Line could not be resolved"));
+    }
 
     #[test]
     fn downgrades_self_authored_review_events_to_comment() {

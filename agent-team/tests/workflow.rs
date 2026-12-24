@@ -550,7 +550,7 @@ if (args[0] === 'pr' && args[1] === 'view') {
   const counterFile = process.env.FAKE_GH_COUNTER;
   const count = (fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8').trim()) : 0) + 1;
   fs.writeFileSync(counterFile, String(count));
-  const head = count === 1 ? 'aaaa1111' : 'bbbb2222';
+  const head = count === 1 ? 'aaaa1111' : count === 2 ? 'bbbb2222' : 'cccc3333';
   console.log(JSON.stringify({
     number: 66,
     title: 'Incremental PR',
@@ -570,11 +570,22 @@ if (args[0] === 'pr' && args[1] === 'view') {
 } else if (args[0] === 'api' && args[1] === 'user') {
   console.log('reviewer-user');
 } else if (args[0] === 'api' && args.some((arg) => arg.includes('/compare/'))) {
-  if (!args.some((arg) => arg.includes('/compare/aaaa1111...bbbb2222'))) {
-    console.error('unexpected compare args: ' + args.join(' '));
-    process.exit(2);
+  if (args.includes('--jq')) {
+    if (args.some((arg) => arg.includes('bbbb2222...cccc3333'))) {
+      console.log('diverged');
+    } else if (args.some((arg) => arg.includes('aaaa1111...bbbb2222'))) {
+      console.log('ahead');
+    } else {
+      console.error('unexpected compare args: ' + args.join(' '));
+      process.exit(2);
+    }
+  } else {
+    if (!args.some((arg) => arg.includes('/compare/aaaa1111...bbbb2222'))) {
+      console.error('unexpected compare args: ' + args.join(' '));
+      process.exit(2);
+    }
+    console.log('diff --git a/trade-app/src/inc.txt b/trade-app/src/inc.txt\n+incremental fix');
   }
-  console.log('diff --git a/trade-app/src/inc.txt b/trade-app/src/inc.txt\n+incremental fix');
 } else if (args[0] === 'api') {
   console.log(JSON.stringify({ id: 1 }));
 } else if (args[0] === 'issue' && args[1] === 'create') {
@@ -674,8 +685,8 @@ if (prompt.includes('增量评审')) {
             .expect("read incremental diff");
     assert!(incremental_diff.contains("incremental fix"));
 
-    let prompts = fs::read_to_string(&tool_log).expect("read tool log");
-    let calls: Vec<&str> = prompts
+    let mut prompts = fs::read_to_string(&tool_log).expect("read tool log");
+    let mut calls: Vec<&str> = prompts
         .split("===CALL===\n")
         .filter(|s| !s.is_empty())
         .collect();
@@ -685,8 +696,373 @@ if (prompt.includes('增量评审')) {
     assert!(calls[1].contains("pr-incremental.diff"));
     assert!(calls[1].contains("previous-findings.json"));
 
+    // 第三次历史被改写（compare status=diverged）时必须回退全量评审。
+    let third = run_teamctl_ok_env(&repo, &["review", "pr", "66", "--tool", "opencode"], &envs);
+    assert!(third.contains("event=REQUEST_CHANGES"));
+    assert!(third.contains("githubEvent=REQUEST_CHANGES"));
+    let final_result: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo.join("docs/tasks/pr-66-review/review-result.json"))
+            .expect("read final result"),
+    )
+    .expect("parse final result");
+    assert_eq!(final_result["reviewScope"], "full");
+    assert_eq!(final_result["previousReviewedHead"], "bbbb2222");
+    assert_eq!(final_result["reviewedHead"], "cccc3333");
+
+    prompts = fs::read_to_string(&tool_log).expect("read tool log");
+    calls = prompts
+        .split("===CALL===\n")
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[2].contains("全量评审"));
+    assert!(!calls[2].contains("增量评审"));
+
     let gh_calls = fs::read_to_string(&gh_log).expect("read gh log");
     assert!(gh_calls.contains("/compare/aaaa1111...bbbb2222"));
+    assert!(gh_calls.contains("/compare/bbbb2222...cccc3333"));
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn self_review_rejection_retries_comment_when_account_probe_fails() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-self-retry-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    fs::create_dir_all(&repo).expect("create repo");
+    copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
+    run_git(&repo, &["init"]);
+    run_git(&repo, &["checkout", "-b", "main"]);
+
+    let fake_gh = temp_root.join("fake-gh.js");
+    let gh_log = temp_root.join("gh.log");
+    fs::write(
+        &fake_gh,
+        r#"const fs = require('fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_GH_LOG) {
+  fs.appendFileSync(process.env.FAKE_GH_LOG, args.join(' ') + '\n');
+}
+if (args[0] === 'pr' && args[1] === 'view') {
+  console.log(JSON.stringify({
+    number: 98,
+    title: 'Self PR',
+    body: '',
+    state: 'OPEN',
+    isDraft: false,
+    mergeable: 'MERGEABLE',
+    headRefName: 'feat/self',
+    baseRefName: 'main',
+    headRefOid: 'self456',
+    url: 'https://github.com/example/repo/pull/98',
+    files: [],
+    author: { login: 'self-user' }
+  }));
+} else if (args[0] === 'pr' && args[1] === 'diff') {
+  console.log('diff --git a/trade-app/src/main.rs b/trade-app/src/main.rs\n+let x = 1;');
+} else if (args[0] === 'api' && args[1] === 'user') {
+  console.error('error: not authenticated');
+  process.exit(1);
+} else if (args[0] === 'api' && args.includes('POST')) {
+  const inputIndex = args.indexOf('--input');
+  const payload = JSON.parse(fs.readFileSync(args[inputIndex + 1], 'utf8'));
+  if (payload.event !== 'COMMENT') {
+    console.error('gh: Unprocessable Entity (HTTP 422) {"errors":["Review Can not request changes on your own pull request"]}');
+    process.exit(1);
+  }
+  console.log(JSON.stringify({ id: 12, state: 'COMMENTED' }));
+} else if (args[0] === 'api') {
+  console.log(JSON.stringify({ id: 1 }));
+} else {
+  console.error('unexpected gh args: ' + args.join(' '));
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake gh");
+
+    let fake_tool = temp_root.join("fake-review-tool.js");
+    fs::write(
+        &fake_tool,
+        r#"const fs = require('fs');
+const path = require('path');
+const dir = path.join(process.cwd(), 'docs', 'tasks', 'pr-98-review');
+fs.mkdirSync(dir, { recursive: true });
+fs.writeFileSync(path.join(dir, 'review-findings.json'), JSON.stringify({
+  summary: '发现问题',
+  verdict: 'request_changes',
+  findings: [{
+    severity: 'P2',
+    file: 'trade-app/src/main.rs',
+    line: 12,
+    title: '小问题',
+    body: '建议修复。'
+  }]
+}, null, 2));
+"#,
+    )
+    .expect("write fake review tool");
+    fs::write(
+        repo.join("agent-team/config/tools/opencode.yaml"),
+        format!(
+            "name: opencode\nprogram: node\nargs:\n  - \"{}\"\n  - \"{{prompt}}\"\ntimeout_seconds: 60\n",
+            fake_tool.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .expect("write fake tool config");
+
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_log_arg = gh_log.to_string_lossy().into_owned();
+    let envs = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+        ("FAKE_GH_LOG", gh_log_arg.as_str()),
+    ];
+    let output = run_teamctl_ok_env(&repo, &["review", "pr", "98", "--tool", "opencode"], &envs);
+    assert!(output.contains("event=REQUEST_CHANGES"));
+    assert!(output.contains("githubEvent=COMMENT"));
+
+    let payload: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo.join("docs/tasks/pr-98-review/review-payload-comment.json"))
+            .expect("read fallback comment payload"),
+    )
+    .expect("parse fallback comment payload");
+    assert_eq!(payload["event"], "COMMENT");
+
+    let result: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo.join("docs/tasks/pr-98-review/review-result.json"))
+            .expect("read result"),
+    )
+    .expect("parse result");
+    assert_eq!(result["event"], "REQUEST_CHANGES");
+    assert_eq!(result["githubEvent"], "COMMENT");
+    assert!(result["githubError"].is_null());
+
+    let gh_calls = fs::read_to_string(&gh_log).expect("read gh log");
+    assert_eq!(
+        gh_calls
+            .lines()
+            .filter(|line| line.contains("api --method POST"))
+            .count(),
+        2
+    );
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn review_tool_failure_preserves_previous_findings_and_progress() {
+    let repo = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-preserve-{}", Uuid::new_v4()));
+    fs::create_dir_all(&repo).expect("create repo");
+    copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
+    run_git(&repo, &["init"]);
+    run_git(&repo, &["checkout", "-b", "main"]);
+
+    let artifact_dir = repo.join("docs/tasks/pr-70-review");
+    fs::create_dir_all(&artifact_dir).expect("create artifact dir");
+    let old_findings = r#"{"summary":"上一轮发现","verdict":"request_changes","findings":[{"severity":"P1","file":"trade-app/src/main.rs","line":1,"title":"历史问题","body":"仍未修复"}]}"#;
+    fs::write(artifact_dir.join("review-findings.json"), old_findings).expect("write old findings");
+    fs::write(
+        artifact_dir.join("review-progress.json"),
+        r#"{"lastReviewedHead":"aaaa1111","reviewedAt":"2026-12-24T00:00:00Z","scope":"full"}"#,
+    )
+    .expect("write progress");
+
+    let fake_gh = repo.join("fake-gh.js");
+    let gh_log = repo.join("gh.log");
+    fs::write(
+        &fake_gh,
+        r#"const fs = require('fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_GH_LOG) {
+  fs.appendFileSync(process.env.FAKE_GH_LOG, args.join(' ') + '\n');
+}
+if (args[0] === 'pr' && args[1] === 'view') {
+  console.log(JSON.stringify({
+    number: 70,
+    title: 'Failure PR',
+    body: '',
+    state: 'OPEN',
+    isDraft: false,
+    mergeable: 'MERGEABLE',
+    headRefName: 'feat/fail',
+    baseRefName: 'main',
+    headRefOid: 'bbbb2222',
+    url: 'https://github.com/example/repo/pull/70',
+    files: [],
+    author: { login: 'pr-author' }
+  }));
+} else if (args[0] === 'pr' && args[1] === 'diff') {
+  console.log('diff --git a/trade-app/src/main.rs b/trade-app/src/main.rs\n+full');
+} else if (args[0] === 'api' && args[1] === 'user') {
+  console.log('reviewer-user');
+} else if (args[0] === 'api' && args.some((arg) => arg.includes('/compare/'))) {
+  if (args.includes('--jq')) {
+    console.log('ahead');
+  } else {
+    console.log('diff --git a/trade-app/src/main.rs b/trade-app/src/main.rs\n+incremental');
+  }
+} else {
+  console.error('unexpected gh args: ' + args.join(' '));
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake gh");
+
+    let fake_tool = repo.join("fake-review-tool.js");
+    fs::write(&fake_tool, "process.exit(1);\n").expect("write failing tool");
+    fs::write(
+        repo.join("agent-team/config/tools/opencode.yaml"),
+        format!(
+            "name: opencode\nprogram: node\nargs:\n  - \"{}\"\n  - \"{{prompt}}\"\ntimeout_seconds: 60\n",
+            fake_tool.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .expect("write fake tool config");
+
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_log_arg = gh_log.to_string_lossy().into_owned();
+    let envs = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+        ("FAKE_GH_LOG", gh_log_arg.as_str()),
+    ];
+    let output = run_teamctl_env(&repo, &["review", "pr", "70", "--tool", "opencode"], &envs);
+    assert!(!output.status.success());
+
+    let findings = fs::read_to_string(artifact_dir.join("review-findings.json"))
+        .expect("findings should be restored");
+    assert!(findings.contains("上一轮发现"));
+    let progress: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(artifact_dir.join("review-progress.json")).expect("read progress"),
+    )
+    .expect("parse progress");
+    assert_eq!(progress["lastReviewedHead"], "aaaa1111");
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn pr_auto_refuses_merge_when_head_changes_after_review() {
+    let temp_root =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("teamctl-head-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    fs::create_dir_all(&repo).expect("create repo");
+    copy_dir(&repo_root().join("agent-team"), &repo.join("agent-team"));
+
+    let fake_gh = temp_root.join("fake-gh.js");
+    let gh_log = temp_root.join("gh.log");
+    let gh_counter = temp_root.join("gh-counter.txt");
+    fs::write(
+        &fake_gh,
+        r#"const fs = require('fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_GH_LOG) {
+  fs.appendFileSync(process.env.FAKE_GH_LOG, args.join(' ') + '\n');
+}
+if (args[0] === 'pr' && args[1] === 'view') {
+  const counterFile = process.env.FAKE_GH_COUNTER;
+  const count = (fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8').trim()) : 0) + 1;
+  fs.writeFileSync(counterFile, String(count));
+  const head = count >= 3 ? 'head222' : 'head111';
+  console.log(JSON.stringify({
+    number: 89,
+    title: 'Head Change PR',
+    body: '',
+    state: 'OPEN',
+    isDraft: false,
+    mergeable: 'MERGEABLE',
+    headRefName: 'feat/auto',
+    baseRefName: 'main',
+    headRefOid: head,
+    url: 'https://github.com/example/repo/pull/89',
+    files: []
+  }));
+} else if (args[0] === 'pr' && args[1] === 'diff') {
+  console.log('diff --git a/trade-app/src/fixed.txt b/trade-app/src/fixed.txt\n+ok');
+} else if (args[0] === 'pr' && args[1] === 'checks') {
+  console.log(JSON.stringify([{ name: 'test', state: 'SUCCESS', bucket: 'pass' }]));
+} else if (args[0] === 'pr' && args[1] === 'merge') {
+  console.log('Merged pull request #89');
+} else if (args[0] === 'api') {
+  console.log(JSON.stringify({ id: 1 }));
+} else {
+  console.error('unexpected gh args: ' + args.join(' '));
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake gh");
+
+    let fake_tool = temp_root.join("fake-tool.js");
+    fs::write(
+        &fake_tool,
+        r#"const fs = require('fs');
+const path = require('path');
+const prompt = process.argv[2] || '';
+if (prompt.includes('PR Review Session')) {
+  const dir = path.join(process.cwd(), 'docs', 'tasks', 'pr-89-review');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'review-findings.json'), JSON.stringify({
+    summary: '通过',
+    verdict: 'approve',
+    findings: []
+  }, null, 2));
+} else {
+  console.error('unexpected tool prompt');
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake tool");
+    fs::write(
+        repo.join("agent-team/config/tools/opencode.yaml"),
+        format!(
+            "name: opencode\nprogram: node\nargs:\n  - \"{}\"\n  - \"{{prompt}}\"\ntimeout_seconds: 60\n",
+            fake_tool.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .expect("write fake tool config");
+
+    run_git(&repo, &["init"]);
+    run_git(&repo, &["config", "user.email", "teamctl@example.com"]);
+    run_git(&repo, &["config", "user.name", "teamctl test"]);
+    run_git(&repo, &["checkout", "-b", "main"]);
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+    run_git(&repo, &["branch", "feat/auto"]);
+    let worktree = temp_root.join("wt-auto");
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    run_git(&repo, &["worktree", "add", &worktree_arg, "feat/auto"]);
+
+    let fake_gh_arg = fake_gh.to_string_lossy().into_owned();
+    let gh_log_arg = gh_log.to_string_lossy().into_owned();
+    let gh_counter_arg = gh_counter.to_string_lossy().into_owned();
+    let envs = [
+        ("TEAMCTL_GH_BIN", "node"),
+        ("TEAMCTL_GH_PREFIX_ARGS", fake_gh_arg.as_str()),
+        ("FAKE_GH_LOG", gh_log_arg.as_str()),
+        ("FAKE_GH_COUNTER", gh_counter_arg.as_str()),
+    ];
+    let output = run_teamctl_ok_env(
+        &repo,
+        &["pr", "auto", "--pr", "89", "--tool", "opencode"],
+        &envs,
+    );
+    assert!(output.contains("status=head_changed"));
+    assert!(output.contains("rounds=1"));
+
+    let gh_calls = fs::read_to_string(&gh_log).expect("read gh log");
+    assert!(!gh_calls.contains("pr merge"));
+    let result: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(repo.join("docs/tasks/pr-89-review/review-result.json"))
+            .expect("read result"),
+    )
+    .expect("parse result");
+    assert_eq!(result["reviewedHead"], "head111");
 
     let _ = fs::remove_dir_all(&temp_root);
 }

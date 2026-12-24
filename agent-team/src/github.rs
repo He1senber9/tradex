@@ -143,6 +143,13 @@ impl GhClient {
         Ok(login.trim().to_owned())
     }
 
+    /// 判断 `base` 是否为 `head` 的祖先（`head` 快进领先于 `base`）。
+    pub fn compare_is_ahead(&self, cwd: &Path, base: &str, head: &str) -> Result<bool> {
+        let endpoint = format!("repos/{{owner}}/{{repo}}/compare/{base}...{head}");
+        let status = self.run(cwd, &["api", &endpoint, "--jq", ".status"])?;
+        Ok(status.trim() == "ahead")
+    }
+
     /// 读取两个提交之间的增量 diff。
     pub fn compare_diff(&self, cwd: &Path, base: &str, head: &str) -> Result<String> {
         let endpoint = format!("repos/{{owner}}/{{repo}}/compare/{base}...{head}");

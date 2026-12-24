@@ -34,7 +34,7 @@ pub struct AutoPrOptions {
 pub struct AutoPrOutcome {
     /// PR 编号。
     pub pr_number: u64,
-    /// merged / waiting_checks / clean / skipped。
+    /// merged / waiting_checks / clean / skipped / head_changed。
     pub status: String,
     /// 结果说明。
     pub message: String,
@@ -125,6 +125,32 @@ pub fn run_auto_pr(
                     rounds: round,
                 });
             }
+            let reviewed_head = outcome
+                .reviewed_head
+                .clone()
+                .or_else(|| {
+                    meta.get("headRefOid")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_owned)
+                })
+                .context("缺少已评审的 PR head SHA")?;
+            let current_meta_raw = client.pr_view(repo_root, pr_number)?;
+            let current_meta: serde_json::Value =
+                serde_json::from_str(&current_meta_raw).context("解析合并前 PR 元数据失败")?;
+            let current_head = current_meta
+                .get("headRefOid")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            if current_head != reviewed_head {
+                return Ok(AutoPrOutcome {
+                    pr_number,
+                    status: "head_changed".to_owned(),
+                    message: format!(
+                        "评审后 PR head 已变化（已评审 `{reviewed_head}` -> 当前 `{current_head}`），等待下一轮重新评审"
+                    ),
+                    rounds: round,
+                });
+            }
             let checks = client.pr_checks(repo_root, pr_number)?;
             if !checks.is_ready() {
                 let status = if checks.failed > 0 {
@@ -152,15 +178,10 @@ pub fn run_auto_pr(
             if resolved > 0 {
                 eprintln!("[auto-pr] 已解决 {resolved} 个 Agent 评审线程");
             }
-            let merge_meta_raw = client.pr_view(repo_root, pr_number)?;
-            let merge_meta: serde_json::Value =
-                serde_json::from_str(&merge_meta_raw).context("解析合并前 PR 元数据失败")?;
             let merge_output = client.merge_pr(
                 repo_root,
                 pr_number,
-                merge_meta
-                    .get("headRefOid")
-                    .and_then(|value| value.as_str()),
+                Some(&reviewed_head),
                 &config.team.auto_merge.merge_method,
                 config.team.auto_merge.delete_branch,
             )?;
