@@ -150,10 +150,20 @@ pub struct TradeApp {
 impl TradeApp {
     /// 创建根视图及各功能面板子视图。
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_remote(window, cx, true)
+    }
+
+    /// 测试用离线构造：不读取本地会话/凭证文件，也不启动后台网络请求。
+    #[cfg(test)]
+    pub(crate) fn new_for_test(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with_remote(window, cx, false)
+    }
+
+    fn new_with_remote(window: &mut Window, cx: &mut Context<Self>, enable_remote: bool) -> Self {
         // 隐藏 macOS 原生红黄绿按钮，三端统一使用应用内自绘窗口按钮。
         #[cfg(target_os = "macos")]
         window.set_native_titlebar_visibility(false);
-        let saved_session = session_store::load();
+        let saved_session = enable_remote.then(session_store::load).flatten();
         let initial_base_url = saved_session
             .as_ref()
             .map_or(DEFAULT_BASE_URL, |session| session.base_url.as_str())
@@ -176,8 +186,16 @@ impl TradeApp {
             state.set_masked(true, window, cx);
             state
         });
-        let exchange_accounts = account_store::load();
-        let saved_proxy = proxy_store::load();
+        let exchange_accounts = if enable_remote {
+            account_store::load()
+        } else {
+            Vec::new()
+        };
+        let saved_proxy = if enable_remote {
+            proxy_store::load()
+        } else {
+            proxy_store::SavedProxySetting::default()
+        };
         let exchange_proxy_url =
             cx.new(|cx| InputState::new(window, cx).default_value(saved_proxy.proxy_url.as_str()));
         let exchange_proxy_enabled = saved_proxy.enabled;
@@ -188,7 +206,9 @@ impl TradeApp {
         let strategies = cx.new(|cx| StrategyPanel::new(window, cx));
         let strategy_templates = cx.new(|cx| StrategyTemplatePanel::new(window, cx));
         // 未登录时也用当前服务地址拉取公开行情与交易所网络延迟。
-        let public_gateway = public_market_gateway(&initial_base_url);
+        let public_gateway = enable_remote
+            .then(|| public_market_gateway(&initial_base_url))
+            .flatten();
         market.update(cx, |panel, cx| {
             panel.set_exchange_gateway(public_gateway.clone(), cx);
         });
@@ -245,10 +265,10 @@ impl TradeApp {
             session_generation: 0,
         };
         app.set_network_gateway(public_gateway.clone(), cx);
-        if let Some(gateway) = public_gateway {
+        if enable_remote && let Some(gateway) = public_gateway {
             app.refresh_egress_ip(gateway, cx);
         }
-        if let Some(saved_session) = saved_session {
+        if enable_remote && let Some(saved_session) = saved_session {
             app.restore_saved_session(saved_session, cx);
         }
         app
@@ -302,6 +322,12 @@ impl TradeApp {
         button.on_click(
             cx.listener(move |this, _: &ClickEvent, _: &mut Window, cx| {
                 this.market_tab = tab;
+                // 切换市场时清除各面板残留的悬停索引，避免返回旧市场后仍显示旧十字线与旧数据。
+                this.market.update(cx, |panel, cx| panel.clear_hover(cx));
+                this.futures_market
+                    .update(cx, |panel, cx| panel.clear_hover(cx));
+                this.us_stock_token_market
+                    .update(cx, |panel, cx| panel.clear_hover(cx));
                 cx.notify();
             }),
         )
