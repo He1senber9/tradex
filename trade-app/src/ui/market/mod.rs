@@ -2302,6 +2302,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "windows",
+        ignore = "gpui_platform_windows cannot open windows while headless (no graphics/text backend)"
+    )]
     fn headless_runtime_covers_height_feedback_resize_and_chart_states() {
         const SCENARIO_NAME: &str =
             "ui::market::tests::headless_runtime_covers_height_feedback_resize_and_chart_states";
