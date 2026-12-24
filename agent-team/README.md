@@ -94,13 +94,24 @@ Product Agent（**Nova**，ID: `product`）负责与用户多轮讨论并维护�
   1. 通过 `gh pr view/diff` 拉取 PR 元数据和 diff；
   2. 运行 Reviewer Agent，要求输出结构化 findings JSON；
   3. 提交 PR 行内评论（渲染失败时降级为评审正文），按严重级别提交
-     `REQUEST_CHANGES` / `APPROVE` / `COMMENT`；
+     `REQUEST_CHANGES` / `APPROVE` / `COMMENT`；如果 PR 由当前 `gh` 登录账号
+     创建，GitHub 不允许对自建 PR 提交 `REQUEST_CHANGES`/`APPROVE`，此时评审结论
+     仍记录在 `review-result.json` 的 `event` 中，实际提交事件自动降级为
+     `COMMENT`（`githubEvent`）；若无法探测当前账号但提交时收到自建 PR 拒绝错误，
+     也会自动以 `COMMENT` 重试；
   4. 对 `issue_routing.issue_severities` 中的严重问题（默认 `P0`/`P1`）创建跟踪
      Issue，按文件路径匹配 `areas` 路由给具名开发者 Agent，并指派其配置的
      GitHub 账号；Issue 中记录所在 PR 分支，要求直接在同一分支继续修复并推送，
      不创建新分支或新 worktree；
   5. 将 prompt、diff、findings、review payload、日志与结果保存在
-     `docs/tasks/pr-<number>-review/` 或指定 `--task` 的 `reviews/pr-<number>/`。
+     `docs/tasks/pr-<number>-review/` 或指定 `--task` 的 `reviews/pr-<number>/`；
+     同目录的 `review-progress.json` 记录 `lastReviewedHead`，后续评审先确认上一轮
+     head 是当前 head 的祖先（force-push/rebase 后自动回退全量），再只拉取上一轮
+     head 到当前 head 的增量 compare diff，并附上上一轮 findings 做复审，只报告仍
+     存在或新增的问题；上一轮 findings 缺失或评审工具失败时保留旧 findings 并回退
+     全量评审；
+  6. GitHub 评审提交失败不会中断流程：错误记录在 `review-result.json` 的
+     `githubError`，本地 findings 仍保留给 `teamctl pr auto` 继续修复。
 - `teamctl agents assign <issue> --agent <id|name>` 可人工改派 Issue。
 - `agents.yaml` 默认 GitHub 指派账号为仓库管理员，接入真实开发者或 Agent 账号后
   修改对应 `github_login` 即可。
@@ -125,9 +136,11 @@ teamctl pr auto --all --tool opencode --no-merge   # 只评审和修复，不合
    给具名开发者 Agent，在同一 worktree 中调用工具修复。
 4. 由 `teamctl` 统一执行 `git add/commit/push`（Agent 不直接提交或推送），然后
    自动进入下一轮评审。
-5. 评审无问题后检查 `gh pr checks`：有 pending/failed 时保持 PR 打开，等待下次
-   定期运行；全部通过后关闭 Agent 创建的评审线程，并执行
-   `gh pr merge --<method> --delete-branch --match-head-commit <sha>`。
+5. 评审无问题后重新读取 PR 最新 head，确认仍等于本次评审的 `reviewedHead`；
+   head 已变化则返回 `head_changed` 等待下一轮重新评审；一致时检查 `gh pr checks`：
+   有 pending/failed 时保持 PR 打开，等待下次定期运行；全部通过后关闭 Agent 创建的
+   评审线程，并执行 `gh pr merge --<method> --delete-branch --match-head-commit <sha>`
+   （`<sha>` 为已评审且仍为最新的 head）。
 6. 超过 `auto_merge.max_rounds`（默认 3）仍未修复则退出并提示人工处理。
 
 `team.yaml` 配置：
