@@ -9,6 +9,8 @@ mod chart;
 mod indicators;
 mod table;
 
+#[cfg(test)]
+use std::cell::RefCell;
 use std::{cell::Cell, rc::Rc, str::FromStr, sync::Arc, time::Duration};
 
 use gpui_kit::component::ActiveTheme as _;
@@ -30,12 +32,13 @@ use crate::gateway::MarketGateway;
 use crate::ui::PanelStatus;
 use crate::ui::table::{PaginationState, paginated_table, pagination_controls};
 use chart::{
-    CANDLE_SLOT_WIDTH, CandlePalette, CandlePlot, KLINE_RIGHT_GUTTER_RATIO, MACD_DEA_COLOR,
-    MACD_DIF_COLOR, RSI_COLOR, build_intraday_points, kline_axis_label, kline_plot_width,
-    kline_price, kline_tick_margin, paint_candles, paint_intraday, paint_intraday_volume,
-    paint_macd, paint_rsi, paint_volume,
+    CHART_CARD_BORDER, CHART_CARD_GAP, CHART_CARD_PADDING, CandlePalette, CandlePlot,
+    ChartDataState, ChartDerivedData, ChartHeaderModel, ChartMappingMode, DATA_ROW_HEIGHT,
+    HEADER_HEIGHT, HEADER_TOP_ROW_HEIGHT, HeaderField, HeaderTone, MACD_DEA_COLOR, MACD_DIF_COLOR,
+    MARKET_WORKSPACE_HEIGHT, RSI_COLOR, SECTION_TITLE_HEIGHT, STATUS_SLOT_HEIGHT, chart_data_state,
+    chart_layout, format_display_volume, kline_price, paint_candles, paint_intraday,
+    paint_intraday_volume, paint_macd, paint_rsi, paint_time_axis, paint_volume,
 };
-use indicators::{MacdSeries, RsiSeries};
 use table::MarketRows;
 
 const PAGE_SIZE: u32 = 10;
@@ -91,7 +94,7 @@ struct KlineState {
 }
 
 /// 图表顶部的视图标签：分时图或某个 K 线周期。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChartTab {
     Intraday,
     Kline(KlineInterval),
@@ -160,6 +163,15 @@ fn ticker_banner<'a>(
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct ChartLayoutProbe {
+    header_bounds: Option<Bounds<Pixels>>,
+    body_bounds: Option<Bounds<Pixels>>,
+    period_tabs: Vec<Bounds<Pixels>>,
+    data_rows: [Vec<Bounds<Pixels>>; 2],
+}
+
 /// 行情报价管理视图。
 pub struct MarketPanel {
     exchange: ExchangeMarket,
@@ -190,6 +202,11 @@ pub struct MarketPanel {
     chart_tab: ChartTab,
     /// 最新一帧画布布局，用于把鼠标位置映射为 K 线索引。
     chart_plot: Rc<Cell<CandlePlot>>,
+    /// 最近一次 prepaint 测得的图表卡片主体实际高度；尚未测量时为 `None`。
+    chart_body_height: Rc<Cell<Option<f32>>>,
+    /// 运行期测试用于核对 960px 窗口下头部控件与字段的完整可见性。
+    #[cfg(test)]
+    chart_layout_probe: Rc<RefCell<ChartLayoutProbe>>,
     /// 当前鼠标悬停的 K 线索引（相对当前周期序列）。
     hovered_kline: Option<usize>,
     /// 最近一次拉取到的盘口快照。
@@ -289,6 +306,9 @@ impl MarketPanel {
             klines: KLINE_INTERVALS.into_iter().map(KlineState::new).collect(),
             chart_tab: ChartTab::Intraday,
             chart_plot: Rc::new(Cell::new(CandlePlot::default())),
+            chart_body_height: Rc::new(Cell::new(None)),
+            #[cfg(test)]
+            chart_layout_probe: Rc::new(RefCell::new(ChartLayoutProbe::default())),
             hovered_kline: None,
             order_book: None,
             order_book_error: None,
@@ -353,6 +373,13 @@ impl MarketPanel {
         self.display_symbol = option.display;
         let gateway = self.exchange_gateway.clone();
         self.set_exchange_gateway(gateway, cx);
+    }
+
+    /// 清空悬停索引并刷新视图，供切换市场或面板隐藏时复位头部、数值与十字线。
+    pub(crate) fn clear_hover(&mut self, cx: &mut Context<Self>) {
+        if self.hovered_kline.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// 分时图显示期间持续触发重绘，驱动最新价光点的脉冲动画。
@@ -430,6 +457,15 @@ impl MarketPanel {
                                 Err(error) => state.error = Some(error.to_string()),
                             }
                         }
+                    }
+                    let active_len = panel
+                        .klines
+                        .iter()
+                        .find(|state| state.interval == panel.chart_tab.interval())
+                        .and_then(|state| state.series.as_ref())
+                        .map_or(0, |series| series.items.len());
+                    if panel.hovered_kline.is_some_and(|index| index >= active_len) {
+                        panel.hovered_kline = None;
                     }
                     cx.notify();
                     true
@@ -530,7 +566,7 @@ impl MarketPanel {
                     bar = bar.child(
                         div()
                             .text_xs()
-                            .text_color(cx.theme().danger_foreground)
+                            .text_color(cx.theme().danger)
                             .child(format!("刷新失败：{error}")),
                     );
                 }
@@ -539,7 +575,7 @@ impl MarketPanel {
                 bar = bar.child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().danger_foreground)
+                        .text_color(cx.theme().danger)
                         .child(error.to_owned()),
                 );
             }
@@ -556,9 +592,10 @@ impl MarketPanel {
         bar
     }
 
-    /// 渲染 `BTC-USDT` 的 K 线图（类似长桥行情：单张大图 + 周期切换）。
-    fn kline_chart(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 渲染行情 K 线图：四个视图共用同一套头部、固定布局与绘制规则。
+    fn kline_chart(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_interval = self.chart_tab.interval();
+        let is_intraday = matches!(self.chart_tab, ChartTab::Intraday);
         let state = self
             .klines
             .iter()
@@ -573,7 +610,9 @@ impl MarketPanel {
         ];
         for (index, tab) in tab_options.into_iter().enumerate() {
             let selected = tab == self.chart_tab;
-            let mut button = Button::new(("kline-tab", index)).small().label(tab.label());
+            let mut button = Button::new(("kline-tab", index))
+                .xsmall()
+                .label(tab.label());
             button = if selected {
                 button.primary()
             } else {
@@ -587,13 +626,20 @@ impl MarketPanel {
                 },
             )));
         }
+        #[cfg(test)]
+        let tabs = {
+            let probe = self.chart_layout_probe.clone();
+            tabs.on_children_prepainted(move |bounds, _, _| {
+                probe.borrow_mut().period_tabs = bounds.to_vec();
+            })
+        };
 
         let mut symbol_tabs = h_flex().gap_1().items_center();
         if self.symbol_options.len() > 1 {
             for (index, option) in self.symbol_options.iter().copied().enumerate() {
                 let active = self.market_symbol == option.symbol;
                 let mut button = Button::new(("market-symbol", index))
-                    .small()
+                    .xsmall()
                     .label(option.display);
                 button = if active {
                     button.primary()
@@ -607,553 +653,502 @@ impl MarketPanel {
                 )));
             }
         }
-        let mut header = v_flex().w_full().gap_1().child(
-            h_flex()
-                .w_full()
-                .gap_3()
-                .items_center()
+        let mut top_row = h_flex()
+            .w_full()
+            .h(px(HEADER_TOP_ROW_HEIGHT))
+            .flex_none()
+            .gap_2()
+            .items_center()
+            .justify_between()
+            .overflow_hidden();
+        if self.symbol_options.len() > 1 {
+            top_row = top_row.child(symbol_tabs).child(tabs);
+        } else {
+            top_row = top_row
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .text_sm()
                         .child(format!("{} · {}", self.venue_label, self.display_symbol)),
                 )
-                .child(symbol_tabs)
-                .child(tabs),
-        );
-        if let Some(series) = state.and_then(|state| state.series.as_ref()) {
-            if self.chart_tab == ChartTab::Intraday && !series.items.is_empty() {
-                let points = build_intraday_points(&series.items);
-                let selected_index = self
-                    .hovered_kline
-                    .filter(|index| *index < series.items.len())
-                    .unwrap_or(series.items.len() - 1);
-                let kline = &series.items[selected_index];
-                let point = points[selected_index];
-                let baseline = kline_price(series.items[0].open);
-                let pct = if baseline > 0.0 {
-                    (point.close - baseline) / baseline * 100.0
+                .child(tabs);
+        }
+
+        let series = state.and_then(|state| state.series.as_ref());
+        let state_error = state.and_then(|state| state.error.as_deref());
+        let data_state = chart_data_state(series, state_error);
+        let ready = series
+            .filter(|series| !series.items.is_empty())
+            .map(|series| {
+                let items = Rc::new(series.items.clone());
+                let derived = Rc::new(ChartDerivedData::from_items_for_view(&items, is_intraday));
+                (items, derived)
+            });
+        let header_model = ready.as_ref().and_then(|(items, derived)| {
+            ChartHeaderModel::from_items_with_points(
+                is_intraday,
+                active_interval,
+                items,
+                &derived.intraday,
+                self.hovered_kline,
+            )
+        });
+
+        let mut first_data_row = h_flex()
+            .w_full()
+            .h(px(DATA_ROW_HEIGHT))
+            .flex_none()
+            .gap_2()
+            .items_center()
+            .min_w_0()
+            .text_xs();
+        let mut second_data_row = h_flex()
+            .w_full()
+            .h(px(DATA_ROW_HEIGHT))
+            .flex_none()
+            .gap_2()
+            .items_center()
+            .min_w_0()
+            .text_xs();
+        if let Some(model) = &header_model {
+            first_data_row = first_data_row.child(
+                div()
+                    .flex_none()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(model.time_label.clone()),
+            );
+            for (index, field) in model.fields.iter().enumerate() {
+                let field = kline_stat_field(field, cx);
+                if index < 3 {
+                    first_data_row = first_data_row.child(field);
                 } else {
-                    0.0
-                };
-                let change_color = if pct >= 0.0 {
-                    cx.theme().chart_bullish
-                } else {
-                    cx.theme().chart_bearish
-                };
-                let row = h_flex()
-                    .w_full()
-                    .gap_3()
-                    .items_center()
-                    .text_xs()
-                    .child(
-                        div()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(kline.open_time.format("%m-%d %H:%M").to_string()),
-                    )
-                    .child(kline_stat("价", format!("{:.4}", point.close), cx))
-                    .child(kline_stat("均", format!("{:.4}", point.average), cx))
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(div().text_color(cx.theme().muted_foreground).child("涨跌"))
-                            .child(div().text_color(change_color).child(format!("{pct:+.2}%"))),
-                    )
-                    .child(kline_stat("量", compact_number(kline.volume), cx));
-                header = header.child(row);
-            } else {
-                let stats = if let Some(kline) =
-                    self.hovered_kline.and_then(|index| series.items.get(index))
-                {
-                    Some((
-                        Some(format!("{}", kline.open_time.format("%m-%d %H:%M"))),
-                        kline,
-                    ))
-                } else {
-                    series.items.last().map(|kline| (None, kline))
-                };
-                if let Some((time_label, kline)) = stats {
-                    let mut row = h_flex().w_full().gap_3().items_center().text_xs();
-                    if let Some(time_label) = time_label {
-                        row = row.child(
-                            div()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(time_label),
-                        );
-                    }
-                    row = row
-                        .child(kline_stat("开", kline.open.to_string(), cx))
-                        .child(kline_stat("高", kline.high.to_string(), cx))
-                        .child(kline_stat("低", kline.low.to_string(), cx))
-                        .child(kline_stat("收", kline.close.to_string(), cx))
-                        .child(kline_stat("量", compact_number(kline.volume), cx));
-                    header = header.child(row);
+                    second_data_row = second_data_row.child(field);
                 }
             }
         }
-
-        let body = match state.map(|state| (&state.series, &state.error)) {
-            Some((Some(series), _)) if !series.items.is_empty() => {
-                if self.chart_tab == ChartTab::Intraday {
-                    let points = Rc::new(build_intraday_points(&series.items));
-                    let baseline = series.items.first().map(|kline| kline_price(kline.open));
-                    let hover_index = self.hovered_kline.filter(|index| *index < points.len());
-                    let volume_label = compact_number(
-                        series.items[hover_index.unwrap_or(series.items.len() - 1)].volume,
-                    );
-                    let price_points = points.clone();
-                    let volume_points = points;
-                    let plot_slot = self.chart_plot.clone();
-                    let mut grid = cx.theme().muted_foreground;
-                    grid.a = 0.22;
-                    let mut crosshair = cx.theme().muted_foreground;
-                    crosshair.a = 0.45;
-                    let axis_color = cx.theme().muted_foreground;
-                    let border = cx.theme().border;
-                    let palette = CandlePalette {
-                        bullish: cx.theme().chart_bullish,
-                        bearish: cx.theme().chart_bearish,
-                        grid,
-                        crosshair,
-                        dif: rgb(MACD_DIF_COLOR).into(),
-                        dea: rgb(MACD_DEA_COLOR).into(),
-                        rsi: rgb(RSI_COLOR).into(),
-                    };
-
-                    // 分时图横轴按等宽时间轴展示 5 个时间标签，并与 K 线一样在
-                    // 右侧保留相同比例的留白。
-                    let label_count = series.items.len().min(5);
-                    let mut labels = h_flex()
-                        .w(relative(1.0 - KLINE_RIGHT_GUTTER_RATIO))
-                        .justify_between()
-                        .items_center();
-                    for slot in 0..label_count {
-                        let index = if label_count <= 1 {
-                            0
-                        } else {
-                            slot * (series.items.len() - 1) / (label_count - 1)
-                        };
-                        labels = labels.child(
-                            div().child(series.items[index].open_time.format("%H:%M").to_string()),
-                        );
-                    }
-                    let axis_row = h_flex()
-                        .w_full()
-                        .items_center()
-                        .text_xs()
-                        .text_color(axis_color)
-                        .child(labels)
-                        .child(
-                            div()
-                                .w(relative(KLINE_RIGHT_GUTTER_RATIO))
-                                .flex_none()
-                                .child(""),
-                        );
-
-                    v_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .gap_1()
-                        .on_mouse_move(cx.listener(|panel, event: &MouseMoveEvent, _window, cx| {
-                            let total = panel
-                                .klines
-                                .iter()
-                                .find(|state| state.interval == panel.chart_tab.interval())
-                                .and_then(|state| state.series.as_ref())
-                                .map_or(0, |series| series.items.len());
-                            let index = panel
-                                .chart_plot
-                                .get()
-                                .hover_index_even(event.position.x.as_f32(), total);
-                            if panel.hovered_kline != index {
-                                panel.hovered_kline = index;
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_exit(cx.listener(|panel, _: &MouseExitEvent, _window, cx| {
-                            if panel.hovered_kline.take().is_some() {
-                                cx.notify();
-                            }
-                        }))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_h_0()
-                                .w_full()
-                                .gap_0()
-                                .child(
-                                    div().flex_1().min_h_0().w_full().child(
-                                        canvas(
-                                            move |bounds, _, _| {
-                                                plot_slot.set(CandlePlot::from_bounds(&bounds));
-                                            },
-                                            move |bounds, (), window, cx| {
-                                                paint_intraday(
-                                                    &bounds,
-                                                    price_points.as_slice(),
-                                                    baseline,
-                                                    palette,
-                                                    hover_index,
-                                                    window,
-                                                    cx,
-                                                );
-                                            },
-                                        )
-                                        .size_full(),
-                                    ),
-                                )
-                                .child(axis_row),
-                        )
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .gap_0()
-                                .pt_2()
-                                .border_t_1()
-                                .border_color(border)
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .text_xs()
-                                        .text_color(axis_color)
-                                        .child("成交量")
-                                        .child(volume_label),
-                                )
-                                .child(
-                                    div().h(px(54.)).w_full().child(
-                                        canvas(
-                                            |_, _, _| (),
-                                            move |bounds, (), window, _| {
-                                                paint_intraday_volume(
-                                                    &bounds,
-                                                    volume_points.as_slice(),
-                                                    palette,
-                                                    hover_index,
-                                                    window,
-                                                );
-                                            },
-                                        )
-                                        .size_full(),
-                                    ),
-                                ),
-                        )
-                        .into_any_element()
-                } else {
-                    let interval = active_interval;
-                    let bullish = cx.theme().chart_bullish;
-                    let bearish = cx.theme().chart_bearish;
-                    let mut grid = cx.theme().muted_foreground;
-                    grid.a = 0.22;
-                    let mut crosshair = cx.theme().muted_foreground;
-                    crosshair.a = 0.45;
-                    let axis_color = cx.theme().muted_foreground;
-                    let border = cx.theme().border;
-                    let palette = CandlePalette {
-                        bullish,
-                        bearish,
-                        grid,
-                        crosshair,
-                        dif: rgb(MACD_DIF_COLOR).into(),
-                        dea: rgb(MACD_DEA_COLOR).into(),
-                        rsi: rgb(RSI_COLOR).into(),
-                    };
-                    let hover_index = self.hovered_kline;
-                    let plot_slot = self.chart_plot.clone();
-
-                    let macd = MacdSeries::from_klines(&series.items);
-                    let rsi = RsiSeries::from_klines(&series.items);
-                    let selected_index = hover_index
-                        .filter(|index| *index < series.items.len())
-                        .unwrap_or(series.items.len() - 1);
-                    let volume_text = series.items[selected_index].volume.to_string();
-                    let (dif_text, dea_text, hist_text, histogram) = if selected_index < macd.len()
-                    {
-                        (
-                            format!("{:.4}", macd.dif[selected_index]),
-                            format!("{:.4}", macd.dea[selected_index]),
-                            format!("{:.4}", macd.histogram[selected_index]),
-                            macd.histogram[selected_index],
-                        )
-                    } else {
-                        (
-                            "0.0000".to_owned(),
-                            "0.0000".to_owned(),
-                            "0.0000".to_owned(),
-                            0.0,
-                        )
-                    };
-                    let histogram_color = if histogram >= 0.0 { bullish } else { bearish };
-                    let rsi_text = if selected_index < rsi.len() {
-                        format!("{:.2}", rsi.values[selected_index])
-                    } else {
-                        "50.00".to_owned()
-                    };
-
-                    // 用窗口宽度估算 K 线卡片内的绘图宽度，仅用于决定时间轴要渲染
-                    // 多少个固定宽度单元格；画布内仍按真实 bounds 计算。
-                    let viewport_width = window.viewport_size().width.as_f32();
-                    let estimated_canvas_width = (viewport_width - 570.0).max(CANDLE_SLOT_WIDTH);
-                    let estimated_plot_width = kline_plot_width(estimated_canvas_width);
-                    let visible_hint = ((estimated_plot_width / CANDLE_SLOT_WIDTH).floor()
-                        as usize)
-                        .clamp(1, series.items.len());
-                    let render_cells = (visible_hint + 2).min(series.items.len());
-                    let start = series.items.len() - render_cells;
-                    let margin = kline_tick_margin(interval, visible_hint);
-
-                    // 时间轴与固定宽度蜡烛一一对应，靠右对齐并裁掉左侧超出部分。
-                    let mut axis_row = h_flex()
-                        .w_full()
-                        .justify_end()
-                        .overflow_hidden()
-                        .items_center()
-                        .text_xs()
-                        .text_color(axis_color);
-                    for (offset, kline) in series.items[start..].iter().enumerate() {
-                        let index = start + offset;
-                        let mut cell = div()
-                            .w(px(CANDLE_SLOT_WIDTH))
-                            .flex_none()
-                            .flex()
-                            .justify_center();
-                        if (series.items.len() - 1 - index) % margin == 0 {
-                            cell = cell.child(kline_axis_label(interval, kline.open_time));
-                        }
-                        axis_row = axis_row.child(cell);
-                    }
-                    // 与画布右侧留白保持一致，时间轴不贴着卡片右边缘。
-                    axis_row = axis_row.child(
-                        div()
-                            .w(relative(KLINE_RIGHT_GUTTER_RATIO))
-                            .flex_none()
-                            .child(""),
-                    );
-
-                    let chart_items = Rc::new(series.items.clone());
-                    let macd_series = Rc::new(macd);
-                    let rsi_series = Rc::new(rsi);
-                    let main_items = chart_items.clone();
-                    let volume_items = chart_items.clone();
-                    let macd_items = macd_series;
-                    let rsi_items = rsi_series;
-
-                    v_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .gap_1()
-                        .on_mouse_move(cx.listener(|panel, event: &MouseMoveEvent, _window, cx| {
-                            let total = panel
-                                .klines
-                                .iter()
-                                .find(|state| state.interval == panel.chart_tab.interval())
-                                .and_then(|state| state.series.as_ref())
-                                .map_or(0, |series| series.items.len());
-                            let index = panel
-                                .chart_plot
-                                .get()
-                                .hover_index(event.position.x.as_f32(), total);
-                            if panel.hovered_kline != index {
-                                panel.hovered_kline = index;
-                                cx.notify();
-                            }
-                        }))
-                        .on_mouse_exit(cx.listener(|panel, _: &MouseExitEvent, _window, cx| {
-                            if panel.hovered_kline.take().is_some() {
-                                cx.notify();
-                            }
-                        }))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_h_0()
-                                .w_full()
-                                .gap_0()
-                                .child(
-                                    div().flex_1().min_h_0().w_full().child(
-                                        canvas(
-                                            move |bounds, _, _| {
-                                                plot_slot.set(CandlePlot::from_bounds(&bounds));
-                                            },
-                                            move |bounds, (), window, cx| {
-                                                paint_candles(
-                                                    &bounds,
-                                                    main_items.as_slice(),
-                                                    interval,
-                                                    palette,
-                                                    hover_index,
-                                                    window,
-                                                    cx,
-                                                );
-                                            },
-                                        )
-                                        .size_full(),
-                                    ),
-                                )
-                                .child(axis_row),
-                        )
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .gap_0()
-                                .pt_2()
-                                .border_t_1()
-                                .border_color(border)
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .justify_between()
-                                        .text_xs()
-                                        .text_color(axis_color)
-                                        .child("成交量")
-                                        .child(volume_text),
-                                )
-                                .child(
-                                    div().h(px(54.)).w_full().child(
-                                        canvas(
-                                            |_, _, _| (),
-                                            move |bounds, (), window, _| {
-                                                paint_volume(
-                                                    &bounds,
-                                                    volume_items.as_slice(),
-                                                    interval,
-                                                    palette,
-                                                    hover_index,
-                                                    window,
-                                                );
-                                            },
-                                        )
-                                        .size_full(),
-                                    ),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .gap_0()
-                                .pt_2()
-                                .border_t_1()
-                                .border_color(border)
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap_2()
-                                        .text_xs()
-                                        .child(div().text_color(axis_color).child("MACD(12,26,9)"))
-                                        .child(
-                                            div()
-                                                .text_color(palette.dif)
-                                                .child(format!("DIF {dif_text}")),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(palette.dea)
-                                                .child(format!("DEA {dea_text}")),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(histogram_color)
-                                                .child(format!("MACD {hist_text}")),
-                                        ),
-                                )
-                                .child(
-                                    div().h(px(78.)).w_full().child(
-                                        canvas(
-                                            |_, _, _| (),
-                                            move |bounds, (), window, _| {
-                                                paint_macd(
-                                                    &bounds,
-                                                    macd_items.as_ref(),
-                                                    interval,
-                                                    palette,
-                                                    hover_index,
-                                                    window,
-                                                );
-                                            },
-                                        )
-                                        .size_full(),
-                                    ),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .gap_0()
-                                .pt_2()
-                                .border_t_1()
-                                .border_color(border)
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .items_center()
-                                        .gap_2()
-                                        .text_xs()
-                                        .child(div().text_color(axis_color).child("RSI(14)"))
-                                        .child(
-                                            div()
-                                                .text_color(palette.rsi)
-                                                .child(format!("RSI {rsi_text}")),
-                                        ),
-                                )
-                                .child(
-                                    div().h(px(78.)).w_full().child(
-                                        canvas(
-                                            |_, _, _| (),
-                                            move |bounds, (), window, _| {
-                                                paint_rsi(
-                                                    &bounds,
-                                                    rsi_items.as_ref(),
-                                                    interval,
-                                                    palette,
-                                                    hover_index,
-                                                    window,
-                                                );
-                                            },
-                                        )
-                                        .size_full(),
-                                    ),
-                                ),
-                        )
-                        .into_any_element()
-                }
-            }
-            Some((_, Some(error))) => placeholder_text(error.clone(), cx.theme().danger_foreground),
-            _ => placeholder_text("正在获取行情图...".to_owned(), cx.theme().muted_foreground),
+        #[cfg(test)]
+        let (first_data_row, second_data_row) = {
+            let first_probe = self.chart_layout_probe.clone();
+            let second_probe = self.chart_layout_probe.clone();
+            (
+                first_data_row.on_children_prepainted(move |bounds, _, _| {
+                    first_probe.borrow_mut().data_rows[0] = bounds.to_vec();
+                }),
+                second_data_row.on_children_prepainted(move |bounds, _, _| {
+                    second_probe.borrow_mut().data_rows[1] = bounds.to_vec();
+                }),
+            )
         };
+        let data_row = v_flex()
+            .w_full()
+            .h(px(DATA_ROW_HEIGHT * 2.0))
+            .flex_none()
+            .gap_0()
+            .overflow_hidden()
+            .child(first_data_row)
+            .child(second_data_row);
 
-        let mut card = v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .gap_2()
-            .p_3()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded_md()
-            .child(header)
-            .child(body);
-        if let Some(state) = state
-            && state.series.is_some()
-            && let Some(error) = &state.error
-        {
-            card = card.child(
+        let mut status_slot = div()
+            .w_full()
+            .h(px(STATUS_SLOT_HEIGHT))
+            .flex_none()
+            .overflow_hidden();
+        if let ChartDataState::ReadyWithStaleError(error) = data_state {
+            status_slot = status_slot.child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().danger_foreground)
+                    .text_color(cx.theme().danger)
                     .child(format!("刷新失败：{error}")),
             );
         }
-        card
+
+        let header = v_flex()
+            .w_full()
+            .h(px(HEADER_HEIGHT))
+            .flex_none()
+            .gap_1()
+            .overflow_hidden()
+            .child(top_row)
+            .child(data_row)
+            .child(status_slot);
+
+        let measured_body_height = self.chart_body_height.get();
+        let layout = measured_body_height.and_then(chart_layout);
+        let body: AnyElement = match (data_state, series, ready, layout) {
+            (
+                ChartDataState::Ready | ChartDataState::ReadyWithStaleError(_),
+                Some(_),
+                Some((items, derived)),
+                Some(layout),
+            ) => {
+                let hover_index = self.hovered_kline.filter(|index| *index < items.len());
+                let selected_index = hover_index.unwrap_or(items.len() - 1);
+                let volume_text = format_display_volume(items[selected_index].volume);
+                let indicator = derived.indicator_texts(selected_index);
+                let baseline = items.first().map(|kline| kline_price(kline.open));
+                let mapping_mode = if is_intraday {
+                    ChartMappingMode::Even
+                } else {
+                    ChartMappingMode::Slot
+                };
+                let plot_slot = self.chart_plot.clone();
+                let mut grid = cx.theme().muted_foreground;
+                grid.a = 0.22;
+                let mut crosshair = cx.theme().muted_foreground;
+                crosshair.a = 0.45;
+                let axis_color = cx.theme().muted_foreground;
+                let border = cx.theme().border;
+                let palette = CandlePalette {
+                    bullish: cx.theme().chart_bullish,
+                    bearish: cx.theme().chart_bearish,
+                    grid,
+                    crosshair,
+                    dif: rgb(MACD_DIF_COLOR).into(),
+                    dea: rgb(MACD_DEA_COLOR).into(),
+                    rsi: rgb(RSI_COLOR).into(),
+                };
+                let histogram_color = if indicator.histogram >= 0.0 {
+                    palette.bullish
+                } else {
+                    palette.bearish
+                };
+
+                let main_items = items.clone();
+                let main_points = derived.clone();
+                let main_canvas = canvas(
+                    move |bounds, _, _| {
+                        plot_slot.set(CandlePlot::from_bounds(&bounds));
+                    },
+                    move |bounds, (), window, cx| {
+                        if is_intraday {
+                            paint_intraday(
+                                &bounds,
+                                main_items.as_slice(),
+                                main_points.intraday.as_slice(),
+                                baseline,
+                                active_interval,
+                                palette,
+                                hover_index,
+                                window,
+                                cx,
+                            );
+                        } else {
+                            paint_candles(
+                                &bounds,
+                                main_items.as_slice(),
+                                active_interval,
+                                palette,
+                                hover_index,
+                                window,
+                                cx,
+                            );
+                        }
+                    },
+                )
+                .size_full();
+
+                let axis_items = items.clone();
+                let axis_canvas = canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        paint_time_axis(
+                            &bounds,
+                            axis_items.as_slice(),
+                            active_interval,
+                            mapping_mode,
+                            axis_color,
+                            window,
+                            cx,
+                        );
+                    },
+                )
+                .size_full();
+
+                let volume_items = items.clone();
+                let volume_points = derived.clone();
+                let volume_canvas = canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        if is_intraday {
+                            paint_intraday_volume(
+                                &bounds,
+                                volume_items.as_slice(),
+                                volume_points.intraday.as_slice(),
+                                active_interval,
+                                palette,
+                                hover_index,
+                                window,
+                            );
+                        } else {
+                            paint_volume(
+                                &bounds,
+                                volume_items.as_slice(),
+                                active_interval,
+                                palette,
+                                hover_index,
+                                window,
+                            );
+                        }
+                    },
+                )
+                .size_full();
+
+                let macd_items = items.clone();
+                let macd_derived = derived.clone();
+                let macd_canvas = canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        paint_macd(
+                            &bounds,
+                            macd_items.as_slice(),
+                            &macd_derived.macd,
+                            active_interval,
+                            mapping_mode,
+                            palette,
+                            hover_index,
+                            window,
+                        );
+                    },
+                )
+                .size_full();
+
+                let rsi_items = items.clone();
+                let rsi_derived = derived.clone();
+                let rsi_canvas = canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        paint_rsi(
+                            &bounds,
+                            rsi_items.as_slice(),
+                            &rsi_derived.rsi,
+                            active_interval,
+                            mapping_mode,
+                            palette,
+                            hover_index,
+                            window,
+                        );
+                    },
+                )
+                .size_full();
+
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .gap_0()
+                    .on_mouse_move(cx.listener(|panel, event: &MouseMoveEvent, _window, cx| {
+                        let intraday = panel.chart_tab == ChartTab::Intraday;
+                        let total = panel
+                            .klines
+                            .iter()
+                            .find(|state| state.interval == panel.chart_tab.interval())
+                            .and_then(|state| state.series.as_ref())
+                            .map_or(0, |series| series.items.len());
+                        let plot = panel.chart_plot.get();
+                        let index = if intraday {
+                            plot.hover_index_even(event.position.x.as_f32(), total)
+                        } else {
+                            plot.hover_index(event.position.x.as_f32(), total)
+                        };
+                        if panel.hovered_kline != index {
+                            panel.hovered_kline = index;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_exit(cx.listener(|panel, _: &MouseExitEvent, _window, cx| {
+                        if panel.hovered_kline.take().is_some() {
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        v_flex()
+                            .flex_auto()
+                            .h(px(layout.main_height + layout.time_axis_height))
+                            .min_h_0()
+                            .w_full()
+                            .gap_0()
+                            .overflow_hidden()
+                            .child(div().flex_1().min_h_0().w_full().child(main_canvas))
+                            .child(
+                                div()
+                                    .h(px(layout.time_axis_height))
+                                    .w_full()
+                                    .flex_none()
+                                    .overflow_hidden()
+                                    .child(axis_canvas),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .h(px(layout.volume_section_height))
+                            .flex_none()
+                            .gap_0()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(border)
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .h(px(SECTION_TITLE_HEIGHT))
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_xs()
+                                    .text_color(axis_color)
+                                    .child("成交量")
+                                    .child(volume_text),
+                            )
+                            .child(div().flex_1().min_h_0().w_full().child(volume_canvas)),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .h(px(layout.macd_section_height))
+                            .flex_none()
+                            .gap_0()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(border)
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .h(px(SECTION_TITLE_HEIGHT))
+                                    .flex_none()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(div().text_color(axis_color).child("MACD(12,26,9)"))
+                                    .child(
+                                        div()
+                                            .text_color(palette.dif)
+                                            .child(format!("DIF {}", indicator.dif)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(palette.dea)
+                                            .child(format!("DEA {}", indicator.dea)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(histogram_color)
+                                            .child(format!("MACD {}", indicator.macd)),
+                                    ),
+                            )
+                            .child(div().flex_1().min_h_0().w_full().child(macd_canvas)),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .h(px(layout.rsi_section_height))
+                            .flex_none()
+                            .gap_0()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(border)
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .h(px(SECTION_TITLE_HEIGHT))
+                                    .flex_none()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .child(div().text_color(axis_color).child("RSI(14)"))
+                                    .child(
+                                        div()
+                                            .text_color(palette.rsi)
+                                            .child(format!("RSI {}", indicator.rsi)),
+                                    ),
+                            )
+                            .child(div().flex_1().min_h_0().w_full().child(rsi_canvas)),
+                    )
+                    .into_any_element()
+            }
+            (ChartDataState::Ready | ChartDataState::ReadyWithStaleError(_), Some(_), _, None)
+                if measured_body_height.is_none() =>
+            {
+                placeholder_text(
+                    "正在计算图表布局...".to_owned(),
+                    cx.theme().muted_foreground,
+                )
+            }
+            (ChartDataState::Ready | ChartDataState::ReadyWithStaleError(_), Some(_), _, None) => {
+                placeholder_text("窗口高度不足，无法显示图表".to_owned(), cx.theme().danger)
+            }
+            (ChartDataState::Empty, ..) => {
+                placeholder_text("暂无行情数据".to_owned(), cx.theme().muted_foreground)
+            }
+            (ChartDataState::Failed(error), ..) => {
+                placeholder_text(error.to_owned(), cx.theme().danger)
+            }
+            (ChartDataState::Loading, ..) | (_, None, _, _) => {
+                placeholder_text("正在获取行情图...".to_owned(), cx.theme().muted_foreground)
+            }
+            (_, _, _, _) => {
+                placeholder_text("正在获取行情图...".to_owned(), cx.theme().muted_foreground)
+            }
+        };
+
+        let measured_body_height = self.chart_body_height.clone();
+        #[cfg(test)]
+        let measured_layout_probe = self.chart_layout_probe.clone();
+        let panel = cx.weak_entity();
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .gap(px(CHART_CARD_GAP))
+            .p(px(CHART_CARD_PADDING))
+            .border(px(CHART_CARD_BORDER))
+            .border_color(cx.theme().border)
+            .rounded_md()
+            .overflow_hidden()
+            .child(header)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(body),
+            )
+            .on_children_prepainted(move |bounds, _window, app| {
+                let Some(body_bounds) = bounds.last() else {
+                    return;
+                };
+                let height = body_bounds.size.height.as_f32();
+                if !height.is_finite() {
+                    return;
+                }
+                let height = height.max(0.0);
+                #[cfg(test)]
+                {
+                    let mut probe = measured_layout_probe.borrow_mut();
+                    probe.header_bounds = bounds.first().copied();
+                    probe.body_bounds = Some(*body_bounds);
+                }
+                if measured_body_height
+                    .get()
+                    .is_none_or(|previous| (height - previous).abs() > 0.5)
+                {
+                    measured_body_height.set(Some(height));
+                    let _ = panel.update(app, |_, cx| cx.notify());
+                }
+            })
     }
 
     /// 行情工作区：左侧 K 线大图，右侧盘口。
     fn market_workspace(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             .w_full()
-            .h(px(560.))
+            .h(px(MARKET_WORKSPACE_HEIGHT))
+            .min_h_0()
             .gap_3()
             .child(self.kline_chart(window, cx))
             .child(self.order_book_panel(cx))
@@ -1193,7 +1188,7 @@ impl MarketPanel {
 
         let Some(book) = &self.order_book else {
             let (message, color) = match &self.order_book_error {
-                Some(error) => (error.clone(), cx.theme().danger_foreground),
+                Some(error) => (error.clone(), cx.theme().danger),
                 None => ("正在获取盘口...".to_owned(), cx.theme().muted_foreground),
             };
             return card.child(placeholder_text(message, color));
@@ -1245,7 +1240,7 @@ impl MarketPanel {
             card = card.child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().danger_foreground)
+                    .text_color(cx.theme().danger)
                     .child(format!("刷新失败：{error}")),
             );
         }
@@ -1517,12 +1512,26 @@ fn order_book_row(
         )
 }
 
-fn kline_stat(label: &'static str, value: String, cx: &App) -> impl IntoElement {
+fn kline_stat_field(field: &HeaderField, cx: &App) -> impl IntoElement {
+    let value_color = match field.tone {
+        HeaderTone::Default => None,
+        HeaderTone::Bullish => Some(cx.theme().chart_bullish),
+        HeaderTone::Bearish => Some(cx.theme().chart_bearish),
+    };
+    let mut value = div().child(field.value.clone());
+    if let Some(color) = value_color {
+        value = value.text_color(color);
+    }
     h_flex()
         .gap_1()
         .items_center()
-        .child(div().text_color(cx.theme().muted_foreground).child(label))
-        .child(div().child(value))
+        .flex_none()
+        .child(
+            div()
+                .text_color(cx.theme().muted_foreground)
+                .child(field.label),
+        )
+        .child(value)
 }
 
 fn compact_number(value: Decimal) -> String {
@@ -1600,14 +1609,668 @@ impl Render for MarketPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{TickerBanner, ticker_banner};
-    use trade_contract::models::market::ExchangeTicker;
+    use std::cell::RefCell;
+    use std::process::Command;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use chrono::{DateTime, Utc};
+    use gpui_kit::{
+        AnyWindowHandle, AppContext as _, AsyncApp, Bounds, Entity, InputEvent as _, Modifiers,
+        MouseButton, MouseDownEvent, MouseUpEvent, QuitMode, WindowBounds, WindowOptions, point,
+        px, size,
+    };
+    use rust_decimal::Decimal;
+    use trade_contract::models::market::{ExchangeKlineSeries, ExchangeTicker};
+    use trade_domain::models::market::{ExchangeKline, KlineInterval};
+
+    use super::chart::{
+        HorizontalPaintKind, chart_body_height, chart_layout, chart_plot_width, paint_probe,
+    };
+    use super::{MARKET_WORKSPACE_HEIGHT, MarketPanel, TickerBanner, ticker_banner};
+    use crate::app::{MarketTab, Page, TradeApp};
+    use crate::gateway::HttpGateway;
+
+    const HEADLESS_RUNTIME_SCENARIO: &str = "TRADEX_HEADLESS_CHART_RUNTIME_SCENARIO";
 
     fn sample_ticker() -> ExchangeTicker {
         serde_json::from_str(
             r#"{"exchange":"binance","symbol":"BTC-USDT","price":"44310.99","change_percent":"-2.752","updated_at":"2026-12-18T08:00:00Z"}"#,
         )
         .expect("sample ticker is valid JSON")
+    }
+
+    fn sample_series(
+        interval: KlineInterval,
+        count: usize,
+        degenerate: bool,
+    ) -> ExchangeKlineSeries {
+        let step = match interval {
+            KlineInterval::OneMinute => 60,
+            KlineInterval::FiveMinutes => 300,
+            KlineInterval::OneHour => 3_600,
+            KlineInterval::OneDay => 86_400,
+        };
+        let items = (0..count)
+            .map(|index| {
+                let base = 44_000 + index as i64 * 3;
+                let open = Decimal::new(base, 2);
+                let close = Decimal::new(base + if index % 2 == 0 { 5 } else { -5 }, 2);
+                let high = if degenerate {
+                    open
+                } else {
+                    Decimal::new(base + 10, 2)
+                };
+                let low = if degenerate {
+                    open
+                } else {
+                    Decimal::new(base - 10, 2)
+                };
+                ExchangeKline {
+                    open_time: DateTime::from_timestamp(1_766_044_800 + index as i64 * step, 0)
+                        .expect("valid kline timestamp"),
+                    open,
+                    high,
+                    low,
+                    close,
+                    volume: if degenerate {
+                        Decimal::ZERO
+                    } else {
+                        Decimal::new(10_000 + index as i64, 2)
+                    },
+                }
+            })
+            .collect();
+        ExchangeKlineSeries {
+            exchange: "binance".to_owned(),
+            symbol: "BTC-USDT".to_owned(),
+            interval,
+            items,
+            updated_at: DateTime::<Utc>::from_timestamp(1_766_100_000, 0)
+                .expect("valid update timestamp"),
+        }
+    }
+
+    fn install_public_gateway(panel: &mut MarketPanel) {
+        let gateway = HttpGateway::new("http://127.0.0.1:3000".to_owned(), String::new())
+            .expect("valid public gateway");
+        panel.exchange_gateway = Some(Arc::new(gateway));
+    }
+
+    #[derive(Clone, Copy)]
+    enum PanelKind {
+        Spot,
+        Futures,
+        UsStockToken,
+    }
+
+    fn create_panel(
+        kind: PanelKind,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<MarketPanel>,
+    ) -> MarketPanel {
+        let mut panel = match kind {
+            PanelKind::Spot => MarketPanel::new(window, cx),
+            PanelKind::Futures => MarketPanel::new_binance_futures(window, cx),
+            PanelKind::UsStockToken => MarketPanel::new_okx_stock_token(window, cx),
+        };
+        install_public_gateway(&mut panel);
+        panel.ticker = Some(sample_ticker());
+        panel.klines[0].series = Some(sample_series(KlineInterval::OneMinute, 40, false));
+        panel
+    }
+
+    async fn open_panel_window(
+        cx: &mut AsyncApp,
+        kind: PanelKind,
+        width: f32,
+        height: f32,
+    ) -> Result<(AnyWindowHandle, Entity<MarketPanel>), String> {
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| create_panel(kind, window, cx)),
+            )
+        });
+        let (window, panel) = opening.await.map_err(|error| error.to_string())?;
+        Ok((window, panel))
+    }
+
+    async fn open_trade_app_window(
+        cx: &mut AsyncApp,
+        width: f32,
+        height: f32,
+    ) -> Result<(AnyWindowHandle, Entity<TradeApp>), String> {
+        let opening = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: point(px(0.), px(0.)),
+                        size: size(px(width), px(height)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| TradeApp::new_for_test(window, cx)),
+            )
+        });
+        let (window, app) = opening.await.map_err(|error| error.to_string())?;
+        Ok((window, app))
+    }
+
+    fn draw_window_frame(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
+        window
+            .update(cx, |_, window, app| {
+                window.refresh();
+                window.draw(app).clear(app);
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    async fn draw_frames(
+        window: AnyWindowHandle,
+        panel: &Entity<MarketPanel>,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
+        for _ in 0..3 {
+            draw_frame(window, panel, cx)?;
+        }
+        Ok(())
+    }
+
+    fn draw_frame(
+        window: AnyWindowHandle,
+        panel: &Entity<MarketPanel>,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
+        panel.update(cx, |_, cx| cx.notify());
+        draw_window_frame(window, cx)
+    }
+
+    fn click_at(
+        window: AnyWindowHandle,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
+        window
+            .update(cx, |_, window, app| {
+                window.dispatch_event(
+                    MouseDownEvent {
+                        position,
+                        modifiers: Modifiers::default(),
+                        button: MouseButton::Left,
+                        click_count: 1,
+                        first_mouse: false,
+                    }
+                    .to_platform_input(),
+                    app,
+                );
+                window.dispatch_event(
+                    MouseUpEvent {
+                        position,
+                        modifiers: Modifiers::default(),
+                        button: MouseButton::Left,
+                        click_count: 1,
+                    }
+                    .to_platform_input(),
+                    app,
+                );
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    async fn resize_and_draw(
+        window: AnyWindowHandle,
+        panel: &Entity<MarketPanel>,
+        width: f32,
+        height: f32,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
+        window
+            .update(cx, |_, window, app| {
+                window.resize(size(px(width), px(height)));
+                window.bounds_changed(app);
+            })
+            .map_err(|error| error.to_string())?;
+        draw_frames(window, panel, cx).await
+    }
+
+    fn chart_body(panel: &Entity<MarketPanel>, cx: &AsyncApp) -> Option<f32> {
+        panel.read_with(cx, |panel, _| panel.chart_body_height.get())
+    }
+
+    fn canvas_right_edge(panel: &Entity<MarketPanel>, cx: &AsyncApp, total: usize) -> f32 {
+        let plot = panel.read_with(cx, |panel, _| panel.chart_plot.get());
+        let mut low = 0.0_f32;
+        let mut high = 16_000.0_f32;
+        while high - low > 0.5 {
+            let mid = (low + high) / 2.0;
+            if plot.hover_index_even(mid, total).is_some() {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
+
+    fn expected_standard_body() -> f32 {
+        chart_body_height(MARKET_WORKSPACE_HEIGHT).expect("standard workspace body height")
+    }
+
+    fn require_chart_body(body: Option<f32>, context: &str) -> Result<f32, String> {
+        body.ok_or_else(|| format!("{context} did not produce a measured chart body height"))
+    }
+
+    fn require_inside(
+        container: Bounds<gpui_kit::Pixels>,
+        child: Bounds<gpui_kit::Pixels>,
+        label: &str,
+    ) -> Result<(), String> {
+        let left = container.origin.x.as_f32();
+        let right = left + container.size.width.as_f32();
+        let child_left = child.origin.x.as_f32();
+        let child_right = child_left + child.size.width.as_f32();
+        if child.size.width.as_f32() <= 0.0
+            || child.size.height.as_f32() <= 0.0
+            || child_left < left - 0.5
+            || child_right > right + 0.5
+        {
+            return Err(format!(
+                "{label} bounds {child_left:.1}..={child_right:.1} escaped chart header {left:.1}..={right:.1}"
+            ));
+        }
+        Ok(())
+    }
+
+    async fn verify_horizontal_paint_widths(
+        window: AnyWindowHandle,
+        panel: &Entity<MarketPanel>,
+        cx: &mut AsyncApp,
+        label: &str,
+    ) -> Result<(), String> {
+        paint_probe::reset();
+        draw_frame(window, panel, cx)?;
+        let paints = paint_probe::take();
+        let header_width = panel.read_with(cx, |panel, _| {
+            panel
+                .chart_layout_probe
+                .borrow()
+                .header_bounds
+                .map(|bounds| bounds.size.width.as_f32())
+        });
+        let header_width =
+            header_width.ok_or_else(|| format!("{label} did not expose measured header bounds"))?;
+        let expected_plot_width = chart_plot_width(header_width)
+            .ok_or_else(|| format!("{label} header width {header_width:.1}px was invalid"))?;
+        let grid_count = paints
+            .iter()
+            .filter(|(kind, _)| *kind == HorizontalPaintKind::Grid)
+            .count();
+        let rsi_count = paints
+            .iter()
+            .filter(|(kind, _)| *kind == HorizontalPaintKind::RsiReference)
+            .count();
+        if grid_count != 4 || rsi_count != 2 {
+            return Err(format!(
+                "{label} painted unexpected horizontal line counts: grid={grid_count}, rsi={rsi_count}"
+            ));
+        }
+        if let Some((_, width)) = paints
+            .iter()
+            .find(|(_, width)| (*width - expected_plot_width).abs() > 0.5)
+        {
+            return Err(format!(
+                "{label} painted horizontal line width {width:.1}px instead of plot width {expected_plot_width:.1}px"
+            ));
+        }
+        Ok(())
+    }
+
+    async fn run_full_app_min_width_check(cx: &mut AsyncApp) -> Result<(), String> {
+        let (window, app) = open_trade_app_window(cx, 960.0, 760.0).await?;
+        app.update(cx, |app, cx| {
+            app.page = Page::Market;
+            app.market_tab = MarketTab::Spot;
+            app.market.update(cx, |panel, cx| {
+                install_public_gateway(panel);
+                panel.ticker = Some(sample_ticker());
+                for state in &mut panel.klines {
+                    state.series = Some(sample_series(state.interval, 40, false));
+                    state.error = None;
+                }
+                panel.chart_tab = super::ChartTab::Intraday;
+                panel.hovered_kline = None;
+                cx.notify();
+            });
+            cx.notify();
+        });
+        for _ in 0..2 {
+            app.update(cx, |_, cx| cx.notify());
+            draw_window_frame(window, cx)?;
+        }
+
+        let market = app.read_with(cx, |app, _| app.market.clone());
+        let (header, period_tabs) = market.read_with(cx, |panel, _| {
+            let probe = panel.chart_layout_probe.borrow();
+            (probe.header_bounds, probe.period_tabs.clone())
+        });
+        let header = header.ok_or("trade app did not measure chart header bounds")?;
+        if period_tabs.len() != 4 {
+            return Err(format!(
+                "trade app rendered {} period buttons at 960px instead of 4",
+                period_tabs.len()
+            ));
+        }
+        let mut previous_right = f32::NEG_INFINITY;
+        for (index, bounds) in period_tabs.iter().copied().enumerate() {
+            require_inside(header, bounds, &format!("period button {index}"))?;
+            let left = bounds.origin.x.as_f32();
+            if left < previous_right - 0.5 {
+                return Err(format!(
+                    "period button {index} overlapped the previous button at 960px"
+                ));
+            }
+            previous_right = left + bounds.size.width.as_f32();
+        }
+
+        let expected_tabs = [
+            super::ChartTab::Intraday,
+            super::ChartTab::Kline(KlineInterval::OneMinute),
+            super::ChartTab::Kline(KlineInterval::FiveMinutes),
+            super::ChartTab::Kline(KlineInterval::OneHour),
+        ];
+        for (index, expected) in expected_tabs.into_iter().enumerate() {
+            let bounds = period_tabs[index];
+            let center = point(
+                px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0),
+                px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0),
+            );
+            click_at(window, center, cx)?;
+            draw_window_frame(window, cx)?;
+            let actual = market.read_with(cx, |panel, _| panel.chart_tab);
+            if actual != expected {
+                return Err(format!(
+                    "clicking period button {index} at 960px selected {actual:?} instead of {expected:?}"
+                ));
+            }
+        }
+
+        let (header, data_rows) = market.read_with(cx, |panel, _| {
+            let probe = panel.chart_layout_probe.borrow();
+            (probe.header_bounds, probe.data_rows.clone())
+        });
+        let header = header.ok_or("trade app did not expose hourly chart header bounds")?;
+        if data_rows[0].len() != 4 || data_rows[1].len() != 2 {
+            return Err(format!(
+                "hourly header at 960px rendered rows with {} and {} children instead of 4 and 2",
+                data_rows[0].len(),
+                data_rows[1].len()
+            ));
+        }
+        for (row_index, row) in data_rows.iter().enumerate() {
+            let mut previous_right = f32::NEG_INFINITY;
+            for (field_index, bounds) in row.iter().copied().enumerate() {
+                require_inside(
+                    header,
+                    bounds,
+                    &format!("hourly header row {row_index} field {field_index}"),
+                )?;
+                let left = bounds.origin.x.as_f32();
+                if left < previous_right - 0.5 {
+                    return Err(format!(
+                        "hourly header row {row_index} field {field_index} overlapped at 960px"
+                    ));
+                }
+                previous_right = left + bounds.size.width.as_f32();
+            }
+        }
+
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .map_err(|error| error.to_string())?;
+        eprintln!(
+            "headless 960px TradeApp check: chart_header_width={:.1}px period_buttons={} hourly_rows=4+2",
+            header.size.width.as_f32(),
+            period_tabs.len()
+        );
+        Ok(())
+    }
+
+    async fn run_headless_chart_matrix(cx: &mut AsyncApp) -> Result<(), String> {
+        let standard_body = expected_standard_body();
+
+        let (window, panel) = open_panel_window(cx, PanelKind::Futures, 1_600.0, 1_000.0).await?;
+        draw_frames(window, &panel, cx).await?;
+        let normal_body = require_chart_body(chart_body(&panel, cx), "standard panel")?;
+        if (normal_body - standard_body).abs() > 0.5 {
+            return Err(format!(
+                "standard chart body {normal_body:.1}px did not match expected {standard_body:.1}px"
+            ));
+        }
+        if chart_layout(normal_body).is_none() {
+            return Err(format!(
+                "standard chart body {normal_body:.1}px did not produce a valid layout"
+            ));
+        }
+
+        panel.update(cx, |panel, cx| {
+            panel.chart_tab = super::ChartTab::Intraday;
+            panel.hovered_kline = None;
+            cx.notify();
+        });
+        verify_horizontal_paint_widths(window, &panel, cx, "intraday").await?;
+        panel.update(cx, |panel, cx| {
+            panel.chart_tab = super::ChartTab::Kline(KlineInterval::OneMinute);
+            panel.hovered_kline = None;
+            cx.notify();
+        });
+        verify_horizontal_paint_widths(window, &panel, cx, "candlestick").await?;
+
+        resize_and_draw(window, &panel, 1_200.0, 360.0, cx).await?;
+        let compressed_body = require_chart_body(chart_body(&panel, cx), "compressed panel")?;
+        if compressed_body >= normal_body {
+            return Err(format!(
+                "compressed chart body {compressed_body:.1}px did not shrink below {normal_body:.1}px"
+            ));
+        }
+        if chart_layout(compressed_body).is_some() {
+            return Err(format!(
+                "compressed chart body {compressed_body:.1}px unexpectedly produced a full layout"
+            ));
+        }
+
+        resize_and_draw(window, &panel, 1_600.0, 1_000.0, cx).await?;
+        let restored_body = require_chart_body(chart_body(&panel, cx), "restored panel")?;
+        if (restored_body - normal_body).abs() > 0.5 {
+            return Err(format!(
+                "restored chart body {restored_body:.1}px did not recover to {normal_body:.1}px"
+            ));
+        }
+        if chart_layout(restored_body).is_none() {
+            return Err(format!(
+                "restored chart body {restored_body:.1}px did not recover a valid layout"
+            ));
+        }
+
+        // 单帧收紧到零主体高度时也必须立即回写测量值，不能永久保留旧布局。
+        window
+            .update(cx, |_, window, app| {
+                window.resize(size(px(1_200.0), px(100.0)));
+                window.bounds_changed(app);
+            })
+            .map_err(|error| error.to_string())?;
+        draw_frame(window, &panel, cx)?;
+        let zero_body =
+            require_chart_body(chart_body(&panel, cx), "single-frame zero-height panel")?;
+        if zero_body > 0.5 || chart_layout(zero_body).is_some() {
+            return Err(format!(
+                "single-frame zero-height panel kept stale body height {zero_body:.1}px"
+            ));
+        }
+        resize_and_draw(window, &panel, 1_600.0, 1_000.0, cx).await?;
+        let zero_restored =
+            require_chart_body(chart_body(&panel, cx), "restored from zero height")?;
+        if (zero_restored - normal_body).abs() > 0.5 {
+            return Err(format!(
+                "zero-height panel did not recover to {normal_body:.1}px (got {zero_restored:.1}px)"
+            ));
+        }
+
+        // 未测量状态首帧先渲染占位，不按标称高度绘制旧图表。
+        let (small_window, small_panel) =
+            open_panel_window(cx, PanelKind::Futures, 1_200.0, 360.0).await?;
+        small_panel.update(cx, |panel, _| {
+            panel.chart_body_height.set(None);
+            panel.chart_plot.set(Default::default());
+        });
+        if chart_body(&small_panel, cx).is_some() {
+            return Err("new panel unexpectedly started with a measured chart body".to_owned());
+        }
+        draw_frame(small_window, &small_panel, cx)?;
+        if !small_panel.read_with(cx, |panel, _| panel.chart_plot.get().is_unset()) {
+            return Err(
+                "unmeasured first frame rendered a chart canvas before measuring".to_owned(),
+            );
+        }
+        let initial_compressed_body =
+            require_chart_body(chart_body(&small_panel, cx), "short first frame")?;
+        if initial_compressed_body >= normal_body || chart_layout(initial_compressed_body).is_some()
+        {
+            return Err(format!(
+                "first frame in a short window measured {initial_compressed_body:.1}px instead of degrading"
+            ));
+        }
+        resize_and_draw(small_window, &small_panel, 1_600.0, 1_000.0, cx).await?;
+        let initial_restored_body =
+            require_chart_body(chart_body(&small_panel, cx), "short window restore")?;
+        if (initial_restored_body - normal_body).abs() > 0.5 {
+            return Err(format!(
+                "short window did not recover from {initial_compressed_body:.1}px to {normal_body:.1}px (got {initial_restored_body:.1}px)"
+            ));
+        }
+        small_window
+            .update(cx, |_, window, _| window.remove_window())
+            .map_err(|error| error.to_string())?;
+
+        resize_and_draw(window, &panel, 1_000.0, 1_000.0, cx).await?;
+        let narrow_right = canvas_right_edge(&panel, cx, 40);
+        resize_and_draw(window, &panel, 2_400.0, 1_000.0, cx).await?;
+        let wide_right = canvas_right_edge(&panel, cx, 40);
+        let wide_body = require_chart_body(chart_body(&panel, cx), "wide panel")?;
+        if wide_right <= narrow_right || (wide_body - normal_body).abs() > 0.5 {
+            return Err(format!(
+                "width resize did not grow canvas width while keeping body stable: narrow={narrow_right:.1}px wide={wide_right:.1}px body={:.1}px",
+                wide_body
+            ));
+        }
+
+        let states = [
+            ("loading", None, None, 0_usize),
+            (
+                "failed",
+                None,
+                Some("网络错误：mock provider unavailable".to_owned()),
+                0,
+            ),
+            (
+                "empty",
+                Some(sample_series(KlineInterval::OneMinute, 0, false)),
+                None,
+                0,
+            ),
+            (
+                "stale-ready",
+                Some(sample_series(KlineInterval::OneMinute, 40, false)),
+                Some("网络错误：refresh failed".to_owned()),
+                40,
+            ),
+            (
+                "single",
+                Some(sample_series(KlineInterval::OneMinute, 1, false)),
+                None,
+                1,
+            ),
+            (
+                "two",
+                Some(sample_series(KlineInterval::OneMinute, 2, false)),
+                None,
+                2,
+            ),
+            (
+                "degenerate",
+                Some(sample_series(KlineInterval::OneMinute, 2, true)),
+                None,
+                2,
+            ),
+        ];
+        let state_count = states.len();
+
+        for (label, series, error, expected_points) in states {
+            panel.update(cx, |panel, cx| {
+                let state = &mut panel.klines[0];
+                state.series = series;
+                state.error = error;
+                panel.chart_tab = super::ChartTab::Intraday;
+                panel.hovered_kline = None;
+                cx.notify();
+            });
+            draw_frames(window, &panel, cx).await?;
+            let body = require_chart_body(chart_body(&panel, cx), label)?;
+            if (body - standard_body).abs() > 0.5 || chart_layout(body).is_none() {
+                return Err(format!("{label} state changed chart body to {body:.1}px"));
+            }
+            if expected_points > 0 {
+                let hit = panel.read_with(cx, |panel, _| {
+                    panel
+                        .chart_plot
+                        .get()
+                        .hover_index_even(100.0, expected_points)
+                });
+                if hit.is_none() {
+                    return Err(format!(
+                        "{label} state did not render a canvas plot mapping"
+                    ));
+                }
+            }
+        }
+
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .map_err(|error| error.to_string())?;
+
+        for kind in [PanelKind::Spot, PanelKind::UsStockToken] {
+            let (window, panel) = open_panel_window(cx, kind, 1_600.0, 1_100.0).await?;
+            draw_frames(window, &panel, cx).await?;
+            let body = require_chart_body(chart_body(&panel, cx), "market panel")?;
+            if (body - standard_body).abs() > 0.5 {
+                return Err(format!(
+                    "market panel produced chart body {body:.1}px instead of {standard_body:.1}px"
+                ));
+            }
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .map_err(|error| error.to_string())?;
+        }
+
+        run_full_app_min_width_check(cx).await?;
+
+        eprintln!(
+            "headless runtime matrix: normal_body={normal_body:.1} compressed_body={compressed_body:.1} restored_body={restored_body:.1} zero_body={zero_body:.1} initial_compressed_body={initial_compressed_body:.1} initial_restored_body={initial_restored_body:.1} canvas_right_narrow={narrow_right:.1} canvas_right_wide={wide_right:.1} states={}",
+            state_count
+        );
+        Ok(())
     }
 
     #[test]
@@ -1635,6 +2298,53 @@ mod tests {
                 ticker: &ticker,
                 stale_error: Some("行情源暂时不可用，请稍后重试"),
             }
+        );
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "windows",
+        ignore = "gpui_platform_windows cannot open windows while headless (no graphics/text backend)"
+    )]
+    fn headless_runtime_covers_height_feedback_resize_and_chart_states() {
+        const SCENARIO_NAME: &str =
+            "ui::market::tests::headless_runtime_covers_height_feedback_resize_and_chart_states";
+
+        if std::env::var(HEADLESS_RUNTIME_SCENARIO).as_deref() == Ok(SCENARIO_NAME) {
+            let outcome = Rc::new(RefCell::new(None));
+            let outcome_for_app = outcome.clone();
+            gpui_kit::platform::headless()
+                .with_assets(gpui_kit::assets::Assets)
+                .with_quit_mode(QuitMode::Explicit)
+                .run(move |cx| {
+                    gpui_kit::init(cx);
+                    cx.spawn(async move |cx| {
+                        let result = run_headless_chart_matrix(cx).await;
+                        *outcome_for_app.borrow_mut() = Some(result);
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                });
+            let result = outcome
+                .borrow_mut()
+                .take()
+                .unwrap_or_else(|| Err("headless runtime scenario did not complete".to_owned()));
+            result.unwrap();
+            return;
+        }
+
+        let output = Command::new(std::env::current_exe().expect("current test executable"))
+            .args(["--exact", SCENARIO_NAME, "--nocapture"])
+            .env(HEADLESS_RUNTIME_SCENARIO, SCENARIO_NAME)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .expect("run headless GPUI runtime scenario");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "headless runtime scenario failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
 }
