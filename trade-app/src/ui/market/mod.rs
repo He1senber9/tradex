@@ -77,30 +77,8 @@ const ORDER_BOOK_VISIBLE_LEVELS: usize = 10;
 const ORDER_BOOK_WIDTH: f32 = 240.0;
 /// 右侧买入/卖出样式面板宽度。
 const TRADE_PANEL_WIDTH: f32 = 248.0;
-/// 应用最小窗口宽度。
-const APP_MIN_WINDOW_WIDTH: f32 = 960.0;
-/// 应用左侧导航栏宽度（与 `TradeApp` 侧栏 `w(px(200.))` 保持一致）。
-const APP_SIDEBAR_WIDTH: f32 = 200.0;
-/// 行情面板左右内边距总和（根布局 `p_4`，每侧 16px）。
-const MARKET_PANEL_HORIZONTAL_PADDING: f32 = 32.0;
-/// 行情工作区横向子项间距（`gap_3`，每处 12px）。
-const MARKET_WORKSPACE_GAP: f32 = 12.0;
-/// 最小窗口隐藏交易面板时 K 线卡片可获得的最小宽度。
-const KLINE_CARD_MIN_WIDTH: f32 = APP_MIN_WINDOW_WIDTH
-    - APP_SIDEBAR_WIDTH
-    - MARKET_PANEL_HORIZONTAL_PADDING
-    - ORDER_BOOK_WIDTH
-    - MARKET_WORKSPACE_GAP;
-/// 显示右侧交易面板所需的最小窗口宽度。
-///
-/// 计入侧栏、行情面板内边距、订单簿与交易面板固定宽度以及两处间距，
-/// 确保显示交易面板后 K 线卡片不会比最小窗口隐藏面板时更窄。
-const TRADE_PANEL_MIN_VIEWPORT_WIDTH: f32 = APP_SIDEBAR_WIDTH
-    + MARKET_PANEL_HORIZONTAL_PADDING
-    + KLINE_CARD_MIN_WIDTH
-    + ORDER_BOOK_WIDTH
-    + TRADE_PANEL_WIDTH
-    + MARKET_WORKSPACE_GAP * 2.0;
+/// 显示右侧交易面板的最小窗口宽度（已确认需求：>= 1100px 显示，< 1100px 隐藏）。
+const TRADE_PANEL_MIN_VIEWPORT_WIDTH: f32 = 1100.0;
 /// 底部仓位/委托列表每页条数。
 const BOTTOM_LIST_PAGE_SIZE: u32 = 20;
 
@@ -3695,7 +3673,6 @@ mod tests {
             (probe.header_bounds, probe.data_rows.clone())
         });
         let header = header.ok_or("trade app did not expose hourly chart header bounds")?;
-        let narrow_header_width = header.size.width.as_f32();
         if data_rows[0].len() != 4 || data_rows[1].len() != 2 {
             return Err(format!(
                 "hourly header at 960px rendered rows with {} and {} children instead of 4 and 2",
@@ -3957,12 +3934,12 @@ mod tests {
                 .map_err(|error| error.to_string())?;
         }
 
-        // 边界宽度：1100/1180 隐藏交易面板，图表不得窄于 960px 窄屏；
-        // 达到阈值后显示交易面板，图表仍保持至少与 960px 窄屏相同宽度。
+        // 边界宽度：< 1100px 隐藏交易面板；达到 1100px 阈值（含默认 1180px 窗口）
+        // 显示交易面板，且三栏布局不超出窗口。
         for (width, expect_trade_panel) in [
-            (1_100.0_f32, false),
-            (1_180.0_f32, false),
+            (1_099.0_f32, false),
             (TRADE_PANEL_MIN_VIEWPORT_WIDTH, true),
+            (1_180.0_f32, true),
         ] {
             let (width_window, width_app) = open_trade_app_window(cx, width, 900.0).await?;
             configure_ready_trade_app(&width_app, cx);
@@ -4004,12 +3981,17 @@ mod tests {
             }
             let header_bounds = header_bounds
                 .ok_or_else(|| format!("trade app did not expose chart header at {width:.0}px"))?;
-            let header_width = header_bounds.size.width.as_f32();
-            if header_width + 0.5 < narrow_header_width {
+            if header_bounds.size.width.as_f32() <= 0.0 {
                 return Err(format!(
-                    "chart header at {width:.0}px was {header_width:.1}px, narrower than 960px baseline {narrow_header_width:.1}px"
+                    "chart header at {width:.0}px had non-positive width"
                 ));
             }
+            require_bounds_inside_window(
+                header_bounds,
+                width,
+                900.0,
+                &format!("{width:.0}px chart header"),
+            )?;
             if children.is_empty() {
                 return Err(format!(
                     "trade app did not expose market panel children at {width:.0}px"
