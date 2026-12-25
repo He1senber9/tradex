@@ -33,3 +33,4 @@
 12. 自动合并只允许通过 `teamctl pr auto` 对普通任务 -> `dev` 的 PR 在评审无问题且 CI 检查全部通过后执行；`release/*`/`hotfix/*` -> `main` 与回合并 PR 只返回 `skipped` 并交由人工处理，不得绕过门禁。
 13. 需求文档 `brief.md` 必须由 Product Agent（Nova）与用户讨论确认，并通过 `teamctl requirement check <task-id>` 后才能从 `intake` 进入 `planned`。
 14. GitHub 分支迁移、默认分支切换、分支保护与必需 CI 检查按 `docs/branch-migration-checklist.md` 由管理员实际执行并留存验证；发布/热修按 `docs/release-checklist.md`、`docs/hotfix-checklist.md` 核对。
+15. PR 合并后必须关闭对应 Issue：PR 正文保留 `Closes #<issue>`；`.github/workflows/auto-close-issues.yml` 在 PR 合并后自动关闭 `closingIssuesReferences` 与正文引用该 PR 的开放 Issue，不得遗留已合 PR 的跟踪 Issue。
