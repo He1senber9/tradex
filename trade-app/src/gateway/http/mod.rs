@@ -7,6 +7,7 @@ mod auth;
 mod backtest;
 mod exchange_account;
 mod market;
+mod order;
 mod position;
 mod strategy;
 mod strategy_template;

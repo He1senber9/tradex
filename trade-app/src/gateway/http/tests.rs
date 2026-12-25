@@ -13,8 +13,8 @@ use trade_contract::models::{
 use trade_domain::models::market::{ExchangeMarket, KlineInterval};
 
 use crate::gateway::{
-    AuthGateway, BacktestGateway, GatewayError, HttpGateway, MarketGateway, PositionGateway,
-    StrategyGateway, StrategyTemplateGateway,
+    AuthGateway, BacktestGateway, GatewayError, HttpGateway, MarketGateway, OrderGateway,
+    PositionGateway, StrategyGateway, StrategyTemplateGateway,
 };
 
 /// 启动只响应一次的本地 HTTP 服务，返回服务地址和捕获到的完整请求文本。
@@ -230,6 +230,30 @@ fn market_and_position_requests_use_expected_paths_and_payloads() {
     let request = handle.join().expect("mock server finished");
     assert!(request.starts_with("POST /api/v1/positions HTTP/1.1"));
     assert!(request.contains(r#""avg_cost":"180.25""#));
+}
+
+#[test]
+fn list_orders_uses_expected_path() {
+    let body = r#"{"items":[{"id":"018f2f9e-4f8a-7b1c-9d2e-3a4b5c6d7e8f","user_id":"00000000-0000-0000-0000-000000000000","symbol":"BTC-USDT","side":"buy","quantity":2,"price":"44310.99","status":"pending","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}],"page":1,"page_size":20,"total":1}"#;
+    let (base_url, handle) = serve_once("200 OK", "application/json", body);
+
+    let page = gateway(base_url, "secret-token")
+        .list_orders(1, 20)
+        .expect("list orders succeeds");
+
+    assert_eq!(page.page, 1);
+    assert_eq!(page.page_size, 20);
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].symbol, "BTC-USDT");
+
+    let request = handle.join().expect("mock server finished");
+    assert!(request.starts_with("GET /api/v1/orders?page=1&page_size=20 HTTP/1.1"));
+    assert!(
+        request
+            .to_ascii_lowercase()
+            .contains("authorization: bearer secret-token")
+    );
 }
 
 #[test]

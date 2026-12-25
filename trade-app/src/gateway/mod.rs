@@ -10,8 +10,8 @@ mod traits;
 pub use error::GatewayError;
 pub use http::HttpGateway;
 pub use traits::{
-    AuthGateway, BacktestGateway, ExchangeAccountGateway, Gateway, MarketGateway, PositionGateway,
-    StrategyGateway, StrategyTemplateGateway,
+    AuthGateway, BacktestGateway, ExchangeAccountGateway, Gateway, MarketGateway, OrderGateway,
+    PositionGateway, StrategyGateway, StrategyTemplateGateway,
 };
 
 use std::sync::Arc;
