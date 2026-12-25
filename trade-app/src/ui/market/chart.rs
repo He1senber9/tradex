@@ -1086,26 +1086,23 @@ impl ChartHeaderModel {
 
 /// 图表主体数据状态分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ChartDataState<'a> {
+pub(super) enum ChartDataState {
     Loading,
-    Failed(&'a str),
+    /// 尚无成功数据时的失败状态；错误文案由页眉通知条统一展示。
+    Failed,
     Empty,
+    /// 已有可用序列，包含刷新失败但保留旧数据的情况。
     Ready,
-    /// 已有旧数据时刷新失败：保留图表并展示刷新失败提示。
-    ReadyWithStaleError(&'a str),
 }
 
-pub(super) fn chart_data_state<'a>(
+pub(super) fn chart_data_state(
     series: Option<&ExchangeKlineSeries>,
-    error: Option<&'a str>,
-) -> ChartDataState<'a> {
+    error: Option<&str>,
+) -> ChartDataState {
     match (series, error) {
-        (Some(series), Some(error)) if !series.items.is_empty() => {
-            ChartDataState::ReadyWithStaleError(error)
-        }
         (Some(series), _) if series.items.is_empty() => ChartDataState::Empty,
         (Some(_), _) => ChartDataState::Ready,
-        (None, Some(error)) => ChartDataState::Failed(error),
+        (None, Some(_)) => ChartDataState::Failed,
         (None, None) => ChartDataState::Loading,
     }
 }
@@ -2984,15 +2981,13 @@ mod tests {
         let empty = series(Vec::new());
         let ready = series(vec![kline("1", "1", "1", "1", "1")]);
         assert_eq!(chart_data_state(None, None), ChartDataState::Loading);
-        assert_eq!(
-            chart_data_state(None, Some("boom")),
-            ChartDataState::Failed("boom")
-        );
+        assert_eq!(chart_data_state(None, Some("boom")), ChartDataState::Failed);
         assert_eq!(chart_data_state(Some(&empty), None), ChartDataState::Empty);
         assert_eq!(chart_data_state(Some(&ready), None), ChartDataState::Ready);
+        // 刷新失败但已有旧数据时仍保持 Ready，错误由页眉通知条提示。
         assert_eq!(
             chart_data_state(Some(&ready), Some("stale")),
-            ChartDataState::ReadyWithStaleError("stale")
+            ChartDataState::Ready
         );
     }
 
