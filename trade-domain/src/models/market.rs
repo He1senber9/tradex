@@ -60,9 +60,15 @@ pub enum KlineInterval {
     /// 5 分钟 K 线。
     #[serde(rename = "5m")]
     FiveMinutes,
+    /// 15 分钟 K 线。
+    #[serde(rename = "15m")]
+    FifteenMinutes,
     /// 1 小时 K 线。
     #[serde(rename = "1h")]
     OneHour,
+    /// 4 小时 K 线。
+    #[serde(rename = "4h")]
+    FourHours,
     /// 1 日 K 线（主要用于回测）。
     #[serde(rename = "1d")]
     OneDay,
@@ -74,7 +80,9 @@ impl KlineInterval {
         match self {
             Self::OneMinute => "1m",
             Self::FiveMinutes => "5m",
+            Self::FifteenMinutes => "15m",
             Self::OneHour => "1h",
+            Self::FourHours => "4h",
             Self::OneDay => "1d",
         }
     }
@@ -84,7 +92,9 @@ impl KlineInterval {
         match self {
             Self::OneMinute => "1 分钟",
             Self::FiveMinutes => "5 分钟",
+            Self::FifteenMinutes => "15 分钟",
             Self::OneHour => "1 小时",
+            Self::FourHours => "4 小时",
             Self::OneDay => "1 日",
         }
     }
@@ -103,7 +113,10 @@ impl std::str::FromStr for KlineInterval {
         match raw.trim().to_ascii_lowercase().as_str() {
             "1m" => Ok(Self::OneMinute),
             "5m" => Ok(Self::FiveMinutes),
+            "15m" => Ok(Self::FifteenMinutes),
             "1h" => Ok(Self::OneHour),
+            "4h" => Ok(Self::FourHours),
+            "1d" => Ok(Self::OneDay),
             _ => Err(()),
         }
     }
@@ -124,4 +137,55 @@ pub struct ExchangeKline {
     pub close: Decimal,
     /// 成交量。
     pub volume: Decimal,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::str::FromStr;
+
+    use super::KlineInterval;
+
+    const ALL: [(KlineInterval, &str, &str); 6] = [
+        (KlineInterval::OneMinute, "1m", "1 分钟"),
+        (KlineInterval::FiveMinutes, "5m", "5 分钟"),
+        (KlineInterval::FifteenMinutes, "15m", "15 分钟"),
+        (KlineInterval::OneHour, "1h", "1 小时"),
+        (KlineInterval::FourHours, "4h", "4 小时"),
+        (KlineInterval::OneDay, "1d", "1 日"),
+    ];
+
+    #[test]
+    fn interval_strings_labels_and_parsing_cover_all_periods() {
+        for (interval, raw, label) in ALL {
+            assert_eq!(interval.as_str(), raw);
+            assert_eq!(interval.to_string(), raw);
+            assert_eq!(format!("{interval}"), raw);
+            assert_eq!(interval.label(), label);
+            assert_eq!(KlineInterval::from_str(raw), Ok(interval));
+            assert_eq!(
+                KlineInterval::from_str(&raw.to_ascii_uppercase()),
+                Ok(interval)
+            );
+            assert_eq!(KlineInterval::from_str(&format!(" {raw} ")), Ok(interval));
+        }
+    }
+
+    #[test]
+    fn interval_serde_round_trips_lowercase_codes() {
+        for (interval, raw, _) in ALL {
+            let serialized = serde_json::to_string(&interval).expect("serialize interval");
+            assert_eq!(serialized, format!("\"{raw}\""));
+            let parsed: KlineInterval =
+                serde_json::from_str(&serialized).expect("deserialize interval");
+            assert_eq!(parsed, interval);
+        }
+    }
+
+    #[test]
+    fn interval_rejects_unknown_or_legacy_values() {
+        for raw in ["", "  ", "3m", "30m", "2h", "1w", "day"] {
+            assert_eq!(KlineInterval::from_str(raw), Err(()));
+        }
+        assert!(serde_json::from_str::<KlineInterval>("\"2h\"").is_err());
+    }
 }
