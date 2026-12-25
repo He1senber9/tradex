@@ -46,7 +46,7 @@ use chart::{
     CHART_CARD_BORDER, CHART_CARD_GAP, CHART_CARD_PADDING, CandlePalette, CandlePlot,
     ChartDataState, ChartDerivedData, ChartHeaderModel, ChartMappingMode, DATA_ROW_HEIGHT,
     HEADER_HEIGHT, HEADER_TOP_ROW_HEIGHT, HeaderField, HeaderTone, MACD_DEA_COLOR, MACD_DIF_COLOR,
-    MARKET_WORKSPACE_HEIGHT, RSI_COLOR, SECTION_TITLE_HEIGHT, STATUS_SLOT_HEIGHT, chart_data_state,
+    RSI_COLOR, SECTION_TITLE_HEIGHT, STATUS_SLOT_HEIGHT, chart_data_state,
     chart_layout_with_indicators, format_display_volume, kline_price, paint_candles,
     paint_intraday, paint_intraday_volume, paint_macd, paint_rsi, paint_time_axis, paint_volume,
 };
@@ -75,14 +75,27 @@ const ORDER_BOOK_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const ORDER_BOOK_VISIBLE_LEVELS: usize = 10;
 /// 订单簿卡片宽度。
 const ORDER_BOOK_WIDTH: f32 = 240.0;
-/// 右侧买入/卖出样式面板宽度。
-const TRADE_PANEL_WIDTH: f32 = 248.0;
-/// 显示右侧交易面板的最小窗口宽度（已确认需求：>= 1100px 显示，< 1100px 隐藏）。
-const TRADE_PANEL_MIN_VIEWPORT_WIDTH: f32 = 1100.0;
-/// 窗口窄于此宽度时压缩 K 线头部交易对切换，避免三栏布局裁剪工具栏。
+/// 买入/卖出面板固定高度（横向紧凑条）。
+const TRADE_PANEL_HEIGHT: f32 = 96.0;
+/// 图表工作区最小高度，保证最小窗口下主图与成交量可用。
+const MARKET_CHART_MIN_HEIGHT: f32 = 360.0;
+/// 图表工作区约占窗口内容区高度的比例（约一半）。
+const MARKET_CHART_HEIGHT_RATIO: f32 = 0.5;
+/// 顶部/页面 chrome 估算（标题栏、页签、面板内边距、行情条、间距等）。
+const MARKET_CHART_CHROME_HEIGHT: f32 = 140.0;
+/// 窗口窄于此宽度时压缩 K 线头部交易对切换，避免布局裁剪工具栏。
 const COMPACT_TOOLBAR_MAX_VIEWPORT_WIDTH: f32 = 1200.0;
 /// 底部仓位/委托列表每页条数。
 const BOTTOM_LIST_PAGE_SIZE: u32 = 20;
+
+/// 按窗口视口高度计算图表工作区高度：约占内容区一半，并保证最小可用高度。
+pub(super) fn market_chart_height(viewport_height: f32) -> f32 {
+    if !viewport_height.is_finite() || viewport_height <= 0.0 {
+        return MARKET_CHART_MIN_HEIGHT;
+    }
+    ((viewport_height - MARKET_CHART_CHROME_HEIGHT) * MARKET_CHART_HEIGHT_RATIO)
+        .max(MARKET_CHART_MIN_HEIGHT)
+}
 
 /// 可切换的行情交易对。
 #[derive(Clone, Copy)]
@@ -289,10 +302,14 @@ struct ChartLayoutProbe {
     ticker_bar_children: Vec<Bounds<Pixels>>,
     root_children: Vec<Bounds<Pixels>>,
     indicator_button_bounds: Option<Bounds<Pixels>>,
+    workspace_bounds: Option<Bounds<Pixels>>,
     order_book_bounds: Option<Bounds<Pixels>>,
     trade_panel_bounds: Option<Bounds<Pixels>>,
     trade_side_buttons: [Option<Bounds<Pixels>>; 2],
     trade_type_tabs: Vec<Bounds<Pixels>>,
+    trade_percent_buttons: Vec<Bounds<Pixels>>,
+    trade_panel_row1_children: Vec<Bounds<Pixels>>,
+    trade_panel_row2_children: Vec<Bounds<Pixels>>,
     bottom_panel_bounds: Option<Bounds<Pixels>>,
 }
 
@@ -1617,19 +1634,23 @@ impl MarketPanel {
             })
     }
 
-    /// 行情工作区：左侧 K 线大图，中间订单簿，宽屏时右侧买入/卖出面板。
+    /// 行情工作区：左侧 K 线大图与右侧订单簿等高并排，占总内容区约一半高度。
     fn market_workspace(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let viewport_width = window.viewport_size().width.as_f32();
-        let mut row = h_flex()
+        let height = market_chart_height(window.viewport_size().height.as_f32());
+        let row = h_flex()
             .w_full()
-            .h(px(MARKET_WORKSPACE_HEIGHT))
+            .h(px(height))
             .min_h_0()
             .gap_3()
             .child(self.kline_chart(window, cx))
             .child(self.order_book_panel(cx));
-        if viewport_width >= TRADE_PANEL_MIN_VIEWPORT_WIDTH {
-            row = row.child(self.trade_panel(cx));
-        }
+        #[cfg(test)]
+        let row = {
+            let probe = self.chart_layout_probe.clone();
+            row.on_prepaint(move |bounds, _, _| {
+                probe.borrow_mut().workspace_bounds = Some(bounds);
+            })
+        };
         row
     }
 
@@ -1782,13 +1803,11 @@ impl MarketPanel {
         card
     }
 
-    /// 右侧 Hyperliquid 风格买入/卖出面板（仅界面展示，不提交任何委托）。
+    /// 图表下方横向紧凑买入/卖出面板（仅界面展示，不提交任何委托）。
     fn trade_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let foreground = cx.theme().foreground;
-        let bullish = cx.theme().chart_bullish;
-        let bearish = cx.theme().chart_bearish;
         let base_asset = self
             .display_symbol
             .split('/')
@@ -1800,11 +1819,6 @@ impl MarketPanel {
             self.market_symbol,
             base_asset,
         );
-        let side_color = if self.trade_side == TradeSide::Buy {
-            bullish
-        } else {
-            bearish
-        };
 
         let mut buy_button = Button::new("trade-side-buy").xsmall().label("买入/做多");
         buy_button = if self.trade_side == TradeSide::Buy {
@@ -1829,7 +1843,7 @@ impl MarketPanel {
                 cx.notify();
             }));
 
-        let mut order_type_tabs = h_flex().w_full().gap_1().items_center();
+        let mut order_type_tabs = h_flex().flex_none().gap_1().items_center();
         for (index, (kind, label)) in [
             (TradeOrderType::Market, "市价"),
             (TradeOrderType::Limit, "限价"),
@@ -1863,7 +1877,7 @@ impl MarketPanel {
                 .map_or_else(|| "--".to_owned(), |ticker| ticker.price.to_string())
         };
 
-        let mut percent_controls = h_flex().w_full().gap_1().items_center();
+        let mut percent_controls = h_flex().flex_none().gap_1().items_center();
         for (index, percent) in [0_u8, 25, 50, 75, 100].into_iter().enumerate() {
             let active = self.trade_percent == percent;
             let mut button = Button::new(("trade-percent", index))
@@ -1881,8 +1895,15 @@ impl MarketPanel {
                 },
             )));
         }
+        #[cfg(test)]
+        let percent_controls = {
+            let probe = self.chart_layout_probe.clone();
+            percent_controls.on_children_prepainted(move |bounds, _, _| {
+                probe.borrow_mut().trade_percent_buttons = bounds.to_vec();
+            })
+        };
 
-        let buy_slot = div().flex_1().child(buy_button);
+        let buy_slot = div().flex_none().child(buy_button);
         #[cfg(test)]
         let buy_slot = {
             let probe = self.chart_layout_probe.clone();
@@ -1890,7 +1911,7 @@ impl MarketPanel {
                 probe.borrow_mut().trade_side_buttons[0] = Some(bounds);
             })
         };
-        let sell_slot = div().flex_1().child(sell_button);
+        let sell_slot = div().flex_none().child(sell_button);
         #[cfg(test)]
         let sell_slot = {
             let probe = self.chart_layout_probe.clone();
@@ -1898,6 +1919,12 @@ impl MarketPanel {
                 probe.borrow_mut().trade_side_buttons[1] = Some(bounds);
             })
         };
+        let side_controls = h_flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .child(buy_slot)
+            .child(sell_slot);
         #[cfg(test)]
         let order_type_tabs = {
             let probe = self.chart_layout_probe.clone();
@@ -1906,10 +1933,47 @@ impl MarketPanel {
             })
         };
 
+        let price_box = h_flex()
+            .flex_none()
+            .w(px(96.))
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().input)
+            .overflow_hidden()
+            .child(div().flex_none().text_xs().text_color(muted).child("价格"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .child(price_text),
+            );
+
+        let quantity_box = h_flex()
+            .flex_none()
+            .w(px(72.))
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().input)
+            .overflow_hidden()
+            .child(div().flex_none().text_xs().text_color(muted).child("数量"))
+            .child(div().flex_1().min_w_0().truncate().text_xs().child("0.00"));
+
         let mut action_button =
             Button::new("trade-submit")
-                .small()
-                .w_full()
+                .xsmall()
+                .w(px(80.))
                 .label(match self.trade_side {
                     TradeSide::Buy => "买入/做多",
                     TradeSide::Sell => "卖出/做空",
@@ -1925,160 +1989,101 @@ impl MarketPanel {
                 cx.notify();
             }));
 
+        let row1 = h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .overflow_hidden()
+            .child(side_controls)
+            .child(order_type_tabs)
+            .child(price_box)
+            .child(quantity_box)
+            .child(percent_controls)
+            .child(div().flex_1().min_w_0())
+            .child(action_button);
+        #[cfg(test)]
+        let row1 = {
+            let probe = self.chart_layout_probe.clone();
+            row1.on_children_prepainted(move |bounds, _, _| {
+                probe.borrow_mut().trade_panel_row1_children = bounds.to_vec();
+            })
+        };
+
+        let row2 = h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .text_color(muted)
+            .overflow_hidden()
+            .child(trade_info_inline(
+                "可用",
+                "-- USDC".to_owned(),
+                muted,
+                foreground,
+            ))
+            .child(trade_info_inline(
+                "当前仓位",
+                current_position,
+                muted,
+                foreground,
+            ))
+            .child(trade_info_inline(
+                "订单价值",
+                "0.00 USDC".to_owned(),
+                muted,
+                foreground,
+            ))
+            .child(trade_info_inline(
+                "所需保证金",
+                "--".to_owned(),
+                muted,
+                foreground,
+            ))
+            .child(trade_info_inline(
+                "滑点",
+                "--".to_owned(),
+                muted,
+                foreground,
+            ))
+            .child(trade_info_inline(
+                "费用",
+                "0.00 USDC".to_owned(),
+                muted,
+                foreground,
+            ))
+            .child(trade_check_row("只减仓", border))
+            .child(trade_check_row("止盈/止损", border))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child("仅界面展示，不提交委托"),
+            );
+        #[cfg(test)]
+        let row2 = {
+            let probe = self.chart_layout_probe.clone();
+            row2.on_children_prepainted(move |bounds, _, _| {
+                probe.borrow_mut().trade_panel_row2_children = bounds.to_vec();
+            })
+        };
+
         let card = v_flex()
-            .w(px(TRADE_PANEL_WIDTH))
-            .h_full()
-            .p_2()
+            .w_full()
+            .flex_none()
+            .h(px(TRADE_PANEL_HEIGHT))
+            .justify_center()
+            .px_3()
+            .py(px(8.))
             .gap_2()
             .rounded_md()
             .border_1()
             .border_color(border)
             .bg(cx.theme().muted.opacity(0.45))
             .overflow_hidden()
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new("trade-mode-cross")
-                            .ghost()
-                            .xsmall()
-                            .label("全仓"),
-                    )
-                    .child(Button::new("trade-leverage").ghost().xsmall().label("10x"))
-                    .child(
-                        Button::new("trade-margin-mode")
-                            .ghost()
-                            .xsmall()
-                            .label("逐仓/统一"),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_1()
-                    .items_center()
-                    .child(buy_slot)
-                    .child(sell_slot),
-            )
-            .child(order_type_tabs)
-            .child(trade_info_row(
-                "可用",
-                "-- USDC".to_owned(),
-                muted,
-                foreground,
-            ))
-            .child(trade_info_row(
-                "当前仓位",
-                current_position,
-                muted,
-                foreground,
-            ))
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .child(div().text_color(muted).child("价格"))
-                            .child(div().text_color(muted).child(base_asset.to_owned())),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(border)
-                            .bg(cx.theme().input)
-                            .text_sm()
-                            .child(price_text),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .child(div().text_color(muted).child("数量"))
-                            .child(div().text_color(muted).child(base_asset.to_owned())),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(border)
-                            .bg(cx.theme().input)
-                            .text_sm()
-                            .child("0.00"),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .child(
-                        h_flex().w_full().h(px(4.)).rounded_full().bg(border).child(
-                            div()
-                                .h_full()
-                                .w(relative(f32::from(self.trade_percent) / 100.0))
-                                .rounded_full()
-                                .bg(side_color),
-                        ),
-                    )
-                    .child(percent_controls),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap_3()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(trade_check_row("只减仓", border))
-                    .child(trade_check_row("止盈/止损", border)),
-            )
-            .child(action_button)
-            .child(
-                div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("仅界面展示，不提交委托"),
-            )
-            .child(trade_info_row(
-                "订单价值",
-                "--".to_owned(),
-                muted,
-                foreground,
-            ))
-            .child(trade_info_row(
-                "所需保证金",
-                "--".to_owned(),
-                muted,
-                foreground,
-            ))
-            .child(trade_info_row("滑点", "--".to_owned(), muted, foreground))
-            .child(trade_info_row(
-                "费用",
-                "0.00 USDC".to_owned(),
-                muted,
-                foreground,
-            ));
+            .child(row1)
+            .child(row2);
         #[cfg(test)]
         let card = {
             let probe = self.chart_layout_probe.clone();
@@ -2613,20 +2618,17 @@ impl MarketPanel {
     }
 }
 
-fn trade_info_row(
+fn trade_info_inline(
     label: &'static str,
     value: String,
     muted: Hsla,
     foreground: Hsla,
 ) -> impl IntoElement {
     h_flex()
-        .w_full()
         .flex_none()
         .items_center()
-        .justify_between()
-        .gap_2()
-        .text_xs()
-        .child(div().text_color(muted).child(label))
+        .gap_1()
+        .child(div().flex_none().text_color(muted).child(label))
         .child(
             div()
                 .min_w_0()
@@ -2977,6 +2979,7 @@ impl Render for MarketPanel {
             root = root
                 .child(self.ticker_bar(cx))
                 .child(self.market_workspace(window, cx))
+                .child(self.trade_panel(cx))
                 .child(self.market_bottom_panel(cx));
         } else if self.show_quote_management {
             root = root.child(self.market_bottom_panel(cx));
@@ -3023,13 +3026,12 @@ mod tests {
         chart_layout_with_indicators, chart_plot_width, paint_probe,
     };
     use super::{
-        BottomTab, ChangeTone, MARKET_WORKSPACE_HEIGHT, MarketPanel, OrderBookLiveState,
-        TRADE_PANEL_MIN_VIEWPORT_WIDTH, TickerBanner, TickerBarStatus, TradeOrderType, TradeSide,
-        compact_number, compact_quantity, cumulative_depths, current_position_text, depth_ratio,
-        exchange_alert_message, fetch_all_pending_orders, fetch_all_positions,
-        format_change_percent, order_book_live_state, order_side_label, order_status_label,
-        position_direction, should_apply_listing_response, ticker_banner, ticker_bar_status,
-        visible_exchange_alert,
+        BottomTab, ChangeTone, MARKET_CHART_MIN_HEIGHT, MarketPanel, OrderBookLiveState,
+        TickerBanner, TickerBarStatus, TradeOrderType, TradeSide, compact_number, compact_quantity,
+        cumulative_depths, current_position_text, depth_ratio, exchange_alert_message,
+        fetch_all_pending_orders, fetch_all_positions, format_change_percent, market_chart_height,
+        order_book_live_state, order_side_label, order_status_label, position_direction,
+        should_apply_listing_response, ticker_banner, ticker_bar_status, visible_exchange_alert,
     };
     use crate::app::{MarketTab, Page, TradeApp};
     use crate::gateway::{HttpGateway, OrderGateway, PositionGateway};
@@ -3543,8 +3545,13 @@ mod tests {
         low
     }
 
+    fn expected_body_for_viewport(viewport_height: f32) -> f32 {
+        chart_body_height(market_chart_height(viewport_height))
+            .expect("viewport height produced invalid chart body height")
+    }
+
     fn expected_standard_body() -> f32 {
-        chart_body_height(MARKET_WORKSPACE_HEIGHT).expect("standard workspace body height")
+        expected_body_for_viewport(1000.0)
     }
 
     fn require_chart_body(body: Option<f32>, context: &str) -> Result<f32, String> {
@@ -3601,6 +3608,150 @@ mod tests {
         if indicator.origin.x.as_f32() < previous_right - 0.5 {
             return Err(format!(
                 "{label} indicator button overlapped the last period button"
+            ));
+        }
+        Ok(())
+    }
+
+    fn require_horizontal_row_inside(
+        row: &[Bounds<gpui_kit::Pixels>],
+        panel: Bounds<gpui_kit::Pixels>,
+        label: &str,
+    ) -> Result<(), String> {
+        let panel_left = panel.origin.x.as_f32();
+        let panel_top = panel.origin.y.as_f32();
+        let panel_right = panel_left + panel.size.width.as_f32();
+        let panel_bottom = panel_top + panel.size.height.as_f32();
+        let mut items: Vec<(f32, f32)> = row
+            .iter()
+            .copied()
+            .filter(|bounds| bounds.size.width.as_f32() > 0.0)
+            .map(|bounds| {
+                let left = bounds.origin.x.as_f32();
+                (left, left + bounds.size.width.as_f32())
+            })
+            .collect();
+        items.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut previous_right = f32::NEG_INFINITY;
+        for (index, (left, right)) in items.into_iter().enumerate() {
+            if left < panel_left - 0.5 || right > panel_right + 0.5 {
+                return Err(format!(
+                    "{label} child {index} bounds {left:.1}..={right:.1} escaped trade panel {panel_left:.1}..={panel_right:.1}"
+                ));
+            }
+            if left < previous_right - 0.5 {
+                return Err(format!(
+                    "{label} child {index} at {left:.1} overlapped previous control ending at {previous_right:.1}"
+                ));
+            }
+            previous_right = right;
+        }
+        for (index, bounds) in row.iter().copied().enumerate() {
+            let top = bounds.origin.y.as_f32();
+            let bottom = top + bounds.size.height.as_f32();
+            if bounds.size.width.as_f32() > 0.0
+                && (top < panel_top - 0.5 || bottom > panel_bottom + 0.5)
+            {
+                return Err(format!(
+                    "{label} child {index} bounds {top:.1}..={bottom:.1} escaped trade panel {panel_top:.1}..={panel_bottom:.1}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn require_trade_panel_controls(
+        panel: &Entity<MarketPanel>,
+        cx: &AsyncApp,
+        panel_bounds: Bounds<gpui_kit::Pixels>,
+        label: &str,
+    ) -> Result<(), String> {
+        let (row1, row2, type_tabs, side_buttons, percent_buttons) =
+            panel.read_with(cx, |panel, _| {
+                let probe = panel.chart_layout_probe.borrow();
+                (
+                    probe.trade_panel_row1_children.clone(),
+                    probe.trade_panel_row2_children.clone(),
+                    probe.trade_type_tabs.clone(),
+                    probe.trade_side_buttons,
+                    probe.trade_percent_buttons.clone(),
+                )
+            });
+        if row1.is_empty() || row2.is_empty() {
+            return Err(format!(
+                "{label} did not expose both trade panel rows (row1={}, row2={})",
+                row1.len(),
+                row2.len()
+            ));
+        }
+        require_horizontal_row_inside(&row1, panel_bounds, &format!("{label} row 1"))?;
+        require_horizontal_row_inside(&row2, panel_bounds, &format!("{label} row 2"))?;
+        if type_tabs.len() != 3 {
+            return Err(format!(
+                "{label} rendered {} order type tabs instead of 3",
+                type_tabs.len()
+            ));
+        }
+        if percent_buttons.len() != 5 {
+            return Err(format!(
+                "{label} rendered {} percent buttons instead of 5",
+                percent_buttons.len()
+            ));
+        }
+        if side_buttons[0].is_none() || side_buttons[1].is_none() {
+            return Err(format!("{label} did not expose both trade side buttons"));
+        }
+        let panel_left = panel_bounds.origin.x.as_f32();
+        let panel_right = panel_left + panel_bounds.size.width.as_f32();
+        for (index, bounds) in type_tabs
+            .iter()
+            .chain(percent_buttons.iter())
+            .copied()
+            .enumerate()
+        {
+            let left = bounds.origin.x.as_f32();
+            let right = left + bounds.size.width.as_f32();
+            if bounds.size.width.as_f32() <= 0.0
+                || bounds.size.height.as_f32() <= 0.0
+                || left < panel_left - 0.5
+                || right > panel_right + 0.5
+            {
+                return Err(format!(
+                    "{label} control {index} bounds {left:.1}..={right:.1} escaped trade panel {panel_left:.1}..={panel_right:.1}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn require_stacked_order(
+        workspace: Bounds<gpui_kit::Pixels>,
+        trade_panel: Bounds<gpui_kit::Pixels>,
+        bottom_panel: Bounds<gpui_kit::Pixels>,
+        label: &str,
+    ) -> Result<(), String> {
+        let workspace_bottom = workspace.origin.y.as_f32() + workspace.size.height.as_f32();
+        let trade_top = trade_panel.origin.y.as_f32();
+        let trade_bottom = trade_top + trade_panel.size.height.as_f32();
+        let bottom_top = bottom_panel.origin.y.as_f32();
+        if trade_top < workspace_bottom - 0.5 {
+            return Err(format!(
+                "{label} trade panel top {trade_top:.1} overlapped workspace bottom {workspace_bottom:.1}"
+            ));
+        }
+        if bottom_top < trade_bottom - 0.5 {
+            return Err(format!(
+                "{label} bottom panel top {bottom_top:.1} overlapped trade panel bottom {trade_bottom:.1}"
+            ));
+        }
+        let workspace_left = workspace.origin.x.as_f32();
+        let workspace_right = workspace_left + workspace.size.width.as_f32();
+        let trade_left = trade_panel.origin.x.as_f32();
+        let trade_right = trade_left + trade_panel.size.width.as_f32();
+        if (trade_left - workspace_left).abs() > 2.5 || (trade_right - workspace_right).abs() > 2.5
+        {
+            return Err(format!(
+                "{label} trade panel x span {trade_left:.1}..={trade_right:.1} did not match workspace {workspace_left:.1}..={workspace_right:.1}"
             ));
         }
         Ok(())
@@ -3758,28 +3909,60 @@ mod tests {
             }
             previous_right = left + bounds.size.width.as_f32();
         }
-        let (indicator_bounds, order_book_bounds, trade_panel_bounds, bottom_panel_bounds) = market
-            .read_with(cx, |panel, _| {
-                let probe = panel.chart_layout_probe.borrow();
-                (
-                    probe.indicator_button_bounds,
-                    probe.order_book_bounds,
-                    probe.trade_panel_bounds,
-                    probe.bottom_panel_bounds,
-                )
-            });
+        let (
+            indicator_bounds,
+            workspace_bounds,
+            order_book_bounds,
+            trade_panel_bounds,
+            bottom_panel_bounds,
+        ) = market.read_with(cx, |panel, _| {
+            let probe = panel.chart_layout_probe.borrow();
+            (
+                probe.indicator_button_bounds,
+                probe.workspace_bounds,
+                probe.order_book_bounds,
+                probe.trade_panel_bounds,
+                probe.bottom_panel_bounds,
+            )
+        });
         let indicator_bounds =
             indicator_bounds.ok_or("trade app did not expose indicator button bounds at 960px")?;
         require_inside(header, indicator_bounds, "indicator button")?;
+        let workspace_bounds =
+            workspace_bounds.ok_or("trade app did not expose chart workspace bounds at 960px")?;
+        require_bounds_inside_window(workspace_bounds, 960.0, 760.0, "narrow workspace")?;
         let order_book_bounds =
             order_book_bounds.ok_or("trade app did not expose order book bounds at 960px")?;
         require_bounds_inside_window(order_book_bounds, 960.0, 760.0, "narrow order book")?;
-        if trade_panel_bounds.is_some() {
-            return Err("trade panel should stay hidden at 960px viewport width".to_owned());
+        if (order_book_bounds.size.height.as_f32() - workspace_bounds.size.height.as_f32()).abs()
+            > 2.5
+        {
+            return Err(format!(
+                "order book height {:.1}px did not match workspace height {:.1}px at 960px",
+                order_book_bounds.size.height.as_f32(),
+                workspace_bounds.size.height.as_f32()
+            ));
         }
+        let expected_narrow_workspace = market_chart_height(760.0);
+        if (workspace_bounds.size.height.as_f32() - expected_narrow_workspace).abs() > 0.5 {
+            return Err(format!(
+                "workspace height {:.1}px did not match expected {expected_narrow_workspace:.1}px at 960x760",
+                workspace_bounds.size.height.as_f32()
+            ));
+        }
+        let trade_panel_bounds =
+            trade_panel_bounds.ok_or("trade app did not render trade panel at 960px")?;
+        require_bounds_inside_window(trade_panel_bounds, 960.0, 760.0, "narrow trade panel")?;
+        require_trade_panel_controls(&market, cx, trade_panel_bounds, "960px trade panel")?;
         let bottom_panel_bounds =
             bottom_panel_bounds.ok_or("trade app did not expose bottom panel bounds at 960px")?;
         require_bounds_inside_window(bottom_panel_bounds, 960.0, 760.0, "narrow bottom panel")?;
+        require_stacked_order(
+            workspace_bounds,
+            trade_panel_bounds,
+            bottom_panel_bounds,
+            "960x760 ready layout",
+        )?;
 
         let expected_tabs = [
             super::ChartTab::Intraday,
@@ -3933,6 +4116,12 @@ mod tests {
                 "exchange alert at 960x760 pushed chart body to {app_body_height:.1}px and triggered insufficient-height placeholder"
             ));
         }
+        let expected_alert_body = expected_body_for_viewport(760.0);
+        if (app_body_height - expected_alert_body).abs() > 0.5 {
+            return Err(format!(
+                "exchange alert at 960x760 measured chart body {app_body_height:.1}px instead of {expected_alert_body:.1}px"
+            ));
+        }
         let body_bounds =
             body_bounds.ok_or("trade app did not expose chart body bounds at 960x760")?;
         let body_top = body_bounds.origin.y.as_f32();
@@ -3942,9 +4131,13 @@ mod tests {
                 "trade app chart body {body_top:.1}..={body_bottom:.1} overflowed 960x760 with alert banner"
             ));
         }
-        if root_children.is_empty() {
-            return Err("trade app did not expose market panel child bounds at 960x760".to_owned());
+        if root_children.len() != 5 {
+            return Err(format!(
+                "trade app at 960x760 with alert banner rendered {} root children instead of 5",
+                root_children.len()
+            ));
         }
+        let mut previous_bottom = f32::NEG_INFINITY;
         for (index, bounds) in root_children.iter().enumerate() {
             let left = bounds.origin.x.as_f32();
             let top = bounds.origin.y.as_f32();
@@ -3955,6 +4148,12 @@ mod tests {
                     "trade app market child {index} bounds {left:.1}..={right:.1} x {top:.1}..={bottom:.1} overflowed 960x760 with alert banner"
                 ));
             }
+            if top < previous_bottom - 0.5 {
+                return Err(format!(
+                    "trade app market child {index} top {top:.1} overlapped previous child bottom {previous_bottom:.1}"
+                ));
+            }
+            previous_bottom = bottom;
         }
 
         // 底部多标签切换：仓位 / 当前委托 / 行情报价在 960×760 下均不溢出。
@@ -4107,13 +4306,9 @@ mod tests {
                 .map_err(|error| error.to_string())?;
         }
 
-        // 边界宽度：< 1100px 隐藏交易面板；达到 1100px 阈值（含默认 1180px 窗口）
-        // 显示交易面板，且三栏布局不超出窗口。
-        for (width, expect_trade_panel) in [
-            (1_099.0_f32, false),
-            (TRADE_PANEL_MIN_VIEWPORT_WIDTH, true),
-            (1_180.0_f32, true),
-        ] {
+        // 边界宽度：交易面板已移至图表下方，1099/1100/1180 宽度下均保持可见，
+        // 横向紧凑条与工具栏均不得溢出。
+        for width in [1_099.0_f32, 1_100.0_f32, 1_180.0_f32] {
             let (width_window, width_app) = open_trade_app_window(cx, width, 900.0).await?;
             configure_ready_trade_app(&width_app, cx);
             for _ in 0..3 {
@@ -4121,39 +4316,46 @@ mod tests {
                 draw_window_frame(width_window, cx)?;
             }
             let width_market = width_app.read_with(cx, |app, _| app.market.clone());
-            let (trade_bounds, header_bounds, period_tabs, indicator_bounds, children) =
-                width_market.read_with(cx, |panel, _| {
-                    let probe = panel.chart_layout_probe.borrow();
-                    (
-                        probe.trade_panel_bounds,
-                        probe.header_bounds,
-                        probe.period_tabs.clone(),
-                        probe.indicator_button_bounds,
-                        probe.root_children.clone(),
-                    )
-                });
-            if trade_bounds.is_some() != expect_trade_panel {
+            let (
+                trade_bounds,
+                workspace_bounds,
+                header_bounds,
+                period_tabs,
+                indicator_bounds,
+                children,
+            ) = width_market.read_with(cx, |panel, _| {
+                let probe = panel.chart_layout_probe.borrow();
+                (
+                    probe.trade_panel_bounds,
+                    probe.workspace_bounds,
+                    probe.header_bounds,
+                    probe.period_tabs.clone(),
+                    probe.indicator_button_bounds,
+                    probe.root_children.clone(),
+                )
+            });
+            let trade_bounds = trade_bounds
+                .ok_or_else(|| format!("trade panel should stay visible at {width:.0}px"))?;
+            require_bounds_inside_window(
+                trade_bounds,
+                width,
+                900.0,
+                &format!("{width:.0}px trade panel"),
+            )?;
+            require_trade_panel_controls(
+                &width_market,
+                cx,
+                trade_bounds,
+                &format!("{width:.0}px trade panel"),
+            )?;
+            let workspace_bounds = workspace_bounds
+                .ok_or_else(|| format!("trade app did not expose workspace at {width:.0}px"))?;
+            let expected_workspace = market_chart_height(900.0);
+            if (workspace_bounds.size.height.as_f32() - expected_workspace).abs() > 0.5 {
                 return Err(format!(
-                    "trade panel visibility at {width:.0}px was {}, expected {}",
-                    if trade_bounds.is_some() {
-                        "visible"
-                    } else {
-                        "hidden"
-                    },
-                    if expect_trade_panel {
-                        "visible"
-                    } else {
-                        "hidden"
-                    }
+                    "workspace height {:.1}px at {width:.0}px did not match expected {expected_workspace:.1}px",
+                    workspace_bounds.size.height.as_f32()
                 ));
-            }
-            if let Some(trade_bounds) = trade_bounds {
-                require_bounds_inside_window(
-                    trade_bounds,
-                    width,
-                    900.0,
-                    &format!("{width:.0}px trade panel"),
-                )?;
             }
             let header_bounds = header_bounds
                 .ok_or_else(|| format!("trade app did not expose chart header at {width:.0}px"))?;
@@ -4192,7 +4394,7 @@ mod tests {
                 .map_err(|error| error.to_string())?;
         }
 
-        // 宽屏 1400×900：右侧交易面板、订单簿与底部面板同时可见且不溢出。
+        // 宽屏 1400×900：图表工作区、图表下方交易面板、订单簿与底部面板均可见且不溢出。
         let (wide_window, wide_app) = open_trade_app_window(cx, 1_400.0, 900.0).await?;
         configure_ready_trade_app(&wide_app, cx);
         for _ in 0..3 {
@@ -4200,25 +4402,52 @@ mod tests {
             draw_window_frame(wide_window, cx)?;
         }
         let wide_market = wide_app.read_with(cx, |app, _| app.market.clone());
-        let (trade_bounds, order_book_bounds, bottom_bounds, children) =
+        let (trade_bounds, workspace_bounds, order_book_bounds, bottom_bounds, children) =
             wide_market.read_with(cx, |panel, _| {
                 let probe = panel.chart_layout_probe.borrow();
                 (
                     probe.trade_panel_bounds,
+                    probe.workspace_bounds,
                     probe.order_book_bounds,
                     probe.bottom_panel_bounds,
                     probe.root_children.clone(),
                 )
             });
         let trade_bounds =
-            trade_bounds.ok_or("wide layout did not render right trade panel at 1400px")?;
+            trade_bounds.ok_or("wide layout did not render trade panel at 1400px")?;
         require_bounds_inside_window(trade_bounds, 1400.0, 900.0, "wide trade panel")?;
+        require_trade_panel_controls(&wide_market, cx, trade_bounds, "wide trade panel")?;
+        let workspace_bounds =
+            workspace_bounds.ok_or("wide layout did not render chart workspace at 1400px")?;
+        require_bounds_inside_window(workspace_bounds, 1400.0, 900.0, "wide chart workspace")?;
+        let expected_wide_workspace = market_chart_height(900.0);
+        if (workspace_bounds.size.height.as_f32() - expected_wide_workspace).abs() > 0.5 {
+            return Err(format!(
+                "wide workspace height {:.1}px did not match expected {expected_wide_workspace:.1}px",
+                workspace_bounds.size.height.as_f32()
+            ));
+        }
         let order_book_bounds =
             order_book_bounds.ok_or("wide layout did not render order book at 1400px")?;
         require_bounds_inside_window(order_book_bounds, 1400.0, 900.0, "wide order book")?;
+        if (order_book_bounds.size.height.as_f32() - workspace_bounds.size.height.as_f32()).abs()
+            > 2.5
+        {
+            return Err(format!(
+                "wide order book height {:.1}px did not match workspace height {:.1}px",
+                order_book_bounds.size.height.as_f32(),
+                workspace_bounds.size.height.as_f32()
+            ));
+        }
         let bottom_bounds =
             bottom_bounds.ok_or("wide layout did not render bottom panel at 1400px")?;
         require_bounds_inside_window(bottom_bounds, 1400.0, 900.0, "wide bottom panel")?;
+        require_stacked_order(
+            workspace_bounds,
+            trade_bounds,
+            bottom_bounds,
+            "wide 1400x900 layout",
+        )?;
         if children.is_empty() {
             return Err("wide layout did not expose market panel children".to_owned());
         }
@@ -4272,6 +4501,22 @@ mod tests {
                     "clicking order type tab {index} did not select {expected:?}"
                 ));
             }
+        }
+        let percent_buttons = wide_market.read_with(cx, |panel, _| {
+            panel
+                .chart_layout_probe
+                .borrow()
+                .trade_percent_buttons
+                .clone()
+        });
+        let hundred_percent = percent_buttons
+            .get(4)
+            .copied()
+            .ok_or("trade panel did not render 100% shortcut at 1400px")?;
+        click_at(wide_window, center_of(hundred_percent), cx)?;
+        draw_frame(wide_window, &wide_market, cx)?;
+        if wide_market.read_with(cx, |panel, _| panel.trade_percent) != 100 {
+            return Err("clicking 100% shortcut did not update local trade percent".to_owned());
         }
 
         wide_window
@@ -4412,6 +4657,38 @@ mod tests {
         if !panel_has_chart_layout(&panel, cx, restored_body) {
             return Err(format!(
                 "restored chart body {restored_body:.1}px did not recover a valid layout"
+            ));
+        }
+
+        // 窗口高度变化时图表工作区维持视口约一半，主体高度随之更新。
+        resize_and_draw(window, &panel, 1_600.0, 1_200.0, cx).await?;
+        let tall_body = require_chart_body(chart_body(&panel, cx), "tall panel")?;
+        let expected_tall_body = expected_body_for_viewport(1200.0);
+        if (tall_body - expected_tall_body).abs() > 0.5 {
+            return Err(format!(
+                "tall viewport measured chart body {tall_body:.1}px instead of {expected_tall_body:.1}px"
+            ));
+        }
+        let tall_workspace_height = panel.read_with(cx, |panel, _| {
+            panel
+                .chart_layout_probe
+                .borrow()
+                .workspace_bounds
+                .map(|bounds| bounds.size.height.as_f32())
+        });
+        let tall_workspace_height =
+            tall_workspace_height.ok_or("tall viewport did not expose chart workspace bounds")?;
+        let expected_tall_workspace = market_chart_height(1200.0);
+        if (tall_workspace_height - expected_tall_workspace).abs() > 0.5 {
+            return Err(format!(
+                "tall viewport workspace height {tall_workspace_height:.1}px did not match expected {expected_tall_workspace:.1}px"
+            ));
+        }
+        resize_and_draw(window, &panel, 1_600.0, 1_000.0, cx).await?;
+        let resized_back_body = require_chart_body(chart_body(&panel, cx), "resized back panel")?;
+        if (resized_back_body - normal_body).abs() > 0.5 {
+            return Err(format!(
+                "resizing back to 1600x1000 measured chart body {resized_back_body:.1}px instead of {normal_body:.1}px"
             ));
         }
 
@@ -4581,9 +4858,10 @@ mod tests {
         });
         draw_frames(window, &panel, cx).await?;
         let alert_body = require_chart_body(chart_body(&panel, cx), "alert banner")?;
-        if (alert_body - standard_body).abs() > 0.5 {
+        let expected_alert_body = expected_body_for_viewport(760.0);
+        if (alert_body - expected_alert_body).abs() > 0.5 {
             return Err(format!(
-                "alert banner changed chart body to {alert_body:.1}px instead of {standard_body:.1}px"
+                "alert banner at 960x760 changed chart body to {alert_body:.1}px instead of {expected_alert_body:.1}px"
             ));
         }
         let (alert_bounds, close_bounds) = panel.read_with(cx, |panel, _| {
@@ -4654,9 +4932,10 @@ mod tests {
             let (window, panel) = open_panel_window(cx, kind, 1_600.0, 1_100.0).await?;
             draw_frames(window, &panel, cx).await?;
             let body = require_chart_body(chart_body(&panel, cx), "market panel")?;
-            if (body - standard_body).abs() > 0.5 {
+            let expected_market_body = expected_body_for_viewport(1100.0);
+            if (body - expected_market_body).abs() > 0.5 {
                 return Err(format!(
-                    "market panel produced chart body {body:.1}px instead of {standard_body:.1}px"
+                    "market panel produced chart body {body:.1}px instead of {expected_market_body:.1}px"
                 ));
             }
             window
@@ -4671,6 +4950,26 @@ mod tests {
             state_count
         );
         Ok(())
+    }
+
+    #[test]
+    fn market_chart_height_tracks_viewport_and_enforces_minimum() {
+        assert_eq!(market_chart_height(f32::NAN), MARKET_CHART_MIN_HEIGHT);
+        assert_eq!(market_chart_height(f32::INFINITY), MARKET_CHART_MIN_HEIGHT);
+        assert_eq!(market_chart_height(0.0), MARKET_CHART_MIN_HEIGHT);
+        assert_eq!(market_chart_height(-10.0), MARKET_CHART_MIN_HEIGHT);
+        // 760px 视口按比例仅 310px，被最小高度保护到 360px。
+        assert_eq!(market_chart_height(760.0), 360.0);
+        assert_eq!(market_chart_height(1000.0), 430.0);
+        assert_eq!(market_chart_height(1200.0), 530.0);
+        let heights: Vec<f32> = [760.0, 900.0, 1000.0, 1200.0, 1600.0]
+            .into_iter()
+            .map(market_chart_height)
+            .collect();
+        for window in heights.windows(2) {
+            assert!(window[1] >= window[0]);
+        }
+        assert!(heights[4] > heights[1]);
     }
 
     #[test]
