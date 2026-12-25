@@ -435,7 +435,7 @@ pub struct MarketPanel {
     trade_price: Entity<InputState>,
     /// 右侧交易面板可编辑数量输入。
     trade_quantity: Entity<InputState>,
-    /// 用户是否手动修改过价格；为 true 时行情刷新不得覆盖输入值。
+    /// 用户是否手动修改过价格（包括清空输入）；为 true 时行情刷新不得覆盖输入值。
     trade_price_manual: bool,
     /// 最近一次同步到无手动编辑价格输入的默认价，用于仅在行情变化时回填。
     trade_price_last_default: Option<String>,
@@ -530,10 +530,12 @@ impl MarketPanel {
         let trade_price = cx.new(|cx| InputState::new(window, cx).placeholder("价格"));
         let trade_quantity = cx.new(|cx| InputState::new(window, cx).placeholder("0.00"));
         let trade_price_subscription =
-            cx.subscribe(&trade_price, |panel, input, event: &InputEvent, cx| {
+            cx.subscribe(&trade_price, |panel, _input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    let value = input.read(cx).value();
-                    panel.trade_price_manual = !value.trim().is_empty();
+                    // 任何用户改动（包括清空）都视为手动编辑，避免行情刷新回填
+                    // 默认价打断“清空重填”；需要恢复默认价时通过方向/订单类型
+                    // 切换显式重置。
+                    panel.trade_price_manual = true;
                     cx.notify();
                 }
             });
@@ -798,6 +800,7 @@ impl MarketPanel {
         for kline in &mut self.klines {
             kline.reset();
         }
+        self.sync_trade_price_from_market(cx);
         if self.exchange_gateway.is_some() {
             self.start_ticker_refresh(generation, cx);
             self.start_order_book_refresh(generation, cx);
@@ -910,6 +913,7 @@ impl MarketPanel {
                     if panel.hovered_kline.is_some_and(|index| index >= active_len) {
                         panel.hovered_kline = None;
                     }
+                    panel.sync_trade_price_from_market(cx);
                     panel.reset_dismissed_alert_if_recovered();
                     cx.notify();
                     true
@@ -953,6 +957,7 @@ impl MarketPanel {
                         }
                         Err(error) => panel.order_book_error = Some(error.to_string()),
                     }
+                    panel.sync_trade_price_from_market(cx);
                     panel.reset_dismissed_alert_if_recovered();
                     cx.notify();
                     true
@@ -1952,8 +1957,10 @@ impl MarketPanel {
         cx.notify();
     }
 
-    /// 行情刷新后更新默认价：仅在现价单且未手动编辑时跟随最新默认价，避免每帧重复写入。
-    fn sync_trade_price_from_market(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 行情/订单簿更新后同步默认价：仅在现价单且未手动编辑时跟随最新默认价。
+    ///
+    /// 手动编辑（含清空输入）后保留用户输入，直到通过方向/订单类型切换显式重置。
+    fn sync_trade_price_from_market(&mut self, cx: &mut Context<Self>) {
         if self.trade_order_type != TradeOrderType::Limit {
             return;
         }
@@ -1966,16 +1973,25 @@ impl MarketPanel {
         if desired == self.trade_price_last_default {
             return;
         }
-        self.trade_price_last_default = desired.clone();
         if self.trade_price_manual {
+            self.trade_price_last_default = desired;
             return;
         }
-        let desired = desired.unwrap_or_default();
-        if self.trade_price.read(cx).value().as_ref() == desired {
+        let next_value = desired.clone().unwrap_or_default();
+        if self.trade_price.read(cx).value().as_ref() == next_value {
+            self.trade_price_last_default = desired;
             return;
         }
-        self.trade_price
-            .update(cx, |state, cx| state.set_value(desired, window, cx));
+        let entity_id = cx.entity_id();
+        let trade_price = self.trade_price.clone();
+        let applied = cx
+            .with_window(entity_id, move |window, cx| {
+                trade_price.update(cx, |state, cx| state.set_value(next_value, window, cx));
+            })
+            .is_some();
+        if applied {
+            self.trade_price_last_default = desired;
+        }
     }
 
     /// 切换交易方向：仅更新本地状态并同步默认价，不调用任何下单接口。
@@ -2846,7 +2862,10 @@ fn trade_order_value_text(
     };
     let quantity = parse_trade_decimal(quantity_text);
     match (price, quantity) {
-        (Some(price), Some(quantity)) => format!("{:.2} USDC", price * quantity),
+        (Some(price), Some(quantity)) => match price.checked_mul(quantity) {
+            Some(value) => format!("{value:.2} USDC"),
+            None => "0.00 USDC".to_owned(),
+        },
         _ => "0.00 USDC".to_owned(),
     }
 }
@@ -3205,7 +3224,6 @@ impl Render for MarketPanel {
 
         let mut root = v_flex().size_full().p_4().gap_2();
         if has_exchange {
-            self.sync_trade_price_from_market(window, cx);
             // 实时行情与 K 线依赖服务端代理外部行情源；未登录时也可通过公开
             // 接口默认展示 BTC/USDT 行情图。
             if let Some(message) = alert_visible {
@@ -3643,6 +3661,7 @@ mod tests {
                 panel.ticker_error = None;
                 panel.order_book = Some(sample_order_book());
                 panel.order_book_error = None;
+                panel.sync_trade_price_from_market(cx);
                 for state in &mut panel.klines {
                     state.series = Some(sample_series(state.interval, 40, false));
                     state.error = None;
@@ -3986,7 +4005,6 @@ mod tests {
                     probe.trade_price_bounds,
                 )
             });
-        eprintln!();
         if row1.is_empty() || row2.is_empty() || row3.is_empty() {
             return Err(format!(
                 "{label} did not expose all three trade panel rows (row1={}, row2={}, row3={})",
@@ -4342,6 +4360,7 @@ mod tests {
                 panel.ticker_error = None;
                 panel.order_book = Some(sample_order_book());
                 panel.order_book_error = None;
+                panel.sync_trade_price_from_market(cx);
                 for state in &mut panel.klines {
                     state.series = Some(sample_series(state.interval, 40, false));
                     state.error = None;
@@ -5196,6 +5215,7 @@ mod tests {
             let mut ticker = sample_ticker();
             ticker.price = "44405.00".parse().expect("valid ticker");
             panel.ticker = Some(ticker);
+            panel.sync_trade_price_from_market(cx);
             cx.notify();
         });
         draw_frame(wide_window, &wide_market, cx)?;
@@ -5206,11 +5226,47 @@ mod tests {
             ));
         }
 
+        // 清空价格输入视为手动编辑：默认价不变或变化时刷新都不得回填覆盖用户输入。
+        replace_trade_price_text(wide_window, &wide_market, "", cx)?;
+        draw_frame(wide_window, &wide_market, cx)?;
+        let (cleared_price, cleared_manual) = read_price(&wide_market, cx);
+        if !cleared_price.is_empty() || !cleared_manual {
+            return Err(format!(
+                "clearing price did not remain a manual edit: price={cleared_price:?} manual={cleared_manual}"
+            ));
+        }
+        wide_market.update(cx, |panel, cx| {
+            panel.sync_trade_price_from_market(cx);
+            cx.notify();
+        });
+        draw_frame(wide_window, &wide_market, cx)?;
+        let (same_default_price, same_default_manual) = read_price(&wide_market, cx);
+        if !same_default_price.is_empty() || !same_default_manual {
+            return Err(format!(
+                "market refresh with unchanged default refilled cleared price: price={same_default_price:?} manual={same_default_manual}"
+            ));
+        }
+        wide_market.update(cx, |panel, cx| {
+            let mut book = sample_order_book();
+            book.bids[0].price = "44450.00".parse().expect("valid bid");
+            book.asks[0].price = "44410.00".parse().expect("valid ask");
+            panel.order_book = Some(book);
+            panel.sync_trade_price_from_market(cx);
+            cx.notify();
+        });
+        draw_frame(wide_window, &wide_market, cx)?;
+        let (changed_default_price, changed_default_manual) = read_price(&wide_market, cx);
+        if !changed_default_price.is_empty() || !changed_default_manual {
+            return Err(format!(
+                "market refresh with changed default refilled cleared price: price={changed_default_price:?} manual={changed_default_manual}"
+            ));
+        }
+
         // 再次点击当前方向按钮会同步回最新默认买一价并清除手动标记。
         click_at(wide_window, center_of(buy_bounds), cx)?;
         draw_frame(wide_window, &wide_market, cx)?;
         let (synced_price, synced_manual) = read_price(&wide_market, cx);
-        if synced_price != "44400.00" || synced_manual {
+        if synced_price != "44450.00" || synced_manual {
             return Err(format!(
                 "clicking buy button did not restore default bid: price={synced_price:?} manual={synced_manual}"
             ));
@@ -6252,6 +6308,34 @@ mod tests {
                 "1.5",
                 None,
                 None,
+            ),
+            "0.00 USDC"
+        );
+    }
+
+    #[test]
+    fn trade_order_value_overflow_falls_back_to_zero() {
+        let ticker = sample_ticker();
+        let book = sample_order_book();
+        assert_eq!(
+            trade_order_value_text(
+                TradeOrderType::Limit,
+                TradeSide::Buy,
+                "9999999999999999999999999999",
+                "100",
+                Some(&book),
+                Some(&ticker),
+            ),
+            "0.00 USDC"
+        );
+        assert_eq!(
+            trade_order_value_text(
+                TradeOrderType::Limit,
+                TradeSide::Buy,
+                "44300",
+                "9999999999999999999999999999",
+                Some(&book),
+                Some(&ticker),
             ),
             "0.00 USDC"
         );
