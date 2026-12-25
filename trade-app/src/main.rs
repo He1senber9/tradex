@@ -36,6 +36,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
+            ui::theme::apply_dark_theme(cx);
             let bounds = Bounds::centered(None, size(px(1180.), px(900.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

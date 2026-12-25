@@ -462,6 +462,8 @@ impl Render for TradeApp {
         let mut root = v_flex()
             .relative()
             .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
             .child(
                 TitleBar::new().window_controls(false).pl(px(12.)).child(
                     h_flex()
@@ -527,8 +529,9 @@ impl Render for TradeApp {
                             .h_full()
                             .p_3()
                             .gap_2()
+                            .bg(cx.theme().sidebar)
                             .border_r_1()
-                            .border_color(cx.theme().border)
+                            .border_color(cx.theme().sidebar_border)
                             .child(
                                 h_flex()
                                     .id("account-entry")
