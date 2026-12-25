@@ -79,6 +79,8 @@ const ORDER_BOOK_WIDTH: f32 = 240.0;
 const TRADE_PANEL_WIDTH: f32 = 248.0;
 /// 显示右侧交易面板的最小窗口宽度（已确认需求：>= 1100px 显示，< 1100px 隐藏）。
 const TRADE_PANEL_MIN_VIEWPORT_WIDTH: f32 = 1100.0;
+/// 窗口窄于此宽度时压缩 K 线头部交易对切换，避免三栏布局裁剪工具栏。
+const COMPACT_TOOLBAR_MAX_VIEWPORT_WIDTH: f32 = 1200.0;
 /// 底部仓位/委托列表每页条数。
 const BOTTOM_LIST_PAGE_SIZE: u32 = 20;
 
@@ -1037,9 +1039,11 @@ impl MarketPanel {
     }
 
     /// 渲染行情 K 线图：四个视图共用同一套头部、固定布局与绘制规则。
-    fn kline_chart(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn kline_chart(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_interval = self.chart_tab.interval();
         let is_intraday = matches!(self.chart_tab, ChartTab::Intraday);
+        let compact_toolbar =
+            window.viewport_size().width.as_f32() < COMPACT_TOOLBAR_MAX_VIEWPORT_WIDTH;
         let state = self
             .klines
             .iter()
@@ -1082,9 +1086,12 @@ impl MarketPanel {
         if self.symbol_options.len() > 1 {
             for (index, option) in self.symbol_options.iter().copied().enumerate() {
                 let active = self.market_symbol == option.symbol;
-                let mut button = Button::new(("market-symbol", index))
-                    .xsmall()
-                    .label(option.display);
+                let label = if compact_toolbar {
+                    option.display.split('/').next().unwrap_or(option.display)
+                } else {
+                    option.display
+                };
+                let mut button = Button::new(("market-symbol", index)).xsmall().label(label);
                 button = if active {
                     button.primary()
                 } else {
@@ -1127,20 +1134,25 @@ impl MarketPanel {
             .w_full()
             .h(px(HEADER_TOP_ROW_HEIGHT))
             .flex_none()
-            .gap_2()
+            .gap(px(if compact_toolbar { 4.0 } else { 8.0 }))
             .items_center()
             .justify_between()
             .overflow_hidden();
         if self.symbol_options.len() > 1 {
             top_row = top_row.child(symbol_tabs).child(right_tools);
         } else {
+            let venue_symbol_label = if compact_toolbar {
+                self.display_symbol.to_owned()
+            } else {
+                format!("{} · {}", self.venue_label, self.display_symbol)
+            };
             top_row = top_row
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
                         .text_sm()
-                        .child(format!("{} · {}", self.venue_label, self.display_symbol)),
+                        .child(venue_symbol_label),
                 )
                 .child(right_tools);
         }
@@ -3471,6 +3483,40 @@ mod tests {
         Ok(())
     }
 
+    fn require_chart_toolbar(
+        header: Bounds<gpui_kit::Pixels>,
+        period_tabs: &[Bounds<gpui_kit::Pixels>],
+        indicator: Option<Bounds<gpui_kit::Pixels>>,
+        label: &str,
+    ) -> Result<(), String> {
+        if period_tabs.len() != 4 {
+            return Err(format!(
+                "{label} rendered {} period buttons instead of 4",
+                period_tabs.len()
+            ));
+        }
+        let mut previous_right = f32::NEG_INFINITY;
+        for (index, bounds) in period_tabs.iter().copied().enumerate() {
+            require_inside(header, bounds, &format!("{label} period button {index}"))?;
+            let left = bounds.origin.x.as_f32();
+            if left < previous_right - 0.5 {
+                return Err(format!(
+                    "{label} period button {index} overlapped the previous button"
+                ));
+            }
+            previous_right = left + bounds.size.width.as_f32();
+        }
+        let indicator =
+            indicator.ok_or_else(|| format!("{label} did not expose indicator button bounds"))?;
+        require_inside(header, indicator, &format!("{label} indicator button"))?;
+        if indicator.origin.x.as_f32() < previous_right - 0.5 {
+            return Err(format!(
+                "{label} indicator button overlapped the last period button"
+            ));
+        }
+        Ok(())
+    }
+
     fn require_ticker_bar_layout(
         panel: &Entity<MarketPanel>,
         cx: &AsyncApp,
@@ -3948,14 +3994,17 @@ mod tests {
                 draw_window_frame(width_window, cx)?;
             }
             let width_market = width_app.read_with(cx, |app, _| app.market.clone());
-            let (trade_bounds, header_bounds, children) = width_market.read_with(cx, |panel, _| {
-                let probe = panel.chart_layout_probe.borrow();
-                (
-                    probe.trade_panel_bounds,
-                    probe.header_bounds,
-                    probe.root_children.clone(),
-                )
-            });
+            let (trade_bounds, header_bounds, period_tabs, indicator_bounds, children) =
+                width_market.read_with(cx, |panel, _| {
+                    let probe = panel.chart_layout_probe.borrow();
+                    (
+                        probe.trade_panel_bounds,
+                        probe.header_bounds,
+                        probe.period_tabs.clone(),
+                        probe.indicator_button_bounds,
+                        probe.root_children.clone(),
+                    )
+                });
             if trade_bounds.is_some() != expect_trade_panel {
                 return Err(format!(
                     "trade panel visibility at {width:.0}px was {}, expected {}",
@@ -3990,6 +4039,12 @@ mod tests {
                 header_bounds,
                 width,
                 900.0,
+                &format!("{width:.0}px chart header"),
+            )?;
+            require_chart_toolbar(
+                header_bounds,
+                &period_tabs,
+                indicator_bounds,
                 &format!("{width:.0}px chart header"),
             )?;
             if children.is_empty() {
