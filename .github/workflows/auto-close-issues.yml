@@ -1,0 +1,39 @@
+name: Auto Close Issues
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  issues: write
+  pull-requests: read
+
+jobs:
+  close-related-issues:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Close linked and referenced issues
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MERGE_COMMIT: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp)"
+          gh pr view "$PR_NUMBER" --repo "$REPO" --json closingIssuesReferences \
+            --jq '.closingIssuesReferences[].number' >> "$tmp" || true
+          gh issue list --repo "$REPO" --state open --limit 200 --json number,body \
+            | jq -r --arg pr "$PR_NUMBER" '
+                .[] | select((.body // "") | test("/pull/" + $pr + "($|[^0-9])"))
+                | .number
+              ' >> "$tmp" || true
+          sort -nu "$tmp" | while IFS= read -r number; do
+            [ -z "$number" ] && continue
+            state="$(gh issue view "$number" --repo "$REPO" --json state --jq .state)"
+            if [ "$state" != "CLOSED" ]; then
+              gh issue close "$number" --repo "$REPO" \
+                --comment "PR #$PR_NUMBER 已合并（${MERGE_COMMIT:-unknown}），自动关闭关联 Issue。"
+            fi
+          done

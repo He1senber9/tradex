@@ -2167,6 +2167,34 @@ fn historical_base_branch_task_remains_readable_advanceable_and_targets_dev() {
     let _ = fs::remove_dir_all(&temp_root);
 }
 
+#[test]
+fn pr_merge_workflow_auto_closes_linked_and_referenced_issues() {
+    let workflow_path = repo_root().join(".github/workflows/auto-close-issues.yml");
+    let workflow = fs::read_to_string(&workflow_path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", workflow_path.display()));
+
+    for needle in [
+        "pull_request:",
+        "types: [closed]",
+        "github.event.pull_request.merged == true",
+        "issues: write",
+        "pull-requests: read",
+        "secrets.GITHUB_TOKEN",
+        "closingIssuesReferences",
+        "--state open",
+        "/pull/",
+        "($|[^0-9])",
+        "gh issue view",
+        "gh issue close",
+    ] {
+        assert!(
+            workflow.contains(needle),
+            "{} should contain {needle:?}",
+            workflow_path.display()
+        );
+    }
+}
+
 fn valid_brief_markdown() -> &'static str {
     r#"# 需求文档：测试需求
 
