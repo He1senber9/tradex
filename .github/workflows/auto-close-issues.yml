@@ -22,13 +22,64 @@ jobs:
         run: |
           set -euo pipefail
           tmp="$(mktemp)"
+          trap 'rm -f "$tmp"' EXIT
           gh pr view "$PR_NUMBER" --repo "$REPO" --json closingIssuesReferences \
-            --jq '.closingIssuesReferences[].number' >> "$tmp" || true
-          gh issue list --repo "$REPO" --state open --limit 200 --json number,body \
-            | jq -r --arg pr "$PR_NUMBER" '
-                .[] | select((.body // "") | test("/pull/" + $pr + "($|[^0-9])"))
+            --jq '.closingIssuesReferences[].number' >> "$tmp"
+          gh api --paginate --slurp "repos/${REPO}/issues?state=open&per_page=100" \
+            | jq -r --arg repo "$REPO" --arg pr "$PR_NUMBER" '
+                def escape_regex:
+                  split("")
+                  | map(if test("^[A-Za-z0-9]$") then . else "\\" + . end)
+                  | join("");
+
+                def opening_fence:
+                  (capture("^(?<indent> {0,3})(?<fence>`{3,}|~{3,})(?<rest>.*)$") // null)
+                  | if . == null then null
+                    elif (.fence | startswith("`")) and (.rest | contains("`")) then null
+                    else { marker: .fence[0:1], len: (.fence | length) }
+                    end;
+
+                def closes_fence($fence):
+                  test("^ {0,3}" + $fence.marker + "{" + ($fence.len | tostring) + ",}[ \\t\\r]*$");
+
+                def is_indented_code:
+                  test("^( {4}| {0,3}\\t)");
+
+                def strip_inline_code:
+                  gsub("(?<!`)(`+)(.*?)(?<!`)\\1(?!`)"; " ");
+
+                def visible_text:
+                  reduce (split("\n")[]) as $line (
+                    { fence: null, out: [] };
+                    if .fence != null then
+                      .fence as $fence
+                      | if ($line | closes_fence($fence)) then .fence = null else . end
+                    else
+                      ($line | opening_fence) as $open
+                      | if $open != null then .fence = $open
+                        elif ($line | is_indented_code) then .
+                        else .out += [($line | strip_inline_code)]
+                        end
+                    end
+                  )
+                  | .out | join("\n");
+
+                def references_pr:
+                  ($repo | escape_regex) as $repo_re
+                  | ("https://github.com/" + $repo_re + "/pull/" + $pr + "($|[^0-9])") as $pattern
+                  | visible_text | test($pattern);
+
+                def pages_to_issues:
+                  if type == "array" and length > 0 and (.[0] | type) == "array" then (add // [])
+                  else .
+                  end;
+
+                pages_to_issues
+                | .[]
+                | select(.pull_request == null)
+                | select((.body // "") | references_pr)
                 | .number
-              ' >> "$tmp" || true
+              ' >> "$tmp"
           sort -nu "$tmp" | while IFS= read -r number; do
             [ -z "$number" ] && continue
             state="$(gh issue view "$number" --repo "$REPO" --json state --jq .state)"

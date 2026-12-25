@@ -2167,32 +2167,334 @@ fn historical_base_branch_task_remains_readable_advanceable_and_targets_dev() {
     let _ = fs::remove_dir_all(&temp_root);
 }
 
-#[test]
-fn pr_merge_workflow_auto_closes_linked_and_referenced_issues() {
+fn workflow_text_and_run_script() -> (String, String) {
     let workflow_path = repo_root().join(".github/workflows/auto-close-issues.yml");
     let workflow = fs::read_to_string(&workflow_path)
         .unwrap_or_else(|error| panic!("read {}: {error}", workflow_path.display()));
+    let yaml: serde_json::Value = serde_norway::from_str(&workflow)
+        .unwrap_or_else(|error| panic!("parse {}: {error}", workflow_path.display()));
+    let run_script = yaml["jobs"]["close-related-issues"]["steps"][0]["run"]
+        .as_str()
+        .expect("workflow step run script")
+        .to_owned();
+    (workflow, run_script)
+}
+
+#[test]
+fn pr_merge_workflow_auto_closes_linked_and_referenced_issues() {
+    let (workflow, run_script) = workflow_text_and_run_script();
+    let workflow_path = repo_root().join(".github/workflows/auto-close-issues.yml");
+    let yaml: serde_json::Value =
+        serde_norway::from_str(&workflow).expect("workflow yaml should be valid");
+
+    assert_eq!(yaml["name"], "Auto Close Issues");
+    let closed_types = yaml["on"]["pull_request"]["types"]
+        .as_array()
+        .expect("pull_request types");
+    assert!(closed_types.iter().any(|value| value == "closed"));
+    assert_eq!(yaml["permissions"]["issues"], "write");
+    assert_eq!(yaml["permissions"]["pull-requests"], "read");
+
+    let job = &yaml["jobs"]["close-related-issues"];
+    assert_eq!(job["if"], "github.event.pull_request.merged == true");
+    assert_eq!(job["runs-on"], "ubuntu-latest");
+    let step = &job["steps"][0];
+    assert_eq!(step["env"]["GH_TOKEN"], "${{ secrets.GITHUB_TOKEN }}");
+    assert_eq!(step["env"]["REPO"], "${{ github.repository }}");
+    assert_eq!(
+        step["env"]["PR_NUMBER"],
+        "${{ github.event.pull_request.number }}"
+    );
+    assert_eq!(
+        step["env"]["MERGE_COMMIT"],
+        "${{ github.event.pull_request.merge_commit_sha }}"
+    );
 
     for needle in [
-        "pull_request:",
-        "types: [closed]",
-        "github.event.pull_request.merged == true",
-        "issues: write",
-        "pull-requests: read",
-        "secrets.GITHUB_TOKEN",
+        "set -euo pipefail",
+        "gh pr view",
         "closingIssuesReferences",
-        "--state open",
-        "/pull/",
-        "($|[^0-9])",
+        "gh api --paginate --slurp",
+        "repos/${REPO}/issues?state=open&per_page=100",
         "gh issue view",
         "gh issue close",
     ] {
         assert!(
-            workflow.contains(needle),
-            "{} should contain {needle:?}",
+            run_script.contains(needle),
+            "{} run script should contain {needle:?}",
             workflow_path.display()
         );
     }
+    assert!(
+        !run_script.contains("|| true"),
+        "workflow must not swallow gh or jq failures"
+    );
+    assert!(
+        !run_script.contains("--limit 200"),
+        "workflow must paginate all open issues"
+    );
+}
+
+fn write_auto_close_fake_gh(path: &Path) {
+    fs::write(
+        path,
+        r#"const fs = require('fs');
+const args = process.argv.slice(2);
+if (process.env.FAKE_GH_LOG) {
+  fs.appendFileSync(process.env.FAKE_GH_LOG, JSON.stringify(args) + '\n');
+}
+const fail = process.env.FAKE_GH_FAIL || '';
+if (args[0] === 'pr' && args[1] === 'view') {
+  if (fail === 'pr_view') process.exit(1);
+  process.stdout.write(process.env.FAKE_GH_CLOSING || '');
+} else if (args[0] === 'api') {
+  if (fail === 'api') process.exit(1);
+  process.stdout.write(fs.readFileSync(process.env.FAKE_GH_ISSUES, 'utf8'));
+} else if (args[0] === 'issue' && args[1] === 'view') {
+  if (fail === 'issue_view') process.exit(1);
+  const closed = (process.env.FAKE_GH_CLOSED || '').split(',').filter(Boolean);
+  process.stdout.write(closed.includes(args[2]) ? 'CLOSED\n' : 'OPEN\n');
+} else if (args[0] === 'issue' && args[1] === 'close') {
+  if (fail === 'issue_close') process.exit(1);
+  process.stdout.write('closed ' + args[2] + '\n');
+} else {
+  console.error('unexpected gh args: ' + args.join(' '));
+  process.exit(2);
+}
+"#,
+    )
+    .expect("write fake gh for auto close workflow");
+}
+
+#[cfg(unix)]
+fn install_fake_gh_wrapper(bin_dir: &Path, fake_gh: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::create_dir_all(bin_dir).expect("create fake bin dir");
+    let wrapper = bin_dir.join("gh");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/usr/bin/env bash\nexec node \"{}\" \"$@\"\n",
+            fake_gh.display()
+        ),
+    )
+    .expect("write gh wrapper");
+    let mut permissions = fs::metadata(&wrapper)
+        .expect("wrapper metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&wrapper, permissions).expect("chmod gh wrapper");
+}
+
+#[cfg(unix)]
+fn read_gh_calls(log: &Path) -> Vec<Vec<String>> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str::<Vec<String>>(line).expect("parse gh call"))
+        .collect()
+}
+
+#[cfg(unix)]
+fn run_auto_close_script(
+    script: &str,
+    work_dir: &Path,
+    bin_dir: &Path,
+    closing: &str,
+    pages: &serde_json::Value,
+    closed: &str,
+    fail_mode: &str,
+) -> std::process::Output {
+    let fake_gh = work_dir.join("fake-gh.js");
+    if !fake_gh.exists() {
+        write_auto_close_fake_gh(&fake_gh);
+    }
+    install_fake_gh_wrapper(bin_dir, &fake_gh);
+    let pages_path = work_dir.join("pages.json");
+    fs::write(
+        &pages_path,
+        serde_json::to_string(pages).expect("serialize issue pages"),
+    )
+    .expect("write issue pages");
+    let log = work_dir.join("gh.log");
+    let _ = fs::remove_file(&log);
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .env("PATH", path_env)
+        .env("REPO", "example/trade.x")
+        .env("PR_NUMBER", "44")
+        .env("MERGE_COMMIT", "abc123")
+        .env("FAKE_GH_ISSUES", &pages_path)
+        .env("FAKE_GH_CLOSING", closing)
+        .env("FAKE_GH_CLOSED", closed)
+        .env("FAKE_GH_FAIL", fail_mode)
+        .env("FAKE_GH_LOG", &log)
+        .output()
+        .expect("run auto close workflow script")
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_close_script_matches_scoped_urls_ignores_code_and_dedupes() {
+    let (_, run_script) = workflow_text_and_run_script();
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("auto-close-workflow-{}", Uuid::new_v4()));
+    let bin_dir = temp_root.join("bin");
+    fs::create_dir_all(&temp_root).expect("create temp root");
+
+    let pages = serde_json::json!([
+        [
+            {"number": 1, "body": "PR: https://github.com/example/trade.x/pull/44"},
+            {"number": 2, "body": "https://github.com/example/trade.x/pull/440"},
+            {"number": 3, "body": "https://github.com/other/trade.x/pull/44"}
+        ],
+        [
+            {"number": 4, "body": "```\nhttps://github.com/example/trade.x/pull/44\n```"},
+            {"number": 5, "body": "~~~md\nhttps://github.com/example/trade.x/pull/44\n~~~"},
+            {"number": 6, "body": "    https://github.com/example/trade.x/pull/44"},
+            {"number": 7, "body": "示例 `https://github.com/example/trade.x/pull/44` 用法"},
+            {"number": 8, "body": "```\ncode\n```\nhttps://github.com/example/trade.x/pull/44"},
+            {"number": 9, "body": "https://github.com/example/tradeX/pull/44"},
+            {
+                "number": 10,
+                "body": "https://github.com/example/trade.x/pull/44",
+                "pull_request": {"url": "https://api.github.com/repos/example/trade.x/pulls/10"}
+            },
+            {"number": 11, "body": null},
+            {"number": 12, "body": "``a ` https://github.com/example/trade.x/pull/44``"},
+            {"number": 13, "body": "https://github.com/example/trade.x/pull/44?foo=bar"},
+            {"number": 14, "body": "https://github.com/example/trade.x/pull/444 and https://github.com/example/trade.x/pull/44"}
+        ]
+    ]);
+
+    let output =
+        run_auto_close_script(&run_script, &temp_root, &bin_dir, "1\n3\n", &pages, "3", "");
+    assert!(
+        output.status.success(),
+        "script failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let calls = read_gh_calls(&temp_root.join("gh.log"));
+    let close_numbers: Vec<String> = calls
+        .iter()
+        .filter(|args| args[0] == "issue" && args[1] == "close")
+        .map(|args| args[2].clone())
+        .collect();
+    assert_eq!(close_numbers, vec!["1", "8", "13", "14"]);
+
+    let view_numbers: Vec<String> = calls
+        .iter()
+        .filter(|args| args[0] == "issue" && args[1] == "view")
+        .map(|args| args[2].clone())
+        .collect();
+    assert_eq!(view_numbers, vec!["1", "3", "8", "13", "14"]);
+
+    let pr_view = calls
+        .iter()
+        .find(|args| args[0] == "pr" && args[1] == "view")
+        .expect("pr view call");
+    assert!(pr_view.iter().any(|arg| arg == "closingIssuesReferences"));
+    let api_call = calls
+        .iter()
+        .find(|args| args[0] == "api")
+        .expect("api call");
+    for expected in [
+        "--paginate",
+        "--slurp",
+        "repos/example/trade.x/issues?state=open&per_page=100",
+    ] {
+        assert!(
+            api_call.iter().any(|arg| arg == expected),
+            "api call should contain {expected:?}: {api_call:?}"
+        );
+    }
+    for args in calls
+        .iter()
+        .filter(|args| args[0] == "issue" && args[1] == "close")
+    {
+        let comment_index = args
+            .iter()
+            .position(|arg| arg == "--comment")
+            .expect("close comment flag");
+        assert_eq!(
+            args[comment_index + 1],
+            "PR #44 已合并（abc123），自动关闭关联 Issue。"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_close_script_succeeds_without_matches() {
+    let (_, run_script) = workflow_text_and_run_script();
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("auto-close-empty-{}", Uuid::new_v4()));
+    let bin_dir = temp_root.join("bin");
+    fs::create_dir_all(&temp_root).expect("create temp root");
+
+    let output = run_auto_close_script(
+        &run_script,
+        &temp_root,
+        &bin_dir,
+        "",
+        &serde_json::json!([[]]),
+        "",
+        "",
+    );
+    assert!(
+        output.status.success(),
+        "empty matches should succeed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let calls = read_gh_calls(&temp_root.join("gh.log"));
+    assert!(
+        !calls.iter().any(|args| args[0] == "issue"),
+        "no issue should be viewed or closed: {calls:?}"
+    );
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_close_script_fails_when_github_commands_fail() {
+    let (_, run_script) = workflow_text_and_run_script();
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("auto-close-failures-{}", Uuid::new_v4()));
+    let bin_dir = temp_root.join("bin");
+    fs::create_dir_all(&temp_root).expect("create temp root");
+
+    for fail_mode in ["pr_view", "api", "issue_view", "issue_close"] {
+        let output = run_auto_close_script(
+            &run_script,
+            &temp_root,
+            &bin_dir,
+            "1\n",
+            &serde_json::json!([]),
+            "",
+            fail_mode,
+        );
+        assert!(
+            !output.status.success(),
+            "{fail_mode} failure must fail the workflow step: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&temp_root);
 }
 
 fn valid_brief_markdown() -> &'static str {
