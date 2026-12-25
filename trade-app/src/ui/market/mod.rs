@@ -10,6 +10,8 @@ mod indicators;
 mod table;
 
 #[cfg(test)]
+use gpui_kit::base::ElementExt as _;
+#[cfg(test)]
 use std::cell::RefCell;
 use std::{cell::Cell, rc::Rc, str::FromStr, sync::Arc, time::Duration};
 
@@ -140,28 +142,45 @@ impl KlineState {
 enum TickerBanner<'a> {
     /// 已发出首次请求，尚未返回。
     Loading,
-    /// 最近一次成功的快照；`stale_error` 是刷新失败提示，仍保留上次价格。
-    Ready {
-        ticker: &'a ExchangeTicker,
-        stale_error: Option<&'a str>,
-    },
-    /// 尚无成功快照，展示失败原因。
-    Failed(&'a str),
+    /// 最近一次成功的快照；刷新失败时仍保留上次价格。
+    Ready(&'a ExchangeTicker),
+    /// 尚无成功快照，错误文案统一由页眉通知条展示。
+    Failed,
 }
 
 /// 把面板当前状态映射为行情条展示内容。
-fn ticker_banner<'a>(
-    ticker: Option<&'a ExchangeTicker>,
-    error: Option<&'a str>,
-) -> TickerBanner<'a> {
+fn ticker_banner<'a>(ticker: Option<&'a ExchangeTicker>, error: Option<&str>) -> TickerBanner<'a> {
     match (ticker, error) {
-        (Some(ticker), stale_error) => TickerBanner::Ready {
-            ticker,
-            stale_error,
-        },
-        (None, Some(error)) => TickerBanner::Failed(error),
+        (Some(ticker), _) => TickerBanner::Ready(ticker),
+        (None, Some(_)) => TickerBanner::Failed,
         (None, None) => TickerBanner::Loading,
     }
+}
+
+/// 聚合实时行情、K 线与盘口错误为一条页眉通知文案。
+///
+/// 相同文案（去除首尾空白后）只保留一次，不同错误按传入顺序用中文分号合并。
+fn exchange_alert_message<'a>(errors: impl IntoIterator<Item = Option<&'a str>>) -> Option<String> {
+    let mut messages: Vec<&'a str> = Vec::new();
+    for error in errors.into_iter().flatten() {
+        let error = error.trim();
+        if !error.is_empty() && !messages.contains(&error) {
+            messages.push(error);
+        }
+    }
+    if messages.is_empty() {
+        None
+    } else {
+        Some(messages.join("；"))
+    }
+}
+
+/// 当前错误通知是否应当展示：错误非空且未被用户关闭同一文案。
+fn visible_exchange_alert<'a>(
+    message: Option<&'a str>,
+    dismissed: Option<&str>,
+) -> Option<&'a str> {
+    message.filter(|message| dismissed != Some(*message))
 }
 
 #[cfg(test)]
@@ -171,6 +190,9 @@ struct ChartLayoutProbe {
     body_bounds: Option<Bounds<Pixels>>,
     period_tabs: Vec<Bounds<Pixels>>,
     data_rows: [Vec<Bounds<Pixels>>; 2],
+    alert_bounds: Option<Bounds<Pixels>>,
+    alert_close_bounds: Option<Bounds<Pixels>>,
+    root_children: Vec<Bounds<Pixels>>,
 }
 
 /// 行情报价管理视图。
@@ -214,6 +236,8 @@ pub struct MarketPanel {
     order_book: Option<ExchangeOrderBook>,
     /// 盘口拉取失败提示。
     order_book_error: Option<String>,
+    /// 用户已手动关闭的交易所错误通知文案；错误恢复后清空。
+    dismissed_alert: Option<String>,
     /// 刷新循环代号；重新连接时递增，使旧循环自然退出。
     ticker_generation: u64,
 }
@@ -313,6 +337,7 @@ impl MarketPanel {
             hovered_kline: None,
             order_book: None,
             order_book_error: None,
+            dismissed_alert: None,
             ticker_generation: 0,
         }
     }
@@ -354,6 +379,7 @@ impl MarketPanel {
         self.hovered_kline = None;
         self.order_book = None;
         self.order_book_error = None;
+        self.dismissed_alert = None;
         for kline in &mut self.klines {
             kline.reset();
         }
@@ -468,6 +494,7 @@ impl MarketPanel {
                     if panel.hovered_kline.is_some_and(|index| index >= active_len) {
                         panel.hovered_kline = None;
                     }
+                    panel.reset_dismissed_alert_if_recovered();
                     cx.notify();
                     true
                 });
@@ -510,6 +537,7 @@ impl MarketPanel {
                         }
                         Err(error) => panel.order_book_error = Some(error.to_string()),
                     }
+                    panel.reset_dismissed_alert_if_recovered();
                     cx.notify();
                     true
                 });
@@ -524,6 +552,82 @@ impl MarketPanel {
         .detach();
     }
 
+    /// 聚合当前所有交易所数据错误为一条页眉通知文案。
+    fn exchange_alert_message(&self) -> Option<String> {
+        exchange_alert_message(
+            std::iter::once(self.ticker_error.as_deref())
+                .chain(self.klines.iter().map(|state| state.error.as_deref()))
+                .chain(std::iter::once(self.order_book_error.as_deref())),
+        )
+    }
+
+    /// 所有交易所错误恢复后重置通知关闭状态，使后续新失败可再次提醒。
+    fn reset_dismissed_alert_if_recovered(&mut self) {
+        if self.ticker_error.is_none()
+            && self.order_book_error.is_none()
+            && self.klines.iter().all(|state| state.error.is_none())
+        {
+            self.dismissed_alert = None;
+        }
+    }
+
+    /// 渲染页眉交易所错误通知条：单行截断并可手动关闭。
+    fn exchange_alert_banner(&self, message: String, cx: &mut Context<Self>) -> impl IntoElement {
+        let danger = cx.theme().danger;
+        let close_message = message.clone();
+        let close_button = div().flex_none().child(
+            Button::new("market-exchange-alert-close")
+                .ghost()
+                .xsmall()
+                .label("✕")
+                .accessibility_label("关闭错误通知")
+                .on_click(
+                    cx.listener(move |panel, _: &ClickEvent, _: &mut Window, cx| {
+                        panel.dismissed_alert = Some(close_message.clone());
+                        cx.notify();
+                    }),
+                ),
+        );
+        #[cfg(test)]
+        let close_button = {
+            let probe = self.chart_layout_probe.clone();
+            close_button.on_prepaint(move |bounds, _, _| {
+                probe.borrow_mut().alert_close_bounds = Some(bounds);
+            })
+        };
+        let banner = h_flex()
+            .id("market-exchange-alert")
+            .w_full()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(danger.opacity(0.35))
+            .bg(danger.opacity(0.08))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(danger)
+                    .child(message),
+            )
+            .child(close_button);
+        #[cfg(test)]
+        let banner = {
+            let probe = self.chart_layout_probe.clone();
+            banner.on_prepaint(move |bounds, _, _| {
+                probe.borrow_mut().alert_bounds = Some(bounds);
+            })
+        };
+        banner
+    }
+
     /// 渲染顶部交易所实时行情条。
     ///
     /// 只在有交易所行情网关时渲染（见 [`Self::render`]），因此这里不会出现
@@ -536,10 +640,7 @@ impl MarketPanel {
             .child(div().text_sm().child(label));
 
         match ticker_banner(self.ticker.as_ref(), self.ticker_error.as_deref()) {
-            TickerBanner::Ready {
-                ticker,
-                stale_error,
-            } => {
+            TickerBanner::Ready(ticker) => {
                 let rising = !ticker.change_percent.is_sign_negative();
                 let change_color = if rising {
                     cx.theme().chart_bullish
@@ -563,21 +664,13 @@ impl MarketPanel {
                                 ticker.updated_at.format("%H:%M:%S")
                             )),
                     );
-                if let Some(error) = stale_error {
-                    bar = bar.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().danger)
-                            .child(format!("刷新失败：{error}")),
-                    );
-                }
             }
-            TickerBanner::Failed(error) => {
+            TickerBanner::Failed => {
                 bar = bar.child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().danger)
-                        .child(error.to_owned()),
+                        .text_color(cx.theme().muted_foreground)
+                        .child("暂无行情"),
                 );
             }
             TickerBanner::Loading => {
@@ -750,19 +843,11 @@ impl MarketPanel {
             .child(first_data_row)
             .child(second_data_row);
 
-        let mut status_slot = div()
+        let status_slot = div()
             .w_full()
             .h(px(STATUS_SLOT_HEIGHT))
             .flex_none()
             .overflow_hidden();
-        if let ChartDataState::ReadyWithStaleError(error) = data_state {
-            status_slot = status_slot.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().danger)
-                    .child(format!("刷新失败：{error}")),
-            );
-        }
 
         let header = v_flex()
             .w_full()
@@ -777,12 +862,7 @@ impl MarketPanel {
         let measured_body_height = self.chart_body_height.get();
         let layout = measured_body_height.and_then(chart_layout);
         let body: AnyElement = match (data_state, series, ready, layout) {
-            (
-                ChartDataState::Ready | ChartDataState::ReadyWithStaleError(_),
-                Some(_),
-                Some((items, derived)),
-                Some(layout),
-            ) => {
+            (ChartDataState::Ready, Some(_), Some((items, derived)), Some(layout)) => {
                 let hover_index = self.hovered_kline.filter(|index| *index < items.len());
                 let selected_index = hover_index.unwrap_or(items.len() - 1);
                 let volume_text = format_display_volume(items[selected_index].volume);
@@ -1070,22 +1150,17 @@ impl MarketPanel {
                     )
                     .into_any_element()
             }
-            (ChartDataState::Ready | ChartDataState::ReadyWithStaleError(_), Some(_), _, None)
-                if measured_body_height.is_none() =>
-            {
+            (ChartDataState::Ready, Some(_), _, None) if measured_body_height.is_none() => {
                 placeholder_text(
                     "正在计算图表布局...".to_owned(),
                     cx.theme().muted_foreground,
                 )
             }
-            (ChartDataState::Ready | ChartDataState::ReadyWithStaleError(_), Some(_), _, None) => {
+            (ChartDataState::Ready, Some(_), _, None) => {
                 placeholder_text("窗口高度不足，无法显示图表".to_owned(), cx.theme().danger)
             }
-            (ChartDataState::Empty, ..) => {
+            (ChartDataState::Empty | ChartDataState::Failed, ..) => {
                 placeholder_text("暂无行情数据".to_owned(), cx.theme().muted_foreground)
-            }
-            (ChartDataState::Failed(error), ..) => {
-                placeholder_text(error.to_owned(), cx.theme().danger)
             }
             (ChartDataState::Loading, ..) | (_, None, _, _) => {
                 placeholder_text("正在获取行情图...".to_owned(), cx.theme().muted_foreground)
@@ -1208,7 +1283,7 @@ impl MarketPanel {
 
         let Some(book) = &self.order_book else {
             let (message, color) = match &self.order_book_error {
-                Some(error) => (error.clone(), cx.theme().danger),
+                Some(_) => ("暂无盘口数据".to_owned(), cx.theme().muted_foreground),
                 None => ("正在获取盘口...".to_owned(), cx.theme().muted_foreground),
             };
             return card.child(placeholder_text(message, color));
@@ -1297,15 +1372,6 @@ impl MarketPanel {
                 .child(div().text_xs().text_color(muted).child(spread)),
         );
         card = card.child(bids);
-        if let Some(error) = &self.order_book_error {
-            card = card.child(
-                div()
-                    .px_1()
-                    .text_xs()
-                    .text_color(cx.theme().danger)
-                    .child(format!("刷新失败：{error}")),
-            );
-        }
         card
     }
 
@@ -1672,9 +1738,11 @@ fn placeholder_text(message: String, color: Hsla) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
+        .min_w_0()
+        .overflow_hidden()
         .text_sm()
         .text_color(color)
-        .child(message)
+        .child(div().min_w_0().truncate().child(message))
         .into_any_element()
 }
 
@@ -1685,10 +1753,18 @@ impl Render for MarketPanel {
         let status = self.status.text();
         let is_error = self.status.is_error();
 
+        let alert_message = self.exchange_alert_message();
+        let alert_visible =
+            visible_exchange_alert(alert_message.as_deref(), self.dismissed_alert.as_deref())
+                .map(str::to_owned);
+
         let mut root = v_flex().size_full().p_4().gap_3();
         if has_exchange {
             // 实时行情与 K 线依赖服务端代理外部行情源；未登录时也可通过公开
             // 接口默认展示 BTC/USDT 行情图。
+            if let Some(message) = alert_visible {
+                root = root.child(self.exchange_alert_banner(message, cx));
+            }
             root = root
                 .child(self.ticker_bar(cx))
                 .child(self.market_workspace(window, cx));
@@ -1725,6 +1801,13 @@ impl Render for MarketPanel {
                     .child(status),
             );
         }
+        #[cfg(test)]
+        let root = {
+            let probe = self.chart_layout_probe.clone();
+            root.on_children_prepainted(move |bounds, _, _| {
+                probe.borrow_mut().root_children = bounds.to_vec();
+            })
+        };
         root
     }
 }
@@ -1753,7 +1836,8 @@ mod tests {
     };
     use super::{
         MARKET_WORKSPACE_HEIGHT, MarketPanel, OrderBookLiveState, TickerBanner, cumulative_depths,
-        depth_ratio, order_book_live_state, ticker_banner,
+        depth_ratio, exchange_alert_message, order_book_live_state, ticker_banner,
+        visible_exchange_alert,
     };
     use crate::app::{MarketTab, Page, TradeApp};
     use crate::gateway::HttpGateway;
@@ -2164,13 +2248,118 @@ mod tests {
             }
         }
 
+        // 真实最小窗口（960x760）完整 Spot 页面注入交易所错误：通知条可见，
+        // 页面不产生纵向溢出，图表主体不落入“窗口高度不足”占位。
+        let long_error =
+            "行情源暂时不可用，请稍后重试（EXCHANGE_UNAVAILABLE）：这是一条用于验证截断的较长错误文案"
+                .to_owned();
+        app.update(cx, |app, cx| {
+            app.market.update(cx, |panel, cx| {
+                panel.ticker = None;
+                panel.ticker_error = Some(long_error.clone());
+                panel.klines[0].error = Some(long_error.clone());
+                panel.order_book = None;
+                panel.order_book_error = Some(long_error.clone());
+                panel.dismissed_alert = None;
+                panel.hovered_kline = None;
+                let mut probe = panel.chart_layout_probe.borrow_mut();
+                probe.alert_bounds = None;
+                probe.alert_close_bounds = None;
+                probe.root_children.clear();
+                drop(probe);
+                cx.notify();
+            });
+            cx.notify();
+        });
+        for _ in 0..3 {
+            app.update(cx, |_, cx| cx.notify());
+            draw_window_frame(window, cx)?;
+        }
+        let (alert_bounds, close_bounds, body_bounds, app_body_height, root_children) = market
+            .read_with(cx, |panel, _| {
+                let probe = panel.chart_layout_probe.borrow();
+                (
+                    probe.alert_bounds,
+                    probe.alert_close_bounds,
+                    probe.body_bounds,
+                    panel.chart_body_height.get(),
+                    probe.root_children.clone(),
+                )
+            });
+        let alert_bounds =
+            alert_bounds.ok_or("trade app did not paint exchange alert banner at 960x760")?;
+        let close_bounds =
+            close_bounds.ok_or("trade app did not paint alert close button at 960x760")?;
+        let alert_left = alert_bounds.origin.x.as_f32();
+        let alert_top = alert_bounds.origin.y.as_f32();
+        let alert_right = alert_left + alert_bounds.size.width.as_f32();
+        let alert_bottom = alert_top + alert_bounds.size.height.as_f32();
+        if alert_bounds.size.width.as_f32() <= 0.0
+            || alert_bounds.size.height.as_f32() <= 0.0
+            || alert_left < 15.5
+            || alert_right > 944.5
+            || alert_top < 0.0
+            || alert_bottom > 760.5
+        {
+            return Err(format!(
+                "trade app alert banner {alert_left:.1}..={alert_right:.1} x {alert_top:.1}..={alert_bottom:.1} escaped 960x760 panel bounds"
+            ));
+        }
+        let close_left = close_bounds.origin.x.as_f32();
+        let close_top = close_bounds.origin.y.as_f32();
+        let close_right = close_left + close_bounds.size.width.as_f32();
+        let close_bottom = close_top + close_bounds.size.height.as_f32();
+        if close_bounds.size.width.as_f32() <= 0.0
+            || close_bounds.size.height.as_f32() <= 0.0
+            || close_left < alert_left - 0.5
+            || close_right > alert_right + 0.5
+            || close_top < alert_top - 0.5
+            || close_bottom > alert_bottom + 0.5
+        {
+            return Err(format!(
+                "trade app alert close button {close_left:.1}..={close_right:.1} x {close_top:.1}..={close_bottom:.1} escaped banner {alert_left:.1}..={alert_right:.1} x {alert_top:.1}..={alert_bottom:.1}"
+            ));
+        }
+        let app_body_height = app_body_height
+            .ok_or("trade app did not measure chart body height at 960x760 with alert banner")?;
+        if chart_layout(app_body_height).is_none() {
+            return Err(format!(
+                "exchange alert at 960x760 pushed chart body to {app_body_height:.1}px and triggered insufficient-height placeholder"
+            ));
+        }
+        let body_bounds =
+            body_bounds.ok_or("trade app did not expose chart body bounds at 960x760")?;
+        let body_top = body_bounds.origin.y.as_f32();
+        let body_bottom = body_top + body_bounds.size.height.as_f32();
+        if body_bounds.size.height.as_f32() <= 0.0 || body_top < 0.0 || body_bottom > 760.5 {
+            return Err(format!(
+                "trade app chart body {body_top:.1}..={body_bottom:.1} overflowed 960x760 with alert banner"
+            ));
+        }
+        if root_children.is_empty() {
+            return Err("trade app did not expose market panel child bounds at 960x760".to_owned());
+        }
+        for (index, bounds) in root_children.iter().enumerate() {
+            let left = bounds.origin.x.as_f32();
+            let top = bounds.origin.y.as_f32();
+            let right = left + bounds.size.width.as_f32();
+            let bottom = top + bounds.size.height.as_f32();
+            if left < -0.5 || top < -0.5 || right > 960.5 || bottom > 760.5 {
+                return Err(format!(
+                    "trade app market child {index} bounds {left:.1}..={right:.1} x {top:.1}..={bottom:.1} overflowed 960x760 with alert banner"
+                ));
+            }
+        }
+
         window
             .update(cx, |_, window, _| window.remove_window())
             .map_err(|error| error.to_string())?;
         eprintln!(
-            "headless 960px TradeApp check: chart_header_width={:.1}px period_buttons={} hourly_rows=4+2",
+            "headless 960px TradeApp check: chart_header_width={:.1}px period_buttons={} hourly_rows=4+2 alert_body={:.1}px panel_children={}",
             header.size.width.as_f32(),
-            period_tabs.len()
+            period_tabs.len(),
+            app_body_height,
+            root_children.len()
         );
         Ok(())
     }
@@ -2373,6 +2562,94 @@ mod tests {
             }
         }
 
+        // 页眉错误通知：长文案在最小宽度下截断不溢出，关闭后隐藏且恢复后重置。
+        resize_and_draw(window, &panel, 960.0, 760.0, cx).await?;
+        let long_error =
+            "行情源暂时不可用，请稍后重试（EXCHANGE_UNAVAILABLE）：这是一条用于验证截断的较长错误文案"
+                .to_owned();
+        panel.update(cx, |panel, cx| {
+            panel.ticker = None;
+            panel.ticker_error = Some(long_error.clone());
+            panel.klines[0].series = None;
+            panel.klines[0].error = Some(long_error.clone());
+            panel.order_book = None;
+            panel.order_book_error = Some(long_error.clone());
+            panel.dismissed_alert = None;
+            panel.chart_tab = super::ChartTab::Intraday;
+            panel.hovered_kline = None;
+            let mut probe = panel.chart_layout_probe.borrow_mut();
+            probe.alert_bounds = None;
+            probe.alert_close_bounds = None;
+            drop(probe);
+            cx.notify();
+        });
+        draw_frames(window, &panel, cx).await?;
+        let alert_body = require_chart_body(chart_body(&panel, cx), "alert banner")?;
+        if (alert_body - standard_body).abs() > 0.5 {
+            return Err(format!(
+                "alert banner changed chart body to {alert_body:.1}px instead of {standard_body:.1}px"
+            ));
+        }
+        let (alert_bounds, close_bounds) = panel.read_with(cx, |panel, _| {
+            let probe = panel.chart_layout_probe.borrow();
+            (probe.alert_bounds, probe.alert_close_bounds)
+        });
+        let alert_bounds = alert_bounds.ok_or("exchange alert banner did not paint")?;
+        let close_bounds = close_bounds.ok_or("exchange alert close button did not paint")?;
+        let alert_left = alert_bounds.origin.x.as_f32();
+        let alert_right = alert_left + alert_bounds.size.width.as_f32();
+        if alert_bounds.size.width.as_f32() <= 0.0 || alert_left < 15.5 || alert_right > 944.5 {
+            return Err(format!(
+                "exchange alert banner bounds {alert_left:.1}..={alert_right:.1} escaped panel padding at 960px"
+            ));
+        }
+        let close_left = close_bounds.origin.x.as_f32();
+        let close_right = close_left + close_bounds.size.width.as_f32();
+        if close_bounds.size.width.as_f32() <= 0.0
+            || close_left < alert_left - 0.5
+            || close_right > alert_right + 0.5
+        {
+            return Err(format!(
+                "exchange alert close button bounds {close_left:.1}..={close_right:.1} escaped banner {alert_left:.1}..={alert_right:.1}"
+            ));
+        }
+        let close_center = point(
+            px(close_left + close_bounds.size.width.as_f32() / 2.0),
+            px(close_bounds.origin.y.as_f32() + close_bounds.size.height.as_f32() / 2.0),
+        );
+        click_at(window, close_center, cx)?;
+        let dismissed = panel.read_with(cx, |panel, _| panel.dismissed_alert.clone());
+        if dismissed.as_deref() != Some(long_error.as_str()) {
+            return Err(format!(
+                "clicking alert close button recorded {dismissed:?} instead of the alert message"
+            ));
+        }
+        panel.update(cx, |panel, cx| {
+            let mut probe = panel.chart_layout_probe.borrow_mut();
+            probe.alert_bounds = None;
+            probe.alert_close_bounds = None;
+            drop(probe);
+            cx.notify();
+        });
+        draw_frame(window, &panel, cx)?;
+        if panel.read_with(cx, |panel, _| {
+            panel.chart_layout_probe.borrow().alert_bounds.is_some()
+        }) {
+            return Err("exchange alert banner remained visible after manual close".to_owned());
+        }
+        panel.update(cx, |panel, cx| {
+            panel.ticker_error = None;
+            panel.order_book_error = None;
+            for state in &mut panel.klines {
+                state.error = None;
+            }
+            panel.reset_dismissed_alert_if_recovered();
+            cx.notify();
+        });
+        if panel.read_with(cx, |panel, _| panel.dismissed_alert.is_some()) {
+            return Err("exchange alert dismissal was not reset after recovery".to_owned());
+        }
+
         window
             .update(cx, |_, window, _| window.remove_window())
             .map_err(|error| error.to_string())?;
@@ -2457,28 +2734,42 @@ mod tests {
     fn maps_ticker_state_to_banner_variants() {
         // 已连接但首次请求尚未返回时显示“正在获取”。
         assert_eq!(ticker_banner(None, None), TickerBanner::Loading);
-        // 首次请求失败时展示失败原因，而不是停在加载中。
-        assert_eq!(
-            ticker_banner(None, Some("网络错误")),
-            TickerBanner::Failed("网络错误")
-        );
+        // 首次请求失败时进入失败态，错误文案由页眉通知条统一展示。
+        assert_eq!(ticker_banner(None, Some("网络错误")), TickerBanner::Failed);
 
         let ticker = sample_ticker();
         assert_eq!(
             ticker_banner(Some(&ticker), None),
-            TickerBanner::Ready {
-                ticker: &ticker,
-                stale_error: None,
-            }
+            TickerBanner::Ready(&ticker)
         );
-        // 已拿到快照后刷新失败：保留上次价格并附加失败提示。
+        // 已拿到快照后刷新失败：保留上次价格展示，不重复拼接错误提示。
         assert_eq!(
             ticker_banner(Some(&ticker), Some("行情源暂时不可用，请稍后重试")),
-            TickerBanner::Ready {
-                ticker: &ticker,
-                stale_error: Some("行情源暂时不可用，请稍后重试"),
-            }
+            TickerBanner::Ready(&ticker)
         );
+    }
+
+    #[test]
+    fn aggregates_unique_exchange_alert_messages() {
+        assert_eq!(exchange_alert_message([None, None, None]), None);
+        assert_eq!(exchange_alert_message([Some("  "), Some(""), None]), None);
+        assert_eq!(
+            exchange_alert_message([Some(" 行情源不可用 "), Some("行情源不可用"), None]),
+            Some("行情源不可用".to_owned())
+        );
+        assert_eq!(
+            exchange_alert_message([Some("ticker 失败"), Some("kline 失败"), Some("depth 失败")]),
+            Some("ticker 失败；kline 失败；depth 失败".to_owned())
+        );
+    }
+
+    #[test]
+    fn dismissed_alert_hides_only_matching_message() {
+        assert_eq!(visible_exchange_alert(Some("A"), None), Some("A"));
+        assert_eq!(visible_exchange_alert(Some("A"), Some("A")), None);
+        // 错误文案变化时重新提醒。
+        assert_eq!(visible_exchange_alert(Some("B"), Some("A")), Some("B"));
+        assert_eq!(visible_exchange_alert(None, Some("A")), None);
     }
 
     #[test]
