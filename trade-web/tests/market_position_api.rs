@@ -840,8 +840,8 @@ async fn exchange_klines_defaults_to_binance_btc_usdt_one_minute() {
     assert_eq!(series["items"][0]["open"], "44310.99");
     assert_eq!(series["items"][0]["close"], "44350.25");
 
-    // 显式指定 5 分钟、1 小时周期都能正常返回。
-    for interval in ["5m", "1h"] {
+    // 显式指定 5 分钟、15 分钟、1 小时、4 小时与日线周期都能正常返回。
+    for interval in ["5m", "15m", "1h", "4h", "1d"] {
         let (status, _, series) = call(
             &app,
             Method::GET,

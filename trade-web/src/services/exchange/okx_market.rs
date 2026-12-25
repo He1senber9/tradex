@@ -72,6 +72,18 @@ fn okx_inst_id(symbol: &str) -> String {
     }
 }
 
+/// 映射领域周期到 OKX K 线 `bar` 参数。
+fn okx_bar(interval: KlineInterval) -> &'static str {
+    match interval {
+        KlineInterval::OneMinute => "1m",
+        KlineInterval::FiveMinutes => "5m",
+        KlineInterval::FifteenMinutes => "15m",
+        KlineInterval::OneHour => "1H",
+        KlineInterval::FourHours => "4H",
+        KlineInterval::OneDay => "1D",
+    }
+}
+
 impl ExchangeMarketSource for OkxMarketSource {
     fn ticker(
         &self,
@@ -116,12 +128,7 @@ impl ExchangeMarketSource for OkxMarketSource {
     ) -> BoxFuture<'_, Result<Vec<ExchangeKline>, AppError>> {
         let inst_id = okx_inst_id(&symbol);
         Box::pin(async move {
-            let bar = match interval {
-                KlineInterval::OneMinute => "1m",
-                KlineInterval::FiveMinutes => "5m",
-                KlineInterval::OneHour => "1H",
-                KlineInterval::OneDay => "1D",
-            };
+            let bar = okx_bar(interval);
             let payload = self
                 .get_data(
                     OKX_CANDLES_PATH,
@@ -250,4 +257,21 @@ fn parse_text(raw: &str, scale: u32) -> Result<Decimal, AppError> {
     Decimal::from_str(raw.trim())
         .map(|value| value.round_dp(scale))
         .map_err(|error| AppError::ExchangeUnavailable(error.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use trade_domain::models::market::KlineInterval;
+
+    use super::okx_bar;
+
+    #[test]
+    fn maps_all_kline_intervals_to_okx_bar_codes() {
+        assert_eq!(okx_bar(KlineInterval::OneMinute), "1m");
+        assert_eq!(okx_bar(KlineInterval::FiveMinutes), "5m");
+        assert_eq!(okx_bar(KlineInterval::FifteenMinutes), "15m");
+        assert_eq!(okx_bar(KlineInterval::OneHour), "1H");
+        assert_eq!(okx_bar(KlineInterval::FourHours), "4H");
+        assert_eq!(okx_bar(KlineInterval::OneDay), "1D");
+    }
 }

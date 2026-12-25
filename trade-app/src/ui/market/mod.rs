@@ -1,9 +1,9 @@
 //! 行情报价面板。
 //!
 //! 顶部展示币安交易所的实时行情（默认 `BTC-USDT`，每 5 秒自动刷新）以及
-//! `BTC-USDT` 的分时图与 1 分钟、5 分钟和 1 小时 K 线图，下方展示分页行情列表，支持
-//! 新建、编辑和删除报价。所有网络调用均通过 [`Context::spawn`] 在后台执行器
-//! 中运行。
+//! `BTC-USDT` 的分时图与 1 分钟、5 分钟、15 分钟、1 小时、4 小时和日线 K 线图，
+//! 下方展示分页行情列表，支持新建、编辑和删除报价。所有网络调用均通过
+//! [`Context::spawn`] 在后台执行器中运行。
 
 mod chart;
 mod indicators;
@@ -60,10 +60,13 @@ const TICKER_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 /// 分时图最新价光点动画帧间隔。
 const INTRADAY_PULSE_INTERVAL: Duration = Duration::from_millis(400);
 /// 行情页默认展示的 K 线周期。
-const KLINE_INTERVALS: [KlineInterval; 3] = [
+const KLINE_INTERVALS: [KlineInterval; 6] = [
     KlineInterval::OneMinute,
     KlineInterval::FiveMinutes,
+    KlineInterval::FifteenMinutes,
     KlineInterval::OneHour,
+    KlineInterval::FourHours,
+    KlineInterval::OneDay,
 ];
 /// 每个周期默认拉取的 K 线根数。
 const KLINE_LIMIT: u32 = 500;
@@ -210,7 +213,14 @@ impl ChartTab {
     fn label(self) -> &'static str {
         match self {
             Self::Intraday => "分时",
-            Self::Kline(interval) => interval.label(),
+            Self::Kline(interval) => match interval {
+                KlineInterval::OneMinute => "1分",
+                KlineInterval::FiveMinutes => "5分",
+                KlineInterval::FifteenMinutes => "15分",
+                KlineInterval::OneHour => "1时",
+                KlineInterval::FourHours => "4时",
+                KlineInterval::OneDay => "日线",
+            },
         }
     }
 }
@@ -337,6 +347,7 @@ struct ChartLayoutProbe {
     header_bounds: Option<Bounds<Pixels>>,
     body_bounds: Option<Bounds<Pixels>>,
     period_tabs: Vec<Bounds<Pixels>>,
+    symbol_tabs: Vec<Bounds<Pixels>>,
     data_rows: [Vec<Bounds<Pixels>>; 2],
     alert_bounds: Option<Bounds<Pixels>>,
     alert_close_bounds: Option<Bounds<Pixels>>,
@@ -1102,7 +1113,7 @@ impl MarketPanel {
         bar
     }
 
-    /// 渲染行情 K 线图：四个视图共用同一套头部、固定布局与绘制规则。
+    /// 渲染行情 K 线图：七个视图共用同一套头部、固定布局与绘制规则。
     fn kline_chart(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_interval = self.chart_tab.interval();
         let is_intraday = matches!(self.chart_tab, ChartTab::Intraday);
@@ -1113,12 +1124,17 @@ impl MarketPanel {
             .iter()
             .find(|state| state.interval == active_interval);
 
-        let mut tabs = h_flex().gap_1().items_center();
+        let mut tabs = h_flex()
+            .gap(px(if compact_toolbar { 2.0 } else { 4.0 }))
+            .items_center();
         let tab_options = [
             ChartTab::Intraday,
             ChartTab::Kline(KlineInterval::OneMinute),
             ChartTab::Kline(KlineInterval::FiveMinutes),
+            ChartTab::Kline(KlineInterval::FifteenMinutes),
             ChartTab::Kline(KlineInterval::OneHour),
+            ChartTab::Kline(KlineInterval::FourHours),
+            ChartTab::Kline(KlineInterval::OneDay),
         ];
         for (index, tab) in tab_options.into_iter().enumerate() {
             let selected = tab == self.chart_tab;
@@ -1146,7 +1162,7 @@ impl MarketPanel {
             })
         };
 
-        let mut symbol_tabs = h_flex().gap_1().items_center();
+        let mut symbol_tabs = h_flex().gap_1().items_center().flex_none();
         if self.symbol_options.len() > 1 {
             for (index, option) in self.symbol_options.iter().copied().enumerate() {
                 let active = self.market_symbol == option.symbol;
@@ -1168,6 +1184,13 @@ impl MarketPanel {
                 )));
             }
         }
+        #[cfg(test)]
+        let symbol_tabs = {
+            let probe = self.chart_layout_probe.clone();
+            symbol_tabs.on_children_prepainted(move |bounds, _, _| {
+                probe.borrow_mut().symbol_tabs = bounds.to_vec();
+            })
+        };
         let mut indicator_button = Button::new("toggle-indicators").xsmall().label("指标");
         indicator_button = if self.show_indicators {
             indicator_button.primary()
@@ -3267,7 +3290,9 @@ mod tests {
         let step = match interval {
             KlineInterval::OneMinute => 60,
             KlineInterval::FiveMinutes => 300,
+            KlineInterval::FifteenMinutes => 900,
             KlineInterval::OneHour => 3_600,
+            KlineInterval::FourHours => 14_400,
             KlineInterval::OneDay => 86_400,
         };
         let items = (0..count)
@@ -3648,17 +3673,35 @@ mod tests {
 
     fn require_chart_toolbar(
         header: Bounds<gpui_kit::Pixels>,
+        symbol_tabs: &[Bounds<gpui_kit::Pixels>],
+        expected_symbol_tabs: usize,
         period_tabs: &[Bounds<gpui_kit::Pixels>],
         indicator: Option<Bounds<gpui_kit::Pixels>>,
         label: &str,
     ) -> Result<(), String> {
-        if period_tabs.len() != 4 {
+        if symbol_tabs.len() != expected_symbol_tabs {
             return Err(format!(
-                "{label} rendered {} period buttons instead of 4",
+                "{label} rendered {} symbol buttons instead of {expected_symbol_tabs}",
+                symbol_tabs.len()
+            ));
+        }
+        if period_tabs.len() != 7 {
+            return Err(format!(
+                "{label} rendered {} period buttons instead of 7",
                 period_tabs.len()
             ));
         }
         let mut previous_right = f32::NEG_INFINITY;
+        for (index, bounds) in symbol_tabs.iter().copied().enumerate() {
+            require_inside(header, bounds, &format!("{label} symbol button {index}"))?;
+            let left = bounds.origin.x.as_f32();
+            if left < previous_right - 0.5 {
+                return Err(format!(
+                    "{label} symbol button {index} overlapped the previous control"
+                ));
+            }
+            previous_right = left + bounds.size.width.as_f32();
+        }
         for (index, bounds) in period_tabs.iter().copied().enumerate() {
             require_inside(header, bounds, &format!("{label} period button {index}"))?;
             let left = bounds.origin.x.as_f32();
@@ -4003,14 +4046,18 @@ mod tests {
 
         let market = app.read_with(cx, |app, _| app.market.clone());
         require_ticker_bar_layout(&market, cx, "ready", 6)?;
-        let (header, period_tabs) = market.read_with(cx, |panel, _| {
+        let (header, period_tabs, symbol_tabs) = market.read_with(cx, |panel, _| {
             let probe = panel.chart_layout_probe.borrow();
-            (probe.header_bounds, probe.period_tabs.clone())
+            (
+                probe.header_bounds,
+                probe.period_tabs.clone(),
+                probe.symbol_tabs.clone(),
+            )
         });
         let header = header.ok_or("trade app did not measure chart header bounds")?;
-        if period_tabs.len() != 4 {
+        if period_tabs.len() != 7 {
             return Err(format!(
-                "trade app rendered {} period buttons at 960px instead of 4",
+                "trade app rendered {} period buttons at 960px instead of 7",
                 period_tabs.len()
             ));
         }
@@ -4043,7 +4090,14 @@ mod tests {
         });
         let indicator_bounds =
             indicator_bounds.ok_or("trade app did not expose indicator button bounds at 960px")?;
-        require_inside(header, indicator_bounds, "indicator button")?;
+        require_chart_toolbar(
+            header,
+            &symbol_tabs,
+            2,
+            &period_tabs,
+            Some(indicator_bounds),
+            "960px chart header",
+        )?;
         let workspace_bounds =
             workspace_bounds.ok_or("trade app did not expose chart workspace bounds at 960px")?;
         require_bounds_inside_window(workspace_bounds, 960.0, 760.0, "narrow workspace")?;
@@ -4160,7 +4214,10 @@ mod tests {
             super::ChartTab::Intraday,
             super::ChartTab::Kline(KlineInterval::OneMinute),
             super::ChartTab::Kline(KlineInterval::FiveMinutes),
+            super::ChartTab::Kline(KlineInterval::FifteenMinutes),
             super::ChartTab::Kline(KlineInterval::OneHour),
+            super::ChartTab::Kline(KlineInterval::FourHours),
+            super::ChartTab::Kline(KlineInterval::OneDay),
         ];
         for (index, expected) in expected_tabs.into_iter().enumerate() {
             let bounds = period_tabs[index];
@@ -4521,6 +4578,7 @@ mod tests {
                 trade_bounds,
                 workspace_bounds,
                 header_bounds,
+                symbol_tabs,
                 period_tabs,
                 indicator_bounds,
                 children,
@@ -4530,6 +4588,7 @@ mod tests {
                     probe.trade_panel_bounds,
                     probe.workspace_bounds,
                     probe.header_bounds,
+                    probe.symbol_tabs.clone(),
                     probe.period_tabs.clone(),
                     probe.indicator_button_bounds,
                     probe.root_children.clone(),
@@ -4573,6 +4632,8 @@ mod tests {
             )?;
             require_chart_toolbar(
                 header_bounds,
+                &symbol_tabs,
+                2,
                 &period_tabs,
                 indicator_bounds,
                 &format!("{width:.0}px chart header"),

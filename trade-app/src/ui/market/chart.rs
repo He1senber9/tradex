@@ -222,11 +222,14 @@ pub(super) fn format_rsi_value(value: f32) -> String {
 
 /// 按周期格式化 UTC 时间标签。
 ///
-/// 分时、1 分钟与 5 分钟为 `HH:MM`，1 小时为 `MM-DD HH:MM`。
+/// 分时与分钟周期（1 分钟、5 分钟、15 分钟）为 `HH:MM`，
+/// 小时周期（1 小时、4 小时）为 `MM-DD HH:MM`，日线为 `MM-DD`。
 pub(super) fn chart_time_label(interval: KlineInterval, time: DateTime<Utc>) -> String {
     match interval {
-        KlineInterval::OneMinute | KlineInterval::FiveMinutes => time.format("%H:%M").to_string(),
-        KlineInterval::OneHour => time.format("%m-%d %H:%M").to_string(),
+        KlineInterval::OneMinute | KlineInterval::FiveMinutes | KlineInterval::FifteenMinutes => {
+            time.format("%H:%M").to_string()
+        }
+        KlineInterval::OneHour | KlineInterval::FourHours => time.format("%m-%d %H:%M").to_string(),
         KlineInterval::OneDay => time.format("%m-%d").to_string(),
     }
 }
@@ -536,12 +539,11 @@ fn mapping_for_bounds(
 
 /// 根据周期和 K 线数量计算横轴标签步长，避免底部时间标签过密。
 ///
-/// 分钟周期保留约 5 个标签，小时周期标签较长，只保留约 4 个。
+/// 分钟周期保留约 5 个标签，小时/日线周期标签较长，只保留约 4 个。
 pub(super) fn kline_tick_margin(interval: KlineInterval, count: usize) -> usize {
     let target = match interval {
-        KlineInterval::OneMinute | KlineInterval::FiveMinutes => 5,
-        KlineInterval::OneHour => 4,
-        KlineInterval::OneDay => 4,
+        KlineInterval::OneMinute | KlineInterval::FiveMinutes | KlineInterval::FifteenMinutes => 5,
+        KlineInterval::OneHour | KlineInterval::FourHours | KlineInterval::OneDay => 4,
     };
     (count / target).max(1)
 }
@@ -2274,17 +2276,38 @@ mod tests {
         assert_eq!(chart_time_label(KlineInterval::OneMinute, time), "08:00");
         assert_eq!(chart_time_label(KlineInterval::FiveMinutes, time), "08:00");
         assert_eq!(
+            chart_time_label(KlineInterval::FifteenMinutes, time),
+            "08:00"
+        );
+        assert_eq!(
             chart_time_label(KlineInterval::OneHour, time),
             "12-18 08:00"
         );
+        assert_eq!(
+            chart_time_label(KlineInterval::FourHours, time),
+            "12-18 08:00"
+        );
+        assert_eq!(chart_time_label(KlineInterval::OneDay, time), "12-18");
         let day_boundary = Utc.with_ymd_and_hms(2026, 12, 19, 0, 5, 0).unwrap();
         assert_eq!(
             chart_time_label(KlineInterval::OneMinute, day_boundary),
             "00:05"
         );
         assert_eq!(
+            chart_time_label(KlineInterval::FifteenMinutes, day_boundary),
+            "00:05"
+        );
+        assert_eq!(
             chart_time_label(KlineInterval::OneHour, day_boundary),
             "12-19 00:05"
+        );
+        assert_eq!(
+            chart_time_label(KlineInterval::FourHours, day_boundary),
+            "12-19 00:05"
+        );
+        assert_eq!(
+            chart_time_label(KlineInterval::OneDay, day_boundary),
+            "12-19"
         );
     }
 
@@ -2608,7 +2631,10 @@ mod tests {
     fn keeps_kline_axis_labels_sparse_and_shares_tick_x() {
         assert_eq!(kline_tick_margin(KlineInterval::OneMinute, 60), 12);
         assert_eq!(kline_tick_margin(KlineInterval::FiveMinutes, 60), 12);
+        assert_eq!(kline_tick_margin(KlineInterval::FifteenMinutes, 60), 12);
         assert_eq!(kline_tick_margin(KlineInterval::OneHour, 60), 15);
+        assert_eq!(kline_tick_margin(KlineInterval::FourHours, 60), 15);
+        assert_eq!(kline_tick_margin(KlineInterval::OneDay, 60), 15);
         assert_eq!(kline_tick_margin(KlineInterval::OneMinute, 2), 1);
 
         let items: Vec<_> = (0..60)

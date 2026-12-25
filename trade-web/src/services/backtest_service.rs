@@ -365,9 +365,12 @@ impl BacktestService {
             }
         };
         let step_ms = match interval {
+            KlineInterval::OneMinute => 60_000,
+            KlineInterval::FiveMinutes => 300_000,
+            KlineInterval::FifteenMinutes => 900_000,
             KlineInterval::OneHour => 3_600_000,
+            KlineInterval::FourHours => 14_400_000,
             KlineInterval::OneDay => 86_400_000,
-            _ => 3_600_000,
         };
         let start_ms = start.timestamp_millis();
         let end_ms = end.timestamp_millis();
