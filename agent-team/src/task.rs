@@ -124,10 +124,7 @@ pub fn create_task(
             }
             Err(classify_error) => {
                 // 未知名称若不存在，保留“基线分支不存在”的既有错误语义。
-                if let Err(missing_error) = git::resolve_branch_start_point(repo_root, &base_branch)
-                {
-                    return Err(missing_error);
-                }
+                let _ = git::resolve_branch_start_point(repo_root, &base_branch)?;
                 return Err(classify_error);
             }
         }
