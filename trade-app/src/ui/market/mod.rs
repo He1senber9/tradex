@@ -19,7 +19,9 @@ use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::searchable_list::{
+    SearchableListDelegate, SearchableListItem, SearchableVec,
+};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::table::TableState;
 use gpui_kit::component::{IndexPath, Sizable as _, h_flex, v_flex};
@@ -377,6 +379,7 @@ struct ChartLayoutProbe {
     trade_panel_bounds: Option<Bounds<Pixels>>,
     trade_side_buttons: [Option<Bounds<Pixels>>; 2],
     trade_order_type_trigger: Option<Bounds<Pixels>>,
+    trade_order_type_options: Vec<(String, Bounds<Pixels>)>,
     trade_field_labels: Vec<String>,
     trade_info_labels: Vec<String>,
     trade_info_values: Vec<String>,
@@ -387,6 +390,75 @@ struct ChartLayoutProbe {
     trade_panel_row3_children: Vec<Bounds<Pixels>>,
     trade_panel_row_bounds: [Option<Bounds<Pixels>>; 3],
     bottom_panel_bounds: Option<Bounds<Pixels>>,
+}
+
+/// 订单类型下拉选项委托：保持 [`SearchableVec`] 行为，测试构建时记录弹出选项 bounds。
+struct TradeOrderTypeOptions {
+    items: SearchableVec<&'static str>,
+    #[cfg(test)]
+    probe: Rc<RefCell<ChartLayoutProbe>>,
+}
+
+impl SearchableListDelegate for TradeOrderTypeOptions {
+    type Item = &'static str;
+
+    fn items_count(&self, section: usize) -> usize {
+        self.items.items_count(section)
+    }
+
+    fn item(&self, ix: IndexPath) -> Option<&Self::Item> {
+        self.items.item(ix)
+    }
+
+    fn position<V>(&self, value: &V) -> Option<IndexPath>
+    where
+        Self::Item: SearchableListItem<Value = V>,
+        V: PartialEq,
+    {
+        self.items.position(value)
+    }
+
+    fn perform_search(&mut self, query: &str, window: &mut Window, cx: &mut App) -> Task<()> {
+        self.items.perform_search(query, window, cx)
+    }
+
+    #[cfg(test)]
+    fn render_item(
+        &self,
+        ix: IndexPath,
+        item: &Self::Item,
+        checked: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let content = self.items.render_item(ix, item, checked, window, cx);
+        content.or_else(|| {
+            let probe = self.probe.clone();
+            let label = *item;
+            Some(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .truncate()
+                    .child(label)
+                    .on_prepaint(move |bounds, _, _| {
+                        let mut probe = probe.borrow_mut();
+                        if let Some((_, existing)) = probe
+                            .trade_order_type_options
+                            .iter_mut()
+                            .find(|(existing, _)| existing == label)
+                        {
+                            *existing = bounds;
+                        } else {
+                            probe
+                                .trade_order_type_options
+                                .push((label.to_owned(), bounds));
+                        }
+                    })
+                    .into_any_element(),
+            )
+        })
+    }
 }
 
 /// 行情报价管理视图。
@@ -443,7 +515,7 @@ pub struct MarketPanel {
     /// 右侧交易面板当前订单类型。
     trade_order_type: TradeOrderType,
     /// 右侧交易面板订单类型下拉状态。
-    trade_order_type_select: Entity<SelectState<SearchableVec<&'static str>>>,
+    trade_order_type_select: Entity<SelectState<TradeOrderTypeOptions>>,
     /// 监听订单类型下拉确认事件。
     _trade_order_type_subscription: Subscription,
     /// 右侧交易面板可编辑价格输入。
@@ -544,12 +616,20 @@ impl MarketPanel {
         let change_percent = cx.new(|cx| InputState::new(window, cx).placeholder("涨跌幅 %"));
         let trade_price = cx.new(|cx| InputState::new(window, cx).placeholder("价格"));
         let trade_quantity = cx.new(|cx| InputState::new(window, cx).placeholder("0.00"));
+        #[cfg(test)]
+        let chart_layout_probe = Rc::new(RefCell::new(ChartLayoutProbe::default()));
+        #[cfg(test)]
+        let option_probe = chart_layout_probe.clone();
         let trade_order_type_select = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(vec![
-                    TradeOrderType::Limit.label(),
-                    TradeOrderType::Market.label(),
-                ]),
+                TradeOrderTypeOptions {
+                    items: SearchableVec::new(vec![
+                        TradeOrderType::Limit.label(),
+                        TradeOrderType::Market.label(),
+                    ]),
+                    #[cfg(test)]
+                    probe: option_probe.clone(),
+                },
                 Some(IndexPath::new(0)),
                 window,
                 cx,
@@ -558,7 +638,7 @@ impl MarketPanel {
         let trade_order_type_subscription = cx.subscribe_in(
             &trade_order_type_select,
             window,
-            |panel, _select, event: &SelectEvent<SearchableVec<&'static str>>, window, cx| {
+            |panel, _select, event: &SelectEvent<TradeOrderTypeOptions>, window, cx| {
                 if let SelectEvent::Confirm(Some(label)) = event
                     && let Some(kind) = TradeOrderType::from_label(label)
                 {
@@ -615,7 +695,7 @@ impl MarketPanel {
             chart_plot: Rc::new(Cell::new(CandlePlot::default())),
             chart_body_height: Rc::new(Cell::new(None)),
             #[cfg(test)]
-            chart_layout_probe: Rc::new(RefCell::new(ChartLayoutProbe::default())),
+            chart_layout_probe,
             hovered_kline: None,
             order_book: None,
             order_book_error: None,
@@ -2128,6 +2208,7 @@ impl MarketPanel {
         #[cfg(test)]
         {
             let mut probe = self.chart_layout_probe.borrow_mut();
+            probe.trade_order_type_options.clear();
             probe.trade_field_labels = vec![
                 "类型".to_owned(),
                 "价格 (USDT)".to_owned(),
@@ -4178,6 +4259,7 @@ mod tests {
             field_labels,
             info_labels,
             info_values,
+            display_symbol,
         ) = panel.read_with(cx, |panel, _| {
             let probe = panel.chart_layout_probe.borrow();
             (
@@ -4192,8 +4274,14 @@ mod tests {
                 probe.trade_field_labels.clone(),
                 probe.trade_info_labels.clone(),
                 probe.trade_info_values.clone(),
+                panel.display_symbol,
             )
         });
+        let base_asset = display_symbol
+            .split('/')
+            .next()
+            .filter(|asset| !asset.is_empty())
+            .unwrap_or(display_symbol);
         if row1.is_empty() || row2.is_empty() || row3.is_empty() {
             return Err(format!(
                 "{label} did not expose all three trade panel rows (row1={}, row2={}, row3={})",
@@ -4250,9 +4338,15 @@ mod tests {
                 row3.len()
             ));
         }
-        if field_labels != ["类型", "价格 (USDT)", "数量 (BTC)", "比例"] {
+        let expected_field_labels = vec![
+            "类型".to_owned(),
+            "价格 (USDT)".to_owned(),
+            format!("数量 ({base_asset})"),
+            "比例".to_owned(),
+        ];
+        if field_labels != expected_field_labels {
             return Err(format!(
-                "{label} rendered unexpected parameter labels {field_labels:?}"
+                "{label} rendered unexpected parameter labels {field_labels:?} for {display_symbol}"
             ));
         }
         if info_labels != ["可用余额", "可买数量", "预估手续费", "当前仓位", "订单价值"]
@@ -4261,14 +4355,15 @@ mod tests {
                 "{label} rendered unexpected trade info labels {info_labels:?}"
             ));
         }
+        let expected_max_buy = format!("-- {base_asset}");
         if info_values.len() != 5
             || info_values[0] != "-- USDT"
-            || info_values[1] != "-- BTC"
+            || info_values[1] != expected_max_buy
             || !info_values[2].ends_with(" USDT")
             || !info_values[4].ends_with(" USDT")
         {
             return Err(format!(
-                "{label} rendered unexpected trade info values {info_values:?}"
+                "{label} rendered unexpected trade info values {info_values:?} for {display_symbol}"
             ));
         }
         let order_type_trigger = order_type_trigger
@@ -4673,6 +4768,107 @@ mod tests {
             trade_panel_bounds.ok_or("trade app did not render trade panel at 960px")?;
         require_bounds_inside_window(trade_panel_bounds, 960.0, 760.0, "narrow trade panel")?;
         require_trade_panel_controls(&market, cx, trade_panel_bounds, "960px trade panel")?;
+
+        // 最小窗口下展开订单类型下拉：弹出选项须可见、位于窗口内，并可用鼠标点击切换。
+        let center = |bounds: Bounds<gpui_kit::Pixels>| {
+            point(
+                px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0),
+                px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0),
+            )
+        };
+        let read_order_type_options = |market: &Entity<MarketPanel>, cx: &AsyncApp| {
+            market.read_with(cx, |panel, _| {
+                panel
+                    .chart_layout_probe
+                    .borrow()
+                    .trade_order_type_options
+                    .clone()
+            })
+        };
+        let option_bounds = |options: &[(String, Bounds<gpui_kit::Pixels>)], label: &str| {
+            options
+                .iter()
+                .find(|(existing, _)| existing == label)
+                .map(|(_, bounds)| *bounds)
+                .ok_or_else(|| {
+                    format!("order type dropdown did not expose {label:?} option bounds")
+                })
+        };
+        let order_type_trigger = market.read_with(cx, |panel, _| {
+            panel.chart_layout_probe.borrow().trade_order_type_trigger
+        });
+        let order_type_trigger =
+            order_type_trigger.ok_or("960px trade panel did not expose order type trigger")?;
+        click_at(window, center(order_type_trigger), cx)?;
+        draw_frame(window, &market, cx)?;
+        draw_frame(window, &market, cx)?;
+        let options = read_order_type_options(&market, cx);
+        let limit_option = option_bounds(&options, "限价单")?;
+        let market_option = option_bounds(&options, "市价单")?;
+        for (option_label, bounds) in [("限价单", limit_option), ("市价单", market_option)] {
+            if bounds.size.width.as_f32() <= 0.0 || bounds.size.height.as_f32() <= 0.0 {
+                return Err(format!(
+                    "order type option {option_label:?} had empty bounds {bounds:?}"
+                ));
+            }
+            require_bounds_inside_window(
+                bounds,
+                960.0,
+                760.0,
+                &format!("order type option {option_label}"),
+            )?;
+        }
+        if market_option.origin.y.as_f32() <= limit_option.origin.y.as_f32() {
+            return Err(format!(
+                "order type dropdown options were not stacked in order: limit={limit_option:?} market={market_option:?}"
+            ));
+        }
+        click_at(window, center(market_option), cx)?;
+        draw_frame(window, &market, cx)?;
+        draw_frame(window, &market, cx)?;
+        let (selected_type, selected_price) = market.read_with(cx, |panel, cx| {
+            (
+                panel.trade_order_type,
+                panel.trade_price.read(cx).value().to_string(),
+            )
+        });
+        if selected_type != TradeOrderType::Market || selected_price != "市价" {
+            return Err(format!(
+                "clicking 市价单 option did not select Market: type={selected_type:?} price={selected_price:?}"
+            ));
+        }
+
+        // 再次展开并用鼠标点回限价单，恢复默认买一价，避免影响后续布局断言。
+        let order_type_trigger = market.read_with(cx, |panel, _| {
+            panel.chart_layout_probe.borrow().trade_order_type_trigger
+        });
+        let order_type_trigger = order_type_trigger
+            .ok_or("960px trade panel lost order type trigger after selection")?;
+        click_at(window, center(order_type_trigger), cx)?;
+        draw_frame(window, &market, cx)?;
+        draw_frame(window, &market, cx)?;
+        let options = read_order_type_options(&market, cx);
+        let limit_option = option_bounds(&options, "限价单")?;
+        require_bounds_inside_window(
+            limit_option,
+            960.0,
+            760.0,
+            "reopened order type option 限价单",
+        )?;
+        click_at(window, center(limit_option), cx)?;
+        draw_frame(window, &market, cx)?;
+        draw_frame(window, &market, cx)?;
+        let (restored_type, restored_price) = market.read_with(cx, |panel, cx| {
+            (
+                panel.trade_order_type,
+                panel.trade_price.read(cx).value().to_string(),
+            )
+        });
+        if restored_type != TradeOrderType::Limit || restored_price != "44300.00" {
+            return Err(format!(
+                "clicking 限价单 option did not restore Limit bid: type={restored_type:?} price={restored_price:?}"
+            ));
+        }
         let bottom_panel_bounds =
             bottom_panel_bounds.ok_or("trade app did not expose bottom panel bounds at 960px")?;
         require_bounds_inside_window(bottom_panel_bounds, 960.0, 760.0, "narrow bottom panel")?;
@@ -5605,6 +5801,17 @@ mod tests {
                 "new market default did not apply after symbol switch: price={switched_market_price:?} manual={switched_market_manual}"
             ));
         }
+        let switched_trade_bounds = wide_market.read_with(cx, |panel, _| {
+            panel.chart_layout_probe.borrow().trade_panel_bounds
+        });
+        let switched_trade_bounds = switched_trade_bounds
+            .ok_or("wide BNB trade panel did not expose bounds after symbol switch")?;
+        require_trade_panel_controls(
+            &wide_market,
+            cx,
+            switched_trade_bounds,
+            "wide BNB/USDT trade panel",
+        )?;
 
         wide_window
             .update(cx, |_, window, _| window.remove_window())
@@ -6026,16 +6233,35 @@ mod tests {
             .update(cx, |_, window, _| window.remove_window())
             .map_err(|error| error.to_string())?;
 
-        for kind in [PanelKind::Spot, PanelKind::UsStockToken] {
+        for (kind, label, expected_symbol) in [
+            (PanelKind::Spot, "BTC/USDT market panel", "BTC/USDT"),
+            (
+                PanelKind::UsStockToken,
+                "SOXL/USDT market panel",
+                "SOXL/USDT",
+            ),
+        ] {
             let (window, panel) = open_panel_window(cx, kind, 1_600.0, 1_100.0).await?;
             draw_frames(window, &panel, cx).await?;
-            let body = require_chart_body(chart_body(&panel, cx), "market panel")?;
+            let display_symbol = panel.read_with(cx, |panel, _| panel.display_symbol);
+            if display_symbol != expected_symbol {
+                return Err(format!(
+                    "{label} displayed {display_symbol:?} instead of {expected_symbol:?}"
+                ));
+            }
+            let body = require_chart_body(chart_body(&panel, cx), label)?;
             let expected_market_body = expected_body_for_viewport(1100.0);
             if (body - expected_market_body).abs() > 0.5 {
                 return Err(format!(
-                    "market panel produced chart body {body:.1}px instead of {expected_market_body:.1}px"
+                    "{label} produced chart body {body:.1}px instead of {expected_market_body:.1}px"
                 ));
             }
+            let trade_panel_bounds = panel.read_with(cx, |panel, _| {
+                panel.chart_layout_probe.borrow().trade_panel_bounds
+            });
+            let trade_panel_bounds = trade_panel_bounds
+                .ok_or_else(|| format!("{label} did not expose trade panel bounds"))?;
+            require_trade_panel_controls(&panel, cx, trade_panel_bounds, label)?;
             window
                 .update(cx, |_, window, _| window.remove_window())
                 .map_err(|error| error.to_string())?;
