@@ -11,6 +11,7 @@ pub mod position;
 pub mod strategy;
 pub mod strategy_template;
 pub(crate) mod table;
+pub(crate) mod theme;
 
 /// 面板共享的连接或操作状态。
 #[derive(Debug, Clone, PartialEq, Eq)]

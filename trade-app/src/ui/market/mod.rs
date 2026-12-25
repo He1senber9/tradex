@@ -15,6 +15,7 @@ use gpui_kit::base::ElementExt as _;
 use std::cell::RefCell;
 use std::{cell::Cell, rc::Rc, str::FromStr, sync::Arc, time::Duration};
 
+use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -634,10 +635,44 @@ impl MarketPanel {
     /// “没有行情源却一直提示加载中”的假象。
     fn ticker_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let label = format!("{} · {}", self.venue_label, self.display_symbol);
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let primary = cx.theme().primary;
+        let (live_color, live_label) =
+            match order_book_live_state(self.order_book.as_ref(), self.order_book_error.as_deref())
+            {
+                OrderBookLiveState::Error => (cx.theme().danger_foreground, "行情异常"),
+                OrderBookLiveState::Loading => (muted, "连接中"),
+                OrderBookLiveState::Ready => (cx.theme().chart_bullish, "实时"),
+            };
         let mut bar = h_flex()
-            .gap_3()
+            .id("market-ticker-bar")
+            .w_full()
+            .flex_none()
             .items_center()
-            .child(div().text_sm().child(label));
+            .gap_4()
+            .px_3()
+            .py(px(6.))
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().muted.opacity(0.45))
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .child(div().w(px(8.)).h(px(8.)).rounded_sm().bg(primary))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_bold()
+                            .text_color(foreground)
+                            .child(label),
+                    ),
+            );
 
         match ticker_banner(self.ticker.as_ref(), self.ticker_error.as_deref()) {
             TickerBanner::Ready(ticker) => {
@@ -647,43 +682,49 @@ impl MarketPanel {
                 } else {
                     cx.theme().chart_bearish
                 };
+                let change = format!(
+                    "{}{}%",
+                    if rising { "+" } else { "" },
+                    ticker.change_percent
+                );
                 bar = bar
-                    .child(div().text_lg().child(ticker.price.to_string()))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(change_color)
-                            .child(format!("{}%", ticker.change_percent)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "更新于 {} UTC",
-                                ticker.updated_at.format("%H:%M:%S")
-                            )),
-                    );
+                    .child(market_stat(
+                        "最新价",
+                        ticker.price.to_string(),
+                        foreground,
+                        muted,
+                    ))
+                    .child(market_stat("24h 涨跌", change, change_color, muted))
+                    .child(market_stat(
+                        "更新于",
+                        format!("{} UTC", ticker.updated_at.format("%H:%M:%S")),
+                        muted,
+                        muted,
+                    ));
             }
             TickerBanner::Failed => {
-                bar = bar.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("暂无行情"),
-                );
+                bar = bar
+                    .child(market_stat("最新价", "--".to_owned(), muted, muted))
+                    .child(market_stat("24h 涨跌", "--".to_owned(), muted, muted));
             }
             TickerBanner::Loading => {
-                bar = bar.child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("正在获取实时行情..."),
-                );
+                bar = bar.child(market_stat(
+                    "状态",
+                    "正在获取实时行情...".to_owned(),
+                    muted,
+                    muted,
+                ));
             }
         }
 
-        bar
+        bar.child(div().flex_1()).child(
+            h_flex()
+                .flex_none()
+                .items_center()
+                .gap_1()
+                .child(div().w(px(6.)).h(px(6.)).rounded_full().bg(live_color))
+                .child(div().text_xs().text_color(muted).child(live_label)),
+        )
     }
 
     /// 渲染行情 K 线图：四个视图共用同一套头部、固定布局与绘制规则。
@@ -1182,6 +1223,7 @@ impl MarketPanel {
             .p(px(CHART_CARD_PADDING))
             .border(px(CHART_CARD_BORDER))
             .border_color(cx.theme().border)
+            .bg(cx.theme().muted.opacity(0.35))
             .rounded_md()
             .overflow_hidden()
             .child(header)
@@ -1247,7 +1289,8 @@ impl MarketPanel {
             .border_1()
             .rounded_md()
             .border_color(cx.theme().border)
-            .bg(cx.theme().muted.opacity(0.65))
+            .bg(cx.theme().muted.opacity(0.45))
+            .overflow_hidden()
             .child(
                 h_flex()
                     .items_center()
@@ -1258,7 +1301,7 @@ impl MarketPanel {
                             .items_center()
                             .gap_2()
                             .child(div().w(px(7.)).h(px(7.)).rounded_full().bg(live_color))
-                            .child(div().text_sm().child("盘口")),
+                            .child(div().text_sm().font_bold().child("订单簿")),
                     )
                     .child(
                         div()
@@ -1303,14 +1346,7 @@ impl MarketPanel {
             .unwrap_or_default()
             .max(bid_depths.last().copied().unwrap_or_default());
 
-        let mut asks = v_flex()
-            .w_full()
-            .p_1()
-            .gap(px(1.))
-            .rounded_sm()
-            .border_1()
-            .border_color(ask_color.opacity(0.16))
-            .bg(ask_color.opacity(0.06));
+        let mut asks = v_flex().w_full().gap(px(1.));
         for index in (0..ask_count).rev() {
             let ratio = depth_ratio(ask_depths[index], max_depth);
             asks = asks.child(order_book_row(
@@ -1321,14 +1357,7 @@ impl MarketPanel {
                 ratio,
             ));
         }
-        let mut bids = v_flex()
-            .w_full()
-            .p_1()
-            .gap(px(1.))
-            .rounded_sm()
-            .border_1()
-            .border_color(bid_color.opacity(0.16))
-            .bg(bid_color.opacity(0.06));
+        let mut bids = v_flex().w_full().gap(px(1.));
         for index in 0..bid_count {
             let ratio = depth_ratio(bid_depths[index], max_depth);
             bids = bids.child(order_book_row(
@@ -1550,7 +1579,15 @@ impl MarketPanel {
     fn form_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let editing = self.editing.is_some();
         let mut bar = h_flex()
+            .w_full()
+            .items_center()
             .gap_2()
+            .px_2()
+            .py(px(4.))
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().muted.opacity(0.3))
             .child(
                 div()
                     .w(px(130.))
@@ -1641,7 +1678,7 @@ fn order_book_row(
                 .right(px(0.))
                 .w(relative(depth_ratio))
                 .rounded_sm()
-                .bg(depth_color.opacity(0.14)),
+                .bg(depth_color.opacity(0.18)),
         )
         .child(
             div()
@@ -1732,6 +1769,28 @@ fn compact_number(value: Decimal) -> String {
     }
 }
 
+fn market_stat(
+    label: &'static str,
+    value: String,
+    value_color: Hsla,
+    label_color: Hsla,
+) -> impl IntoElement {
+    v_flex()
+        .flex_none()
+        .gap_0()
+        .min_w_0()
+        .child(div().text_xs().text_color(label_color).child(label))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .font_bold()
+                .text_color(value_color)
+                .child(value),
+        )
+}
+
 fn placeholder_text(message: String, color: Hsla) -> AnyElement {
     div()
         .flex_1()
@@ -1758,7 +1817,7 @@ impl Render for MarketPanel {
             visible_exchange_alert(alert_message.as_deref(), self.dismissed_alert.as_deref())
                 .map(str::to_owned);
 
-        let mut root = v_flex().size_full().p_4().gap_3();
+        let mut root = v_flex().size_full().p_4().gap_2();
         if has_exchange {
             // 实时行情与 K 线依赖服务端代理外部行情源；未登录时也可通过公开
             // 接口默认展示 BTC/USDT 行情图。
@@ -2366,6 +2425,26 @@ mod tests {
 
     async fn run_headless_chart_matrix(cx: &mut AsyncApp) -> Result<(), String> {
         let standard_body = expected_standard_body();
+        let theme_ok = cx.update(|cx| {
+            let theme = gpui_kit::component::Theme::global(cx);
+            let background: gpui_kit::Hsla = gpui_kit::rgb(crate::ui::theme::HYPERLIQUID_BG).into();
+            let primary: gpui_kit::Hsla =
+                gpui_kit::rgb(crate::ui::theme::HYPERLIQUID_PRIMARY).into();
+            let bullish: gpui_kit::Hsla =
+                gpui_kit::rgb(crate::ui::theme::HYPERLIQUID_BULLISH).into();
+            let bearish: gpui_kit::Hsla =
+                gpui_kit::rgb(crate::ui::theme::HYPERLIQUID_BEARISH).into();
+            theme.is_dark()
+                && theme.colors.background == background
+                && theme.colors.primary == primary
+                && theme.colors.chart_bullish == bullish
+                && theme.colors.chart_bearish == bearish
+        });
+        if !theme_ok {
+            return Err(
+                "Hyperliquid dark theme tokens were not applied in headless runtime".to_owned(),
+            );
+        }
 
         let (window, panel) = open_panel_window(cx, PanelKind::Futures, 1_600.0, 1_000.0).await?;
         draw_frames(window, &panel, cx).await?;
@@ -2789,6 +2868,7 @@ mod tests {
                 .with_quit_mode(QuitMode::Explicit)
                 .run(move |cx| {
                     gpui_kit::init(cx);
+                    crate::ui::theme::apply_dark_theme(cx);
                     cx.spawn(async move |cx| {
                         let result = run_headless_chart_matrix(cx).await;
                         *outcome_for_app.borrow_mut() = Some(result);
