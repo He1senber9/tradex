@@ -71,14 +71,40 @@ const KLINE_LIMIT: u32 = 500;
 const ORDER_BOOK_LIMIT: u32 = 20;
 /// 盘口刷新间隔，保持接近实时的盘口体验。
 const ORDER_BOOK_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-/// 盘口每侧展示档位。
-const ORDER_BOOK_VISIBLE_LEVELS: usize = 10;
+/// 盘口每侧最多展示档位。
+const ORDER_BOOK_MAX_VISIBLE_LEVELS: usize = 10;
+/// 订单簿单档行高。
+const ORDER_BOOK_ROW_HEIGHT: f32 = 17.0;
+/// 订单簿标题行高度。
+const ORDER_BOOK_TITLE_HEIGHT: f32 = 20.0;
+/// 订单簿列头高度（含底部间距与边框）。
+const ORDER_BOOK_HEADER_HEIGHT: f32 = 21.0;
+/// 订单簿中间最新价行高度。
+const ORDER_BOOK_PRICE_ROW_HEIGHT: f32 = 34.0;
+/// 订单簿卡片内边距。
+const ORDER_BOOK_PADDING: f32 = 8.0;
+/// 订单簿卡片边框宽度。
+const ORDER_BOOK_BORDER: f32 = 1.0;
+/// 订单簿卡片子项间距。
+const ORDER_BOOK_GAP: f32 = 8.0;
+/// 订单簿卡片除买卖盘行以外的固定垂直占用：
+/// 标题 + 列头 + 价格行 + 上下内边距 + 边框 + 4 个子项间距。
+const ORDER_BOOK_CHROME_HEIGHT: f32 = ORDER_BOOK_TITLE_HEIGHT
+    + ORDER_BOOK_HEADER_HEIGHT
+    + ORDER_BOOK_PRICE_ROW_HEIGHT
+    + ORDER_BOOK_PADDING * 2.0
+    + ORDER_BOOK_BORDER * 2.0
+    + ORDER_BOOK_GAP * 4.0;
 /// 订单簿卡片宽度。
 const ORDER_BOOK_WIDTH: f32 = 240.0;
 /// 买入/卖出面板固定高度（横向紧凑条）。
 const TRADE_PANEL_HEIGHT: f32 = 96.0;
-/// 图表工作区最小高度，保证最小窗口下主图与成交量可用。
-const MARKET_CHART_MIN_HEIGHT: f32 = 360.0;
+/// 图表工作区最小高度，保证最小窗口下主图、成交量与 MACD/RSI 副图均可用。
+///
+/// 图表卡片 chrome 为 118px，开启指标时固定副图与最小主图共需 268px 主体，
+/// 因此工作区至少需要 386px；取 390px 留出取整余量，同时 760px 最小窗口下
+/// 底部面板仍有可用空间。
+const MARKET_CHART_MIN_HEIGHT: f32 = 390.0;
 /// 图表工作区约占窗口内容区高度的比例（约一半）。
 const MARKET_CHART_HEIGHT_RATIO: f32 = 0.5;
 /// 顶部/页面 chrome 估算（标题栏、页签、面板内边距、行情条、间距等）。
@@ -95,6 +121,22 @@ pub(super) fn market_chart_height(viewport_height: f32) -> f32 {
     }
     ((viewport_height - MARKET_CHART_CHROME_HEIGHT) * MARKET_CHART_HEIGHT_RATIO)
         .max(MARKET_CHART_MIN_HEIGHT)
+}
+
+/// 按订单簿面板可用高度计算每侧可见档位数，避免半高工作区下盘口被裁剪。
+pub(super) fn order_book_visible_levels(workspace_height: f32) -> usize {
+    if !workspace_height.is_finite() || workspace_height <= 0.0 {
+        return 0;
+    }
+    let available = workspace_height - ORDER_BOOK_CHROME_HEIGHT;
+    if available <= 0.0 {
+        return 0;
+    }
+    let per_side = (available / 2.0 / ORDER_BOOK_ROW_HEIGHT).floor();
+    if per_side <= 0.0 {
+        return 0;
+    }
+    (per_side as usize).min(ORDER_BOOK_MAX_VISIBLE_LEVELS)
 }
 
 /// 可切换的行情交易对。
@@ -304,6 +346,7 @@ struct ChartLayoutProbe {
     indicator_button_bounds: Option<Bounds<Pixels>>,
     workspace_bounds: Option<Bounds<Pixels>>,
     order_book_bounds: Option<Bounds<Pixels>>,
+    order_book_rows: Vec<Bounds<Pixels>>,
     trade_panel_bounds: Option<Bounds<Pixels>>,
     trade_side_buttons: [Option<Bounds<Pixels>>; 2],
     trade_type_tabs: Vec<Bounds<Pixels>>,
@@ -1643,7 +1686,7 @@ impl MarketPanel {
             .min_h_0()
             .gap_3()
             .child(self.kline_chart(window, cx))
-            .child(self.order_book_panel(cx));
+            .child(self.order_book_panel(cx, height));
         #[cfg(test)]
         let row = {
             let probe = self.chart_layout_probe.clone();
@@ -1654,8 +1697,11 @@ impl MarketPanel {
         row
     }
 
-    /// 渲染 20 档盘口卡片：卖盘在上、最新价居中、买盘在下。
-    fn order_book_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 渲染盘口卡片：卖盘在上、最新价居中、买盘在下；档位数随工作区高度自适应。
+    fn order_book_panel(&self, cx: &mut Context<Self>, workspace_height: f32) -> impl IntoElement {
+        let visible_levels = order_book_visible_levels(workspace_height);
+        #[cfg(test)]
+        self.chart_layout_probe.borrow_mut().order_book_rows.clear();
         let live_color =
             match order_book_live_state(self.order_book.as_ref(), self.order_book_error.as_deref())
             {
@@ -1675,6 +1721,7 @@ impl MarketPanel {
             .overflow_hidden()
             .child(
                 h_flex()
+                    .flex_none()
                     .items_center()
                     .justify_between()
                     .px_1()
@@ -1689,11 +1736,12 @@ impl MarketPanel {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("买/卖 {ORDER_BOOK_VISIBLE_LEVELS} 档")),
+                            .child(format!("买/卖 {visible_levels} 档")),
                     ),
             )
             .child(
                 h_flex()
+                    .flex_none()
                     .items_center()
                     .px_1()
                     .pb_1()
@@ -1726,8 +1774,8 @@ impl MarketPanel {
         let bid_color = cx.theme().chart_bullish;
         let muted = cx.theme().muted_foreground;
 
-        let ask_count = book.asks.len().min(ORDER_BOOK_VISIBLE_LEVELS);
-        let bid_count = book.bids.len().min(ORDER_BOOK_VISIBLE_LEVELS);
+        let ask_count = book.asks.len().min(visible_levels);
+        let bid_count = book.bids.len().min(visible_levels);
         let ask_depths = cumulative_depths(&book.asks[..ask_count]);
         let bid_depths = cumulative_depths(&book.bids[..bid_count]);
         let max_depth = ask_depths
@@ -1736,29 +1784,45 @@ impl MarketPanel {
             .unwrap_or_default()
             .max(bid_depths.last().copied().unwrap_or_default());
 
-        let mut asks = v_flex().w_full().gap_0();
+        let mut asks = v_flex().w_full().flex_none().gap_0();
         for index in (0..ask_count).rev() {
             let ratio = depth_ratio(ask_depths[index], max_depth);
-            asks = asks.child(order_book_row(
+            let row = order_book_row(
                 &book.asks[index],
                 ask_color,
                 muted,
                 ask_color,
                 ratio,
                 ask_depths[index],
-            ));
+            );
+            #[cfg(test)]
+            let row = {
+                let probe = self.chart_layout_probe.clone();
+                row.on_prepaint(move |bounds, _, _| {
+                    probe.borrow_mut().order_book_rows.push(bounds);
+                })
+            };
+            asks = asks.child(row);
         }
-        let mut bids = v_flex().w_full().gap_0();
+        let mut bids = v_flex().w_full().flex_none().gap_0();
         for index in 0..bid_count {
             let ratio = depth_ratio(bid_depths[index], max_depth);
-            bids = bids.child(order_book_row(
+            let row = order_book_row(
                 &book.bids[index],
                 bid_color,
                 muted,
                 bid_color,
                 ratio,
                 bid_depths[index],
-            ));
+            );
+            #[cfg(test)]
+            let row = {
+                let probe = self.chart_layout_probe.clone();
+                row.on_prepaint(move |bounds, _, _| {
+                    probe.borrow_mut().order_book_rows.push(bounds);
+                })
+            };
+            bids = bids.child(row);
         }
 
         let (price_text, price_color) = match &self.ticker {
@@ -1781,7 +1845,8 @@ impl MarketPanel {
 
         card = card.child(asks).child(
             h_flex()
-                .h(px(34.))
+                .h(px(ORDER_BOOK_PRICE_ROW_HEIGHT))
+                .flex_none()
                 .px_2()
                 .items_center()
                 .justify_between()
@@ -2713,10 +2778,11 @@ fn order_book_row(
     depth_color: Hsla,
     depth_ratio: f32,
     cumulative: Decimal,
-) -> impl IntoElement {
+) -> gpui_kit::Div {
     h_flex()
         .relative()
-        .h(px(17.))
+        .flex_none()
+        .h(px(ORDER_BOOK_ROW_HEIGHT))
         .w_full()
         .px_1()
         .gap_1()
@@ -3026,11 +3092,12 @@ mod tests {
         chart_layout_with_indicators, chart_plot_width, paint_probe,
     };
     use super::{
-        BottomTab, ChangeTone, MARKET_CHART_MIN_HEIGHT, MarketPanel, OrderBookLiveState,
-        TickerBanner, TickerBarStatus, TradeOrderType, TradeSide, compact_number, compact_quantity,
-        cumulative_depths, current_position_text, depth_ratio, exchange_alert_message,
-        fetch_all_pending_orders, fetch_all_positions, format_change_percent, market_chart_height,
-        order_book_live_state, order_side_label, order_status_label, position_direction,
+        BottomTab, ChangeTone, MARKET_CHART_MIN_HEIGHT, MarketPanel, ORDER_BOOK_MAX_VISIBLE_LEVELS,
+        OrderBookLiveState, TickerBanner, TickerBarStatus, TradeOrderType, TradeSide,
+        compact_number, compact_quantity, cumulative_depths, current_position_text, depth_ratio,
+        exchange_alert_message, fetch_all_pending_orders, fetch_all_positions,
+        format_change_percent, market_chart_height, order_book_live_state,
+        order_book_visible_levels, order_side_label, order_status_label, position_direction,
         should_apply_listing_response, ticker_banner, ticker_bar_status, visible_exchange_alert,
     };
     use crate::app::{MarketTab, Page, TradeApp};
@@ -3048,7 +3115,7 @@ mod tests {
 
     fn sample_order_book() -> ExchangeOrderBook {
         serde_json::from_str(
-            r#"{"exchange":"binance","symbol":"BTC-USDT","last_update_id":1,"bids":[{"price":"44300.00","quantity":"1.5"}],"asks":[{"price":"44310.00","quantity":"2.0"}],"updated_at":"2026-12-18T08:00:00Z"}"#,
+            r#"{"exchange":"binance","symbol":"BTC-USDT","last_update_id":1,"bids":[{"price":"44300.00","quantity":"1.5"},{"price":"44290.00","quantity":"1.6"},{"price":"44280.00","quantity":"1.7"},{"price":"44270.00","quantity":"1.8"},{"price":"44260.00","quantity":"1.9"},{"price":"44250.00","quantity":"2.0"},{"price":"44240.00","quantity":"2.1"},{"price":"44230.00","quantity":"2.2"},{"price":"44220.00","quantity":"2.3"},{"price":"44210.00","quantity":"2.4"}],"asks":[{"price":"44310.00","quantity":"2.0"},{"price":"44320.00","quantity":"2.2"},{"price":"44330.00","quantity":"2.4"},{"price":"44340.00","quantity":"2.6"},{"price":"44350.00","quantity":"2.8"},{"price":"44360.00","quantity":"3.0"},{"price":"44370.00","quantity":"3.2"},{"price":"44380.00","quantity":"3.4"},{"price":"44390.00","quantity":"3.6"},{"price":"44400.00","quantity":"3.8"}],"updated_at":"2026-12-18T08:00:00Z"}"#,
         )
         .expect("sample order book is valid JSON")
     }
@@ -3757,6 +3824,55 @@ mod tests {
         Ok(())
     }
 
+    fn require_order_book_rows_fit(
+        panel: &Entity<MarketPanel>,
+        cx: &AsyncApp,
+        workspace_height: f32,
+        label: &str,
+    ) -> Result<(), String> {
+        let (panel_bounds, rows) = panel.read_with(cx, |panel, _| {
+            let probe = panel.chart_layout_probe.borrow();
+            (probe.order_book_bounds, probe.order_book_rows.clone())
+        });
+        let panel_bounds =
+            panel_bounds.ok_or_else(|| format!("{label} did not expose order book bounds"))?;
+        let expected_levels = order_book_visible_levels(workspace_height);
+        if expected_levels == 0 || expected_levels > ORDER_BOOK_MAX_VISIBLE_LEVELS {
+            return Err(format!(
+                "{label} computed invalid visible order book levels {expected_levels} for workspace {workspace_height:.1}px"
+            ));
+        }
+        let expected_rows = expected_levels * 2;
+        if rows.len() != expected_rows {
+            return Err(format!(
+                "{label} rendered {} order book rows instead of {expected_rows} ({expected_levels} levels per side)",
+                rows.len()
+            ));
+        }
+        let panel_left = panel_bounds.origin.x.as_f32();
+        let panel_top = panel_bounds.origin.y.as_f32();
+        let panel_right = panel_left + panel_bounds.size.width.as_f32();
+        let panel_bottom = panel_top + panel_bounds.size.height.as_f32();
+        for (index, row) in rows.iter().copied().enumerate() {
+            let left = row.origin.x.as_f32();
+            let top = row.origin.y.as_f32();
+            let right = left + row.size.width.as_f32();
+            let bottom = top + row.size.height.as_f32();
+            if row.size.width.as_f32() <= 0.0
+                || (row.size.height.as_f32() - 17.0).abs() > 0.5
+                || left < panel_left - 0.5
+                || right > panel_right + 0.5
+                || top < panel_top - 0.5
+                || bottom > panel_bottom + 0.5
+            {
+                return Err(format!(
+                    "{label} order book row {index} bounds {left:.1}..={right:.1} x {top:.1}..={bottom:.1} was clipped or compressed inside panel {panel_left:.1}..={panel_right:.1} x {panel_top:.1}..={panel_bottom:.1}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn require_ticker_bar_layout(
         panel: &Entity<MarketPanel>,
         cx: &AsyncApp,
@@ -3957,12 +4073,88 @@ mod tests {
         let bottom_panel_bounds =
             bottom_panel_bounds.ok_or("trade app did not expose bottom panel bounds at 960px")?;
         require_bounds_inside_window(bottom_panel_bounds, 960.0, 760.0, "narrow bottom panel")?;
+        if bottom_panel_bounds.size.height.as_f32() < 64.0 {
+            return Err(format!(
+                "narrow bottom panel height {:.1}px left too little room for tabs and list rows at 960x760",
+                bottom_panel_bounds.size.height.as_f32()
+            ));
+        }
         require_stacked_order(
             workspace_bounds,
             trade_panel_bounds,
             bottom_panel_bounds,
             "960x760 ready layout",
         )?;
+        require_order_book_rows_fit(
+            &market,
+            cx,
+            expected_narrow_workspace,
+            "960x760 ready layout",
+        )?;
+
+        // 最小窗口开启指标副图：主图布局仍有效且不落入“窗口高度不足”占位，工作区总高度不变。
+        let indicator_center = point(
+            px(indicator_bounds.origin.x.as_f32() + indicator_bounds.size.width.as_f32() / 2.0),
+            px(indicator_bounds.origin.y.as_f32() + indicator_bounds.size.height.as_f32() / 2.0),
+        );
+        market.update(cx, |panel, _| {
+            panel.chart_plot.set(Default::default());
+        });
+        click_at(window, indicator_center, cx)?;
+        draw_frame(window, &market, cx)?;
+        let (
+            narrow_show_indicators,
+            narrow_indicators_body,
+            narrow_plot_rendered,
+            narrow_workspace_after,
+        ) = market.read_with(cx, |panel, _| {
+            let probe = panel.chart_layout_probe.borrow();
+            (
+                panel.show_indicators,
+                panel.chart_body_height.get(),
+                !panel.chart_plot.get().is_unset(),
+                probe
+                    .workspace_bounds
+                    .map(|bounds| bounds.size.height.as_f32()),
+            )
+        });
+        if !narrow_show_indicators {
+            return Err("clicking indicator button at 960x760 did not enable MACD/RSI".to_owned());
+        }
+        let narrow_indicators_body =
+            require_chart_body(narrow_indicators_body, "960x760 indicators enabled")?;
+        let expected_narrow_body = expected_body_for_viewport(760.0);
+        if (narrow_indicators_body - expected_narrow_body).abs() > 0.5 {
+            return Err(format!(
+                "960x760 indicators-on chart body {narrow_indicators_body:.1}px did not match expected {expected_narrow_body:.1}px"
+            ));
+        }
+        if chart_layout_with_indicators(narrow_indicators_body, true).is_none() {
+            return Err(format!(
+                "960x760 indicators-on chart body {narrow_indicators_body:.1}px triggered insufficient-height placeholder"
+            ));
+        }
+        if !narrow_plot_rendered {
+            return Err(
+                "960x760 indicators-on chart rendered the insufficient-height placeholder instead of a chart canvas"
+                    .to_owned(),
+            );
+        }
+        if narrow_workspace_after
+            .is_none_or(|height| (height - expected_narrow_workspace).abs() > 0.5)
+        {
+            return Err(format!(
+                "960x760 indicators toggle changed workspace height to {narrow_workspace_after:?} instead of {expected_narrow_workspace:.1}px"
+            ));
+        }
+        // 恢复关闭指标，后续周期/字段断言保持默认状态。
+        click_at(window, indicator_center, cx)?;
+        draw_frame(window, &market, cx)?;
+        if market.read_with(cx, |panel, _| panel.show_indicators) {
+            return Err(
+                "clicking indicator button again at 960x760 did not hide MACD/RSI".to_owned(),
+            );
+        }
 
         let expected_tabs = [
             super::ChartTab::Intraday,
@@ -4111,7 +4303,7 @@ mod tests {
         }
         let app_body_height = app_body_height
             .ok_or("trade app did not measure chart body height at 960x760 with alert banner")?;
-        if chart_layout_with_indicators(app_body_height, false).is_none() {
+        if chart_layout_with_indicators(app_body_height, true).is_none() {
             return Err(format!(
                 "exchange alert at 960x760 pushed chart body to {app_body_height:.1}px and triggered insufficient-height placeholder"
             ));
@@ -4154,6 +4346,15 @@ mod tests {
                 ));
             }
             previous_bottom = bottom;
+        }
+        let alert_bottom_panel_height = root_children
+            .last()
+            .map(|bounds| bounds.size.height.as_f32())
+            .unwrap_or_default();
+        if alert_bottom_panel_height < 32.0 {
+            return Err(format!(
+                "exchange alert at 960x760 shrank bottom panel to {alert_bottom_panel_height:.1}px, collapsing its tab bar"
+            ));
         }
 
         // 底部多标签切换：仓位 / 当前委托 / 行情报价在 960×760 下均不溢出。
@@ -4376,6 +4577,68 @@ mod tests {
                 indicator_bounds,
                 &format!("{width:.0}px chart header"),
             )?;
+            require_order_book_rows_fit(
+                &width_market,
+                cx,
+                expected_workspace,
+                &format!("{width:.0}x900 order book"),
+            )?;
+            if width == 1_180.0 {
+                let indicator_bounds = indicator_bounds.ok_or_else(|| {
+                    format!("{width:.0}px chart header did not expose indicator button")
+                })?;
+                let indicator_center = point(
+                    px(indicator_bounds.origin.x.as_f32()
+                        + indicator_bounds.size.width.as_f32() / 2.0),
+                    px(indicator_bounds.origin.y.as_f32()
+                        + indicator_bounds.size.height.as_f32() / 2.0),
+                );
+                width_market.update(cx, |panel, _| {
+                    panel.chart_plot.set(Default::default());
+                });
+                click_at(width_window, indicator_center, cx)?;
+                draw_frame(width_window, &width_market, cx)?;
+                let (show_indicators, body, plot_rendered, workspace_after) = width_market
+                    .read_with(cx, |panel, _| {
+                        let probe = panel.chart_layout_probe.borrow();
+                        (
+                            panel.show_indicators,
+                            panel.chart_body_height.get(),
+                            !panel.chart_plot.get().is_unset(),
+                            probe
+                                .workspace_bounds
+                                .map(|bounds| bounds.size.height.as_f32()),
+                        )
+                    });
+                if !show_indicators {
+                    return Err(
+                        "clicking indicator button at 1180x900 did not enable MACD/RSI".to_owned(),
+                    );
+                }
+                let body = require_chart_body(body, "1180x900 indicators enabled")?;
+                let expected_body = expected_body_for_viewport(900.0);
+                if (body - expected_body).abs() > 0.5 {
+                    return Err(format!(
+                        "1180x900 indicators-on chart body {body:.1}px did not match expected {expected_body:.1}px"
+                    ));
+                }
+                if chart_layout_with_indicators(body, true).is_none() {
+                    return Err(format!(
+                        "1180x900 indicators-on chart body {body:.1}px triggered insufficient-height placeholder"
+                    ));
+                }
+                if !plot_rendered {
+                    return Err(
+                        "1180x900 indicators-on chart rendered the insufficient-height placeholder instead of a chart canvas"
+                            .to_owned(),
+                    );
+                }
+                if workspace_after.is_none_or(|height| (height - expected_workspace).abs() > 0.5) {
+                    return Err(format!(
+                        "1180x900 indicators toggle changed workspace height to {workspace_after:?} instead of {expected_workspace:.1}px"
+                    ));
+                }
+            }
             if children.is_empty() {
                 return Err(format!(
                     "trade app did not expose market panel children at {width:.0}px"
@@ -4446,6 +4709,12 @@ mod tests {
             workspace_bounds,
             trade_bounds,
             bottom_bounds,
+            "wide 1400x900 layout",
+        )?;
+        require_order_book_rows_fit(
+            &wide_market,
+            cx,
+            expected_wide_workspace,
             "wide 1400x900 layout",
         )?;
         if children.is_empty() {
@@ -4556,8 +4825,19 @@ mod tests {
         }
 
         let (window, panel) = open_panel_window(cx, PanelKind::Futures, 1_600.0, 1_000.0).await?;
+        panel.update(cx, |panel, cx| {
+            panel.order_book = Some(sample_order_book());
+            panel.order_book_error = None;
+            cx.notify();
+        });
         draw_frames(window, &panel, cx).await?;
         let normal_body = require_chart_body(chart_body(&panel, cx), "standard panel")?;
+        require_order_book_rows_fit(
+            &panel,
+            cx,
+            market_chart_height(1000.0),
+            "1600x1000 standard panel",
+        )?;
         if (normal_body - standard_body).abs() > 0.5 {
             return Err(format!(
                 "standard chart body {normal_body:.1}px did not match expected {standard_body:.1}px"
@@ -4958,8 +5238,9 @@ mod tests {
         assert_eq!(market_chart_height(f32::INFINITY), MARKET_CHART_MIN_HEIGHT);
         assert_eq!(market_chart_height(0.0), MARKET_CHART_MIN_HEIGHT);
         assert_eq!(market_chart_height(-10.0), MARKET_CHART_MIN_HEIGHT);
-        // 760px 视口按比例仅 310px，被最小高度保护到 360px。
-        assert_eq!(market_chart_height(760.0), 360.0);
+        // 760/900px 视口按比例低于最小高度，被保护到 390px 以容纳指标副图。
+        assert_eq!(market_chart_height(760.0), 390.0);
+        assert_eq!(market_chart_height(900.0), 390.0);
         assert_eq!(market_chart_height(1000.0), 430.0);
         assert_eq!(market_chart_height(1200.0), 530.0);
         let heights: Vec<f32> = [760.0, 900.0, 1000.0, 1200.0, 1600.0]
@@ -4970,6 +5251,39 @@ mod tests {
             assert!(window[1] >= window[0]);
         }
         assert!(heights[4] > heights[1]);
+    }
+
+    #[test]
+    fn minimum_chart_height_supports_indicators_at_760_and_900_viewports() {
+        for viewport in [760.0_f32, 900.0_f32] {
+            let workspace = market_chart_height(viewport);
+            let body = chart_body_height(workspace).expect("minimum workspace produced chart body");
+            let layout = chart_layout_with_indicators(body, true)
+                .expect("minimum viewport layout should fit MACD/RSI sections");
+            assert!(layout.main_height >= 40.0);
+            assert_eq!(layout.macd_section_height, MACD_SECTION_HEIGHT);
+            assert_eq!(layout.rsi_section_height, RSI_SECTION_HEIGHT);
+        }
+    }
+
+    #[test]
+    fn order_book_visible_levels_adapt_to_workspace_height() {
+        assert_eq!(order_book_visible_levels(f32::NAN), 0);
+        assert_eq!(order_book_visible_levels(f32::INFINITY), 0);
+        assert_eq!(order_book_visible_levels(0.0), 0);
+        assert_eq!(order_book_visible_levels(-10.0), 0);
+        assert_eq!(order_book_visible_levels(390.0), 7);
+        assert_eq!(order_book_visible_levels(430.0), 8);
+        assert_eq!(
+            order_book_visible_levels(760.0),
+            ORDER_BOOK_MAX_VISIBLE_LEVELS
+        );
+        let levels: Vec<usize> = [390.0, 430.0, 900.0]
+            .into_iter()
+            .map(order_book_visible_levels)
+            .collect();
+        assert!(levels.windows(2).all(|window| window[1] >= window[0]));
+        assert!(levels[0] < ORDER_BOOK_MAX_VISIBLE_LEVELS);
     }
 
     #[test]
