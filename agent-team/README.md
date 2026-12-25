@@ -85,6 +85,7 @@ teamctl agents assign 456 --agent Mira
 - 发布/热修合入 `main` 后，通过独立 PR 将 `main` 回合并到 `dev`，再清理阶段性分支；冲突可在回合并 PR 或 `backmerge/*` 辅助分支解决，该流向不自动合并。
 - `dev` 不得作为任意 PR 源分支；`main` 仅可作为 `main -> dev` 回合并 PR 的源分支（需人工检查、不自动合并），不得作为其他目标的 PR 源分支；非法版本命名、未知前缀或错误目标会被 `teamctl` 拒绝且不推送；目标分支须在远端存在（仅本地同名分支会被拒绝）。
 - 旧任务 `state.json` 中的 `baseBranch: main` 保持只读兼容，可继续读取和推进；新任务默认基线为 `dev`。
+- PR 合并后必须关闭对应 Issue：PR 正文保留 `Closes #<issue>`，同时 `.github/workflows/auto-close-issues.yml` 在 PR 合并（`merged == true`）后自动关闭 `closingIssuesReferences` 与正文引用该 PR 的开放 Issue，包括 `teamctl review` 为 P0/P1 创建的跟踪 Issue；不得遗留已合 PR 的跟踪 Issue。
 
 `team.yaml` 相关配置示例：
 
