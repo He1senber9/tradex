@@ -38,8 +38,6 @@ pub(super) const HEADER_TOP_ROW_HEIGHT: f32 = 24.0;
 /// 图表卡片头部总固定高度（标题行 + 数据行 + 状态槽位 + 间距）。
 pub(super) const HEADER_HEIGHT: f32 =
     HEADER_TOP_ROW_HEIGHT + DATA_ROW_HEIGHT * 2.0 + STATUS_SLOT_HEIGHT + 8.0;
-/// 行情工作区固定高度。
-pub(super) const MARKET_WORKSPACE_HEIGHT: f32 = 500.0;
 /// 图表卡片内边距（与渲染 `p(px(CHART_CARD_PADDING))` 保持一致）。
 pub(super) const CHART_CARD_PADDING: f32 = 12.0;
 /// 图表卡片边框宽度（与渲染 `border(px(CHART_CARD_BORDER))` 保持一致）。
@@ -2171,19 +2169,20 @@ fn paint_pane_crosshair(
 
 #[cfg(test)]
 mod tests {
+    use super::super::market_chart_height;
     use super::{
         AXIS_LABEL_GAP, AxisGeometry, AxisTick, CANDLE_SLOT_WIDTH, CHART_CARD_BORDER,
         CHART_CARD_GAP, CHART_CARD_PADDING, CandlePlot, ChartDataState, ChartDerivedData,
         ChartHeaderModel, ChartMappingMode, EXTREME_TAG_HEIGHT, ExchangeKlineSeries, HEADER_HEIGHT,
-        HeaderTone, KLINE_RIGHT_GUTTER_RATIO, MACD_SECTION_HEIGHT, MARKET_WORKSPACE_HEIGHT,
-        MIN_MAIN_CHART_HEIGHT, RSI_SECTION_HEIGHT, TIME_AXIS_HEIGHT, VOLUME_SECTION_HEIGHT,
-        build_intraday_points, chart_body_height, chart_data_state, chart_layout,
-        chart_layout_with_indicators, chart_plot_width, chart_time_label, clamp_bar_left,
-        extreme_label_text_x, fit_extreme_label, format_change_percent, format_display_volume,
-        format_extreme_label, format_macd_value, format_price_decimal, format_price_f32,
-        format_rsi_value, format_volume_decimal, intraday_volume_bar_width, kline_price,
-        kline_tick_margin, kline_volume, layout_axis_labels, macd_histogram_bar_width, price_range,
-        tag_positions_for, visible_extreme_indices, visible_kline_count,
+        HeaderTone, KLINE_RIGHT_GUTTER_RATIO, MACD_SECTION_HEIGHT, MIN_MAIN_CHART_HEIGHT,
+        RSI_SECTION_HEIGHT, TIME_AXIS_HEIGHT, VOLUME_SECTION_HEIGHT, build_intraday_points,
+        chart_body_height, chart_data_state, chart_layout, chart_layout_with_indicators,
+        chart_plot_width, chart_time_label, clamp_bar_left, extreme_label_text_x,
+        fit_extreme_label, format_change_percent, format_display_volume, format_extreme_label,
+        format_macd_value, format_price_decimal, format_price_f32, format_rsi_value,
+        format_volume_decimal, intraday_volume_bar_width, kline_price, kline_tick_margin,
+        kline_volume, layout_axis_labels, macd_histogram_bar_width, price_range, tag_positions_for,
+        visible_extreme_indices, visible_kline_count,
     };
     use chrono::{DateTime, TimeZone as _, Utc};
     use gpui_kit::{Bounds, Pixels, point, px, size};
@@ -2325,8 +2324,9 @@ mod tests {
 
     #[test]
     fn layout_heights_are_identical_for_all_views() {
-        let body = chart_body_height(MARKET_WORKSPACE_HEIGHT).expect("workspace body height");
-        let expected_body = MARKET_WORKSPACE_HEIGHT
+        let workspace_height = market_chart_height(1000.0);
+        let body = chart_body_height(workspace_height).expect("workspace body height");
+        let expected_body = workspace_height
             - CHART_CARD_PADDING * 2.0
             - CHART_CARD_BORDER * 2.0
             - CHART_CARD_GAP
@@ -2359,7 +2359,7 @@ mod tests {
 
     #[test]
     fn layout_hides_indicator_sections_when_disabled() {
-        let body = chart_body_height(MARKET_WORKSPACE_HEIGHT).expect("workspace body height");
+        let body = chart_body_height(market_chart_height(1000.0)).expect("workspace body height");
         let with_indicators = chart_layout_with_indicators(body, true).expect("layout with");
         let without_indicators = chart_layout_with_indicators(body, false).expect("layout without");
 
@@ -2392,17 +2392,14 @@ mod tests {
 
     #[test]
     fn layout_follows_constrained_card_height_and_degrades_when_too_short() {
-        let normal_body = chart_body_height(MARKET_WORKSPACE_HEIGHT).expect("normal body");
+        let workspace_height = market_chart_height(1000.0);
+        let normal_body = chart_body_height(workspace_height).expect("normal body");
         let normal = chart_layout(normal_body).expect("normal layout");
         let fixed =
             TIME_AXIS_HEIGHT + VOLUME_SECTION_HEIGHT + MACD_SECTION_HEIGHT + RSI_SECTION_HEIGHT;
 
         // 模拟矮窗口或父容器压缩卡片高度：固定副图高度不变，仅主图收缩。
-        for constrained_workspace in [
-            MARKET_WORKSPACE_HEIGHT - 80.0,
-            MARKET_WORKSPACE_HEIGHT - 110.0,
-            400.0,
-        ] {
+        for constrained_workspace in [workspace_height - 20.0, workspace_height - 30.0, 390.0] {
             let body = chart_body_height(constrained_workspace).expect("constrained body");
             let layout = chart_layout(body).expect("constrained layout");
             assert_eq!(layout.time_axis_height, TIME_AXIS_HEIGHT);
@@ -3064,7 +3061,7 @@ mod tests {
         let one_minute =
             ChartHeaderModel::from_items(false, KlineInterval::OneMinute, &items, None);
         assert_eq!(intraday.unwrap().time_label, one_minute.unwrap().time_label);
-        let body = chart_body_height(MARKET_WORKSPACE_HEIGHT).expect("workspace body height");
+        let body = chart_body_height(market_chart_height(1000.0)).expect("workspace body height");
         let layout = chart_layout(body).expect("layout fits workspace");
         assert_eq!(chart_layout(body), Some(layout));
         for index in 0..items.len() {
