@@ -619,14 +619,18 @@ impl MarketPanel {
         self.bottom_tab = tab;
         match tab {
             BottomTab::Positions
-                if !matches!(self.positions_status, PanelStatus::Loading)
-                    && self.position_gateway.is_some() =>
+                if should_auto_load_bottom_list(
+                    &self.positions_status,
+                    self.position_gateway.is_some(),
+                ) =>
             {
                 self.load_positions(cx);
             }
             BottomTab::Orders
-                if !matches!(self.orders_status, PanelStatus::Loading)
-                    && self.order_gateway.is_some() =>
+                if should_auto_load_bottom_list(
+                    &self.orders_status,
+                    self.order_gateway.is_some(),
+                ) =>
             {
                 self.load_orders(cx);
             }
@@ -2778,6 +2782,11 @@ fn should_apply_listing_response(
     gateway_present && current_generation == expected_generation
 }
 
+/// 仅当列表处于未连接或错误状态时，切换标签才自动触发一次加载。
+fn should_auto_load_bottom_list(status: &PanelStatus, gateway_present: bool) -> bool {
+    gateway_present && matches!(status, PanelStatus::Disconnected | PanelStatus::Error(_))
+}
+
 /// 依次拉取全部持仓页，避免当前交易对落在首屏之外时被误判为 0。
 fn fetch_all_positions(
     gateway: &dyn PositionGateway,
@@ -2980,6 +2989,7 @@ mod tests {
     use std::process::Command;
     use std::rc::Rc;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use chrono::{DateTime, Utc};
     use gpui_kit::{
@@ -3013,7 +3023,7 @@ mod tests {
         visible_exchange_alert,
     };
     use crate::app::{MarketTab, Page, TradeApp};
-    use crate::gateway::HttpGateway;
+    use crate::gateway::{HttpGateway, OrderGateway, PositionGateway};
     use crate::ui::PanelStatus;
 
     const HEADLESS_RUNTIME_SCENARIO: &str = "TRADEX_HEADLESS_CHART_RUNTIME_SCENARIO";
@@ -3069,6 +3079,76 @@ mod tests {
                 order
             })
             .collect()
+    }
+
+    struct CountingListingGateway {
+        position_requests: Arc<AtomicUsize>,
+        order_requests: Arc<AtomicUsize>,
+    }
+
+    impl PositionGateway for CountingListingGateway {
+        fn list_positions(
+            &self,
+            page: u32,
+            page_size: u32,
+            _user_id: Option<Uuid>,
+        ) -> Result<trade_contract::models::position::PositionPage, crate::gateway::GatewayError>
+        {
+            self.position_requests.fetch_add(1, Ordering::SeqCst);
+            Ok(trade_contract::models::position::PositionPage {
+                items: Vec::new(),
+                page,
+                page_size,
+                total: 0,
+            })
+        }
+
+        fn create_position(
+            &self,
+            _request: trade_contract::models::position::CreatePositionRequest,
+        ) -> Result<PositionResponse, crate::gateway::GatewayError> {
+            unreachable!()
+        }
+
+        fn update_position(
+            &self,
+            _id: Uuid,
+            _request: trade_contract::models::position::UpdatePositionRequest,
+        ) -> Result<PositionResponse, crate::gateway::GatewayError> {
+            unreachable!()
+        }
+
+        fn delete_position(&self, _id: Uuid) -> Result<(), crate::gateway::GatewayError> {
+            unreachable!()
+        }
+
+        fn binance_positions(
+            &self,
+            _request: trade_contract::models::binance::BinanceAccountPositionsRequest,
+        ) -> Result<
+            trade_contract::models::binance::BinancePositionList,
+            crate::gateway::GatewayError,
+        > {
+            unreachable!()
+        }
+    }
+
+    impl OrderGateway for CountingListingGateway {
+        fn list_orders(
+            &self,
+            page: u32,
+            page_size: u32,
+            _status: Option<OrderStatus>,
+        ) -> Result<trade_contract::models::order::OrderPage, crate::gateway::GatewayError>
+        {
+            self.order_requests.fetch_add(1, Ordering::SeqCst);
+            Ok(trade_contract::models::order::OrderPage {
+                items: Vec::new(),
+                page,
+                page_size,
+                total: 0,
+            })
+        }
     }
 
     fn panel_has_chart_layout(panel: &Entity<MarketPanel>, cx: &AsyncApp, body: f32) -> bool {
@@ -3930,6 +4010,44 @@ mod tests {
             )?;
         }
 
+        // 已就绪列表重复点击当前/其他标签不得重新发出全量请求。
+        let position_requests = Arc::new(AtomicUsize::new(0));
+        let order_requests = Arc::new(AtomicUsize::new(0));
+        let listing_gateway: Arc<CountingListingGateway> = Arc::new(CountingListingGateway {
+            position_requests: position_requests.clone(),
+            order_requests: order_requests.clone(),
+        });
+        app.update(cx, |app, cx| {
+            app.market.update(cx, |panel, cx| {
+                panel.position_gateway = Some(listing_gateway.clone());
+                panel.order_gateway = Some(listing_gateway);
+                panel.positions = sample_positions();
+                panel.positions_status = PanelStatus::Ready;
+                panel.orders = sample_orders();
+                panel.orders_status = PanelStatus::Ready;
+                panel.bottom_tab = BottomTab::Positions;
+                panel.select_bottom_tab(BottomTab::Positions, cx);
+                panel.select_bottom_tab(BottomTab::Positions, cx);
+                panel.select_bottom_tab(BottomTab::Orders, cx);
+                panel.select_bottom_tab(BottomTab::Orders, cx);
+                panel.select_bottom_tab(BottomTab::Positions, cx);
+            });
+            cx.notify();
+        });
+        let position_request_count = position_requests.load(Ordering::SeqCst);
+        let order_request_count = order_requests.load(Ordering::SeqCst);
+        if position_request_count != 0 || order_request_count != 0 {
+            return Err(format!(
+                "selecting ready bottom tabs triggered duplicate loads: positions={position_request_count} orders={order_request_count}"
+            ));
+        }
+        if !matches!(
+            market.read_with(cx, |panel, _| panel.positions_status.clone()),
+            PanelStatus::Ready
+        ) {
+            return Err("selecting a ready bottom tab changed positions status".to_owned());
+        }
+
         window
             .update(cx, |_, window, _| window.remove_window())
             .map_err(|error| error.to_string())?;
@@ -4595,6 +4713,32 @@ mod tests {
     }
 
     #[test]
+    fn bottom_tab_auto_load_only_triggers_for_disconnected_or_error_lists() {
+        assert!(super::should_auto_load_bottom_list(
+            &PanelStatus::Disconnected,
+            true
+        ));
+        assert!(super::should_auto_load_bottom_list(
+            &PanelStatus::Error("加载失败".to_owned()),
+            true
+        ));
+        // 已就绪或正在加载的列表切换标签时不再自动请求。
+        assert!(!super::should_auto_load_bottom_list(
+            &PanelStatus::Ready,
+            true
+        ));
+        assert!(!super::should_auto_load_bottom_list(
+            &PanelStatus::Loading,
+            true
+        ));
+        // 没有网关时任何状态都不触发请求。
+        assert!(!super::should_auto_load_bottom_list(
+            &PanelStatus::Disconnected,
+            false
+        ));
+    }
+
+    #[test]
     fn current_position_text_requires_ready_status_before_showing_zero() {
         let positions = sample_positions();
         assert_eq!(
@@ -4622,8 +4766,6 @@ mod tests {
 
     #[test]
     fn fetches_all_position_pages_and_pending_orders() {
-        use crate::gateway::{OrderGateway, PositionGateway};
-
         struct MultiPageGateway;
 
         impl PositionGateway for MultiPageGateway {
