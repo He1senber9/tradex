@@ -18,6 +18,7 @@ use trade_contract::models::{
         CreateMarketQuoteRequest, ExchangeKlineSeries, ExchangeLatencyList, ExchangeOrderBook,
         ExchangeTicker, MarketQuotePage, MarketQuoteResponse, UpdateMarketQuoteRequest,
     },
+    order::OrderPage,
     position::{CreatePositionRequest, PositionPage, PositionResponse, UpdatePositionRequest},
     strategy::{CreateStrategyRequest, StrategyPage, StrategyResponse, UpdateStrategyRequest},
     strategy_template::{
@@ -26,7 +27,10 @@ use trade_contract::models::{
     },
     user::UserResponse,
 };
-use trade_domain::models::market::{ExchangeMarket, KlineInterval};
+use trade_domain::models::{
+    market::{ExchangeMarket, KlineInterval},
+    order::OrderStatus,
+};
 
 use super::GatewayError;
 
@@ -204,6 +208,21 @@ pub trait PositionGateway: Send + Sync {
     ) -> Result<BinancePositionList, GatewayError>;
 }
 
+/// 委托单只读查询能力。
+pub trait OrderGateway: Send + Sync {
+    /// 分页查询委托单，可按状态过滤。
+    ///
+    /// # Errors
+    ///
+    /// 认证失败、服务端业务错误或网络失败时返回 [`GatewayError`]。
+    fn list_orders(
+        &self,
+        page: u32,
+        page_size: u32,
+        status: Option<OrderStatus>,
+    ) -> Result<OrderPage, GatewayError>;
+}
+
 /// 策略回测能力。
 pub trait BacktestGateway: Send + Sync {
     /// 执行策略回测。
@@ -351,6 +370,7 @@ pub trait Gateway:
     AuthGateway
     + MarketGateway
     + PositionGateway
+    + OrderGateway
     + ExchangeAccountGateway
     + BacktestGateway
     + StrategyGateway
@@ -362,6 +382,7 @@ impl<T> Gateway for T where
     T: AuthGateway
         + MarketGateway
         + PositionGateway
+        + OrderGateway
         + ExchangeAccountGateway
         + BacktestGateway
         + StrategyGateway

@@ -12,7 +12,7 @@ use trade_contract::models::user::UserResponse;
 
 use crate::app::{AccountTab, DEFAULT_BASE_URL, Page, TradeApp};
 use crate::gateway::{
-    AuthGateway, Gateway, GatewayError, HttpGateway, MarketGateway, PositionGateway,
+    AuthGateway, Gateway, GatewayError, HttpGateway, MarketGateway, OrderGateway, PositionGateway,
     StrategyGateway, StrategyTemplateGateway, public_market_gateway,
 };
 use crate::session_store::{self, SavedSession};
@@ -314,6 +314,7 @@ impl TradeApp {
         let market_gateway: Arc<dyn MarketGateway> = gateway.clone();
         let egress_gateway = market_gateway.clone();
         let position_gateway: Arc<dyn PositionGateway> = gateway.clone();
+        let order_gateway: Arc<dyn OrderGateway> = gateway.clone();
         let strategy_gateway: Arc<dyn StrategyGateway> = gateway.clone();
         let strategy_template_gateway: Arc<dyn StrategyTemplateGateway> = gateway.clone();
         self.set_network_gateway(Some(market_gateway.clone()), cx);
@@ -322,10 +323,27 @@ impl TradeApp {
         self.refresh_all_exchange_overviews(cx);
         self.refresh_all_profit_histories(cx);
         self.market.update(cx, |panel, cx| {
-            panel.set_gateway(Some(market_gateway.clone()), cx)
+            panel.set_gateway(Some(market_gateway.clone()), cx);
+            panel.set_trading_gateways(
+                Some(position_gateway.clone()),
+                Some(order_gateway.clone()),
+                cx,
+            );
+        });
+        self.futures_market.update(cx, |panel, cx| {
+            panel.set_trading_gateways(
+                Some(position_gateway.clone()),
+                Some(order_gateway.clone()),
+                cx,
+            );
         });
         self.us_stock_token_market.update(cx, |panel, cx| {
-            panel.set_gateway(Some(market_gateway.clone()), cx)
+            panel.set_gateway(Some(market_gateway.clone()), cx);
+            panel.set_trading_gateways(
+                Some(position_gateway.clone()),
+                Some(order_gateway.clone()),
+                cx,
+            );
         });
         self.us_stock_token_market.update(cx, |panel, cx| {
             panel.set_exchange_gateway(Some(market_gateway), cx)
@@ -349,12 +367,18 @@ impl TradeApp {
         self.session.user = None;
         self.session.status = "尚未连接服务".to_owned();
         self.session.error = false;
-        self.market
-            .update(cx, |panel, cx| panel.set_gateway(None, cx));
-        self.futures_market
-            .update(cx, |panel, cx| panel.set_gateway(None, cx));
-        self.us_stock_token_market
-            .update(cx, |panel, cx| panel.set_gateway(None, cx));
+        self.market.update(cx, |panel, cx| {
+            panel.set_gateway(None, cx);
+            panel.set_trading_gateways(None, None, cx);
+        });
+        self.futures_market.update(cx, |panel, cx| {
+            panel.set_gateway(None, cx);
+            panel.set_trading_gateways(None, None, cx);
+        });
+        self.us_stock_token_market.update(cx, |panel, cx| {
+            panel.set_gateway(None, cx);
+            panel.set_trading_gateways(None, None, cx);
+        });
         self.positions
             .update(cx, |panel, cx| panel.set_gateway(None, cx));
         self.strategies

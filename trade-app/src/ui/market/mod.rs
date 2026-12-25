@@ -26,13 +26,20 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive as _;
 use uuid::Uuid;
 
-use trade_contract::models::market::{
-    CreateMarketQuoteRequest, ExchangeKlineSeries, ExchangeOrderBook, ExchangeOrderBookLevel,
-    ExchangeTicker, UpdateMarketQuoteRequest,
+use trade_contract::models::{
+    market::{
+        CreateMarketQuoteRequest, ExchangeKlineSeries, ExchangeOrderBook, ExchangeOrderBookLevel,
+        ExchangeTicker, UpdateMarketQuoteRequest,
+    },
+    order::OrderResponse,
+    position::PositionResponse,
 };
-use trade_domain::models::market::{ExchangeMarket, KlineInterval};
+use trade_domain::models::{
+    market::{ExchangeMarket, KlineInterval},
+    order::{OrderSide, OrderStatus},
+};
 
-use crate::gateway::MarketGateway;
+use crate::gateway::{GatewayError, MarketGateway, OrderGateway, PositionGateway};
 use crate::ui::PanelStatus;
 use crate::ui::table::{PaginationState, paginated_table, pagination_controls};
 use chart::{
@@ -40,8 +47,8 @@ use chart::{
     ChartDataState, ChartDerivedData, ChartHeaderModel, ChartMappingMode, DATA_ROW_HEIGHT,
     HEADER_HEIGHT, HEADER_TOP_ROW_HEIGHT, HeaderField, HeaderTone, MACD_DEA_COLOR, MACD_DIF_COLOR,
     MARKET_WORKSPACE_HEIGHT, RSI_COLOR, SECTION_TITLE_HEIGHT, STATUS_SLOT_HEIGHT, chart_data_state,
-    chart_layout, format_display_volume, kline_price, paint_candles, paint_intraday,
-    paint_intraday_volume, paint_macd, paint_rsi, paint_time_axis, paint_volume,
+    chart_layout_with_indicators, format_display_volume, kline_price, paint_candles,
+    paint_intraday, paint_intraday_volume, paint_macd, paint_rsi, paint_time_axis, paint_volume,
 };
 use table::MarketRows;
 
@@ -66,6 +73,16 @@ const ORDER_BOOK_LIMIT: u32 = 20;
 const ORDER_BOOK_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 /// 盘口每侧展示档位。
 const ORDER_BOOK_VISIBLE_LEVELS: usize = 10;
+/// 订单簿卡片宽度。
+const ORDER_BOOK_WIDTH: f32 = 240.0;
+/// 右侧买入/卖出样式面板宽度。
+const TRADE_PANEL_WIDTH: f32 = 248.0;
+/// 显示右侧交易面板的最小窗口宽度（已确认需求：>= 1100px 显示，< 1100px 隐藏）。
+const TRADE_PANEL_MIN_VIEWPORT_WIDTH: f32 = 1100.0;
+/// 窗口窄于此宽度时压缩 K 线头部交易对切换，避免三栏布局裁剪工具栏。
+const COMPACT_TOOLBAR_MAX_VIEWPORT_WIDTH: f32 = 1200.0;
+/// 底部仓位/委托列表每页条数。
+const BOTTOM_LIST_PAGE_SIZE: u32 = 20;
 
 /// 可切换的行情交易对。
 #[derive(Clone, Copy)]
@@ -89,6 +106,29 @@ const SINGLE_SOXL: [MarketSymbolOption; 1] = [MarketSymbolOption {
     symbol: "SOXL-USDT",
     display: "SOXL/USDT",
 }];
+
+/// 底部信息区的标签页。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BottomTab {
+    Positions,
+    Orders,
+    Quotes,
+}
+
+/// 右侧交易面板的方向选择（仅本地界面状态）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TradeSide {
+    Buy,
+    Sell,
+}
+
+/// 右侧交易面板的下单类型标签（仅本地界面状态）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TradeOrderType {
+    Market,
+    Limit,
+    Pro,
+}
 
 /// 单个 K 线周期的加载状态。
 struct KlineState {
@@ -248,6 +288,12 @@ struct ChartLayoutProbe {
     ticker_bar_bounds: Option<Bounds<Pixels>>,
     ticker_bar_children: Vec<Bounds<Pixels>>,
     root_children: Vec<Bounds<Pixels>>,
+    indicator_button_bounds: Option<Bounds<Pixels>>,
+    order_book_bounds: Option<Bounds<Pixels>>,
+    trade_panel_bounds: Option<Bounds<Pixels>>,
+    trade_side_buttons: [Option<Bounds<Pixels>>; 2],
+    trade_type_tabs: Vec<Bounds<Pixels>>,
+    bottom_panel_bounds: Option<Bounds<Pixels>>,
 }
 
 /// 行情报价管理视图。
@@ -295,6 +341,38 @@ pub struct MarketPanel {
     dismissed_alert: Option<String>,
     /// 刷新循环代号；重新连接时递增，使旧循环自然退出。
     ticker_generation: u64,
+    /// 是否显示 MACD/RSI 副图，默认只显示主图与成交量。
+    show_indicators: bool,
+    /// 底部信息区当前标签。
+    bottom_tab: BottomTab,
+    /// 右侧交易面板当前方向。
+    trade_side: TradeSide,
+    /// 右侧交易面板当前订单类型。
+    trade_order_type: TradeOrderType,
+    /// 右侧交易面板本地比例选择（仅界面状态）。
+    trade_percent: u8,
+    /// 底部仓位列表数据。
+    positions: Vec<PositionResponse>,
+    /// 底部仓位列表加载状态。
+    positions_status: PanelStatus,
+    /// 底部当前委托列表数据。
+    orders: Vec<OrderResponse>,
+    /// 底部当前委托列表加载状态。
+    orders_status: PanelStatus,
+    /// 只读持仓查询网关。
+    position_gateway: Option<Arc<dyn PositionGateway>>,
+    /// 只读委托查询网关。
+    order_gateway: Option<Arc<dyn OrderGateway>>,
+    /// 持仓请求代次；连接切换或重新加载时递增，丢弃过期的异步响应。
+    positions_generation: u64,
+    /// 委托请求代次；连接切换或重新加载时递增，丢弃过期的异步响应。
+    orders_generation: u64,
+    /// 底部仓位列表滚动句柄，供测试核对末行可访问性。
+    #[cfg(test)]
+    positions_scroll_handle: ScrollHandle,
+    /// 底部当前委托列表滚动句柄，供测试核对末行可访问性。
+    #[cfg(test)]
+    orders_scroll_handle: ScrollHandle,
 }
 
 impl MarketPanel {
@@ -394,6 +472,23 @@ impl MarketPanel {
             order_book_error: None,
             dismissed_alert: None,
             ticker_generation: 0,
+            show_indicators: false,
+            bottom_tab: BottomTab::Positions,
+            trade_side: TradeSide::Buy,
+            trade_order_type: TradeOrderType::Market,
+            trade_percent: 0,
+            positions: Vec::new(),
+            positions_status: PanelStatus::Disconnected,
+            orders: Vec::new(),
+            orders_status: PanelStatus::Disconnected,
+            position_gateway: None,
+            order_gateway: None,
+            positions_generation: 0,
+            orders_generation: 0,
+            #[cfg(test)]
+            positions_scroll_handle: ScrollHandle::new(),
+            #[cfg(test)]
+            orders_scroll_handle: ScrollHandle::new(),
         }
     }
 
@@ -413,6 +508,155 @@ impl MarketPanel {
         } else {
             self.status = PanelStatus::Disconnected;
             cx.notify();
+        }
+    }
+
+    /// 注入只读持仓与委托查询网关，并清空/加载底部列表。
+    pub fn set_trading_gateways(
+        &mut self,
+        positions: Option<Arc<dyn PositionGateway>>,
+        orders: Option<Arc<dyn OrderGateway>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.position_gateway = positions;
+        self.order_gateway = orders;
+        self.positions_generation = self.positions_generation.wrapping_add(1);
+        self.orders_generation = self.orders_generation.wrapping_add(1);
+        self.positions.clear();
+        self.orders.clear();
+        self.positions_status = PanelStatus::Disconnected;
+        self.orders_status = PanelStatus::Disconnected;
+        if self.position_gateway.is_some() {
+            self.load_positions(cx);
+        }
+        if self.order_gateway.is_some() {
+            self.load_orders(cx);
+        }
+        cx.notify();
+    }
+
+    fn load_positions(&mut self, cx: &mut Context<Self>) {
+        let Some(gateway) = self.position_gateway.clone() else {
+            self.positions_status = PanelStatus::Disconnected;
+            cx.notify();
+            return;
+        };
+        self.positions_generation = self.positions_generation.wrapping_add(1);
+        let generation = self.positions_generation;
+        self.positions_status = PanelStatus::Loading;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { fetch_all_positions(gateway.as_ref()) })
+                .await;
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |panel, cx| {
+                    if !should_apply_listing_response(
+                        panel.position_gateway.is_some(),
+                        panel.positions_generation,
+                        generation,
+                    ) {
+                        return;
+                    }
+                    match result {
+                        Ok(positions) => {
+                            panel.positions = positions;
+                            panel.positions_status = PanelStatus::Ready;
+                        }
+                        Err(error) => {
+                            panel.positions_status = PanelStatus::Error(error.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn load_orders(&mut self, cx: &mut Context<Self>) {
+        let Some(gateway) = self.order_gateway.clone() else {
+            self.orders_status = PanelStatus::Disconnected;
+            cx.notify();
+            return;
+        };
+        self.orders_generation = self.orders_generation.wrapping_add(1);
+        let generation = self.orders_generation;
+        self.orders_status = PanelStatus::Loading;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { fetch_all_pending_orders(gateway.as_ref()) })
+                .await;
+            if let Some(this) = this.upgrade() {
+                this.update(cx, |panel, cx| {
+                    if !should_apply_listing_response(
+                        panel.order_gateway.is_some(),
+                        panel.orders_generation,
+                        generation,
+                    ) {
+                        return;
+                    }
+                    match result {
+                        Ok(orders) => {
+                            panel.orders = orders;
+                            panel.orders_status = PanelStatus::Ready;
+                        }
+                        Err(error) => {
+                            panel.orders_status = PanelStatus::Error(error.to_string());
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn select_bottom_tab(&mut self, tab: BottomTab, cx: &mut Context<Self>) {
+        self.bottom_tab = tab;
+        match tab {
+            BottomTab::Positions
+                if should_auto_load_bottom_list(
+                    &self.positions_status,
+                    self.position_gateway.is_some(),
+                ) =>
+            {
+                self.load_positions(cx);
+            }
+            BottomTab::Orders
+                if should_auto_load_bottom_list(
+                    &self.orders_status,
+                    self.order_gateway.is_some(),
+                ) =>
+            {
+                self.load_orders(cx);
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// 刷新当前底部标签页对应的列表，供“刷新”按钮和页面切换复用。
+    fn refresh_bottom_tab(&mut self, cx: &mut Context<Self>) {
+        match self.bottom_tab {
+            BottomTab::Positions if self.position_gateway.is_some() => self.load_positions(cx),
+            BottomTab::Orders if self.order_gateway.is_some() => self.load_orders(cx),
+            BottomTab::Quotes if self.gateway.is_some() => self.load_page(1, cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// 重新加载持仓与当前委托；服务未连接时保持断开状态。
+    pub(crate) fn refresh_trading_lists(&mut self, cx: &mut Context<Self>) {
+        if self.position_gateway.is_some() {
+            self.load_positions(cx);
+        }
+        if self.order_gateway.is_some() {
+            self.load_orders(cx);
         }
     }
 
@@ -455,6 +699,7 @@ impl MarketPanel {
         self.display_symbol = option.display;
         let gateway = self.exchange_gateway.clone();
         self.set_exchange_gateway(gateway, cx);
+        self.refresh_trading_lists(cx);
     }
 
     /// 清空悬停索引并刷新视图，供切换市场或面板隐藏时复位头部、数值与十字线。
@@ -798,9 +1043,11 @@ impl MarketPanel {
     }
 
     /// 渲染行情 K 线图：四个视图共用同一套头部、固定布局与绘制规则。
-    fn kline_chart(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn kline_chart(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_interval = self.chart_tab.interval();
         let is_intraday = matches!(self.chart_tab, ChartTab::Intraday);
+        let compact_toolbar =
+            window.viewport_size().width.as_f32() < COMPACT_TOOLBAR_MAX_VIEWPORT_WIDTH;
         let state = self
             .klines
             .iter()
@@ -843,9 +1090,12 @@ impl MarketPanel {
         if self.symbol_options.len() > 1 {
             for (index, option) in self.symbol_options.iter().copied().enumerate() {
                 let active = self.market_symbol == option.symbol;
-                let mut button = Button::new(("market-symbol", index))
-                    .xsmall()
-                    .label(option.display);
+                let label = if compact_toolbar {
+                    option.display.split('/').next().unwrap_or(option.display)
+                } else {
+                    option.display
+                };
+                let mut button = Button::new(("market-symbol", index)).xsmall().label(label);
                 button = if active {
                     button.primary()
                 } else {
@@ -858,26 +1108,57 @@ impl MarketPanel {
                 )));
             }
         }
+        let mut indicator_button = Button::new("toggle-indicators").xsmall().label("指标");
+        indicator_button = if self.show_indicators {
+            indicator_button.primary()
+        } else {
+            indicator_button.ghost()
+        };
+        let indicator_button =
+            indicator_button.on_click(cx.listener(|panel, _: &ClickEvent, _: &mut Window, cx| {
+                panel.show_indicators = !panel.show_indicators;
+                cx.notify();
+            }));
+        #[cfg(test)]
+        let indicator_button = {
+            let probe = self.chart_layout_probe.clone();
+            div()
+                .child(indicator_button)
+                .on_prepaint(move |bounds, _, _| {
+                    probe.borrow_mut().indicator_button_bounds = Some(bounds);
+                })
+        };
+        let right_tools = h_flex()
+            .gap_1()
+            .items_center()
+            .child(tabs)
+            .child(indicator_button);
+
         let mut top_row = h_flex()
             .w_full()
             .h(px(HEADER_TOP_ROW_HEIGHT))
             .flex_none()
-            .gap_2()
+            .gap(px(if compact_toolbar { 4.0 } else { 8.0 }))
             .items_center()
             .justify_between()
             .overflow_hidden();
         if self.symbol_options.len() > 1 {
-            top_row = top_row.child(symbol_tabs).child(tabs);
+            top_row = top_row.child(symbol_tabs).child(right_tools);
         } else {
+            let venue_symbol_label = if compact_toolbar {
+                self.display_symbol.to_owned()
+            } else {
+                format!("{} · {}", self.venue_label, self.display_symbol)
+            };
             top_row = top_row
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
                         .text_sm()
-                        .child(format!("{} · {}", self.venue_label, self.display_symbol)),
+                        .child(venue_symbol_label),
                 )
-                .child(tabs);
+                .child(right_tools);
         }
 
         let series = state.and_then(|state| state.series.as_ref());
@@ -971,7 +1252,8 @@ impl MarketPanel {
             .child(status_slot);
 
         let measured_body_height = self.chart_body_height.get();
-        let layout = measured_body_height.and_then(chart_layout);
+        let layout = measured_body_height
+            .and_then(|height| chart_layout_with_indicators(height, self.show_indicators));
         let body: AnyElement = match (data_state, series, ready, layout) {
             (ChartDataState::Ready, Some(_), Some((items, derived)), Some(layout)) => {
                 let hover_index = self.hovered_kline.filter(|index| *index < items.len());
@@ -1124,7 +1406,7 @@ impl MarketPanel {
                 )
                 .size_full();
 
-                v_flex()
+                let mut chart = v_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -1194,8 +1476,9 @@ impl MarketPanel {
                                     .child(volume_text),
                             )
                             .child(div().flex_1().min_h_0().w_full().child(volume_canvas)),
-                    )
-                    .child(
+                    );
+                if layout.macd_section_height > 0.0 {
+                    chart = chart.child(
                         v_flex()
                             .w_full()
                             .h(px(layout.macd_section_height))
@@ -1231,8 +1514,10 @@ impl MarketPanel {
                                     ),
                             )
                             .child(div().flex_1().min_h_0().w_full().child(macd_canvas)),
-                    )
-                    .child(
+                    );
+                }
+                if layout.rsi_section_height > 0.0 {
+                    chart = chart.child(
                         v_flex()
                             .w_full()
                             .h(px(layout.rsi_section_height))
@@ -1258,8 +1543,9 @@ impl MarketPanel {
                                     ),
                             )
                             .child(div().flex_1().min_h_0().w_full().child(rsi_canvas)),
-                    )
-                    .into_any_element()
+                    );
+                }
+                chart.into_any_element()
             }
             (ChartDataState::Ready, Some(_), _, None) if measured_body_height.is_none() => {
                 placeholder_text(
@@ -1331,15 +1617,20 @@ impl MarketPanel {
             })
     }
 
-    /// 行情工作区：左侧 K 线大图，右侧盘口。
+    /// 行情工作区：左侧 K 线大图，中间订单簿，宽屏时右侧买入/卖出面板。
     fn market_workspace(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
+        let viewport_width = window.viewport_size().width.as_f32();
+        let mut row = h_flex()
             .w_full()
             .h(px(MARKET_WORKSPACE_HEIGHT))
             .min_h_0()
             .gap_3()
             .child(self.kline_chart(window, cx))
-            .child(self.order_book_panel(cx))
+            .child(self.order_book_panel(cx));
+        if viewport_width >= TRADE_PANEL_MIN_VIEWPORT_WIDTH {
+            row = row.child(self.trade_panel(cx));
+        }
+        row
     }
 
     /// 渲染 20 档盘口卡片：卖盘在上、最新价居中、买盘在下。
@@ -1352,7 +1643,7 @@ impl MarketPanel {
                 OrderBookLiveState::Ready => cx.theme().chart_bullish,
             };
         let mut card = v_flex()
-            .w(px(300.))
+            .w(px(ORDER_BOOK_WIDTH))
             .h_full()
             .gap_2()
             .p_2()
@@ -1383,23 +1674,31 @@ impl MarketPanel {
             .child(
                 h_flex()
                     .items_center()
-                    .justify_between()
                     .px_1()
                     .pb_1()
+                    .gap_1()
                     .border_b_1()
                     .border_color(cx.theme().border.opacity(0.7))
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("价格")
-                    .child("数量"),
+                    .child(div().flex_1().min_w_0().child("价格"))
+                    .child(div().flex_1().min_w_0().text_right().child("数量"))
+                    .child(div().flex_1().min_w_0().text_right().child("累计")),
             );
-
         let Some(book) = &self.order_book else {
             let (message, color) = match &self.order_book_error {
                 Some(_) => ("暂无盘口数据".to_owned(), cx.theme().muted_foreground),
                 None => ("正在获取盘口...".to_owned(), cx.theme().muted_foreground),
             };
-            return card.child(placeholder_text(message, color));
+            card = card.child(placeholder_text(message, color));
+            #[cfg(test)]
+            let card = {
+                let probe = self.chart_layout_probe.clone();
+                card.on_prepaint(move |bounds, _, _| {
+                    probe.borrow_mut().order_book_bounds = Some(bounds);
+                })
+            };
+            return card;
         };
 
         let ask_color = cx.theme().chart_bearish;
@@ -1416,7 +1715,7 @@ impl MarketPanel {
             .unwrap_or_default()
             .max(bid_depths.last().copied().unwrap_or_default());
 
-        let mut asks = v_flex().w_full().gap(px(1.));
+        let mut asks = v_flex().w_full().gap_0();
         for index in (0..ask_count).rev() {
             let ratio = depth_ratio(ask_depths[index], max_depth);
             asks = asks.child(order_book_row(
@@ -1425,9 +1724,10 @@ impl MarketPanel {
                 muted,
                 ask_color,
                 ratio,
+                ask_depths[index],
             ));
         }
-        let mut bids = v_flex().w_full().gap(px(1.));
+        let mut bids = v_flex().w_full().gap_0();
         for index in 0..bid_count {
             let ratio = depth_ratio(bid_depths[index], max_depth);
             bids = bids.child(order_book_row(
@@ -1436,6 +1736,7 @@ impl MarketPanel {
                 muted,
                 bid_color,
                 ratio,
+                bid_depths[index],
             ));
         }
 
@@ -1471,7 +1772,595 @@ impl MarketPanel {
                 .child(div().text_xs().text_color(muted).child(spread)),
         );
         card = card.child(bids);
+        #[cfg(test)]
+        let card = {
+            let probe = self.chart_layout_probe.clone();
+            card.on_prepaint(move |bounds, _, _| {
+                probe.borrow_mut().order_book_bounds = Some(bounds);
+            })
+        };
         card
+    }
+
+    /// 右侧 Hyperliquid 风格买入/卖出面板（仅界面展示，不提交任何委托）。
+    fn trade_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let foreground = cx.theme().foreground;
+        let bullish = cx.theme().chart_bullish;
+        let bearish = cx.theme().chart_bearish;
+        let base_asset = self
+            .display_symbol
+            .split('/')
+            .next()
+            .unwrap_or(self.display_symbol);
+        let current_position = current_position_text(
+            &self.positions_status,
+            &self.positions,
+            self.market_symbol,
+            base_asset,
+        );
+        let side_color = if self.trade_side == TradeSide::Buy {
+            bullish
+        } else {
+            bearish
+        };
+
+        let mut buy_button = Button::new("trade-side-buy").xsmall().label("买入/做多");
+        buy_button = if self.trade_side == TradeSide::Buy {
+            buy_button.success()
+        } else {
+            buy_button.ghost()
+        };
+        let buy_button =
+            buy_button.on_click(cx.listener(|panel, _: &ClickEvent, _: &mut Window, cx| {
+                panel.trade_side = TradeSide::Buy;
+                cx.notify();
+            }));
+        let mut sell_button = Button::new("trade-side-sell").xsmall().label("卖出/做空");
+        sell_button = if self.trade_side == TradeSide::Sell {
+            sell_button.danger()
+        } else {
+            sell_button.ghost()
+        };
+        let sell_button =
+            sell_button.on_click(cx.listener(|panel, _: &ClickEvent, _: &mut Window, cx| {
+                panel.trade_side = TradeSide::Sell;
+                cx.notify();
+            }));
+
+        let mut order_type_tabs = h_flex().w_full().gap_1().items_center();
+        for (index, (kind, label)) in [
+            (TradeOrderType::Market, "市价"),
+            (TradeOrderType::Limit, "限价"),
+            (TradeOrderType::Pro, "专业"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let active = self.trade_order_type == kind;
+            let mut button = Button::new(("trade-order-type", index))
+                .xsmall()
+                .label(label);
+            button = if active {
+                button.primary()
+            } else {
+                button.ghost()
+            };
+            order_type_tabs = order_type_tabs.child(button.on_click(cx.listener(
+                move |panel, _: &ClickEvent, _: &mut Window, cx| {
+                    panel.trade_order_type = kind;
+                    cx.notify();
+                },
+            )));
+        }
+
+        let price_text = if self.trade_order_type == TradeOrderType::Market {
+            "市价".to_owned()
+        } else {
+            self.ticker
+                .as_ref()
+                .map_or_else(|| "--".to_owned(), |ticker| ticker.price.to_string())
+        };
+
+        let mut percent_controls = h_flex().w_full().gap_1().items_center();
+        for (index, percent) in [0_u8, 25, 50, 75, 100].into_iter().enumerate() {
+            let active = self.trade_percent == percent;
+            let mut button = Button::new(("trade-percent", index))
+                .xsmall()
+                .label(format!("{percent}%"));
+            button = if active {
+                button.primary()
+            } else {
+                button.ghost()
+            };
+            percent_controls = percent_controls.child(button.on_click(cx.listener(
+                move |panel, _: &ClickEvent, _: &mut Window, cx| {
+                    panel.trade_percent = percent;
+                    cx.notify();
+                },
+            )));
+        }
+
+        let buy_slot = div().flex_1().child(buy_button);
+        #[cfg(test)]
+        let buy_slot = {
+            let probe = self.chart_layout_probe.clone();
+            buy_slot.on_prepaint(move |bounds, _, _| {
+                probe.borrow_mut().trade_side_buttons[0] = Some(bounds);
+            })
+        };
+        let sell_slot = div().flex_1().child(sell_button);
+        #[cfg(test)]
+        let sell_slot = {
+            let probe = self.chart_layout_probe.clone();
+            sell_slot.on_prepaint(move |bounds, _, _| {
+                probe.borrow_mut().trade_side_buttons[1] = Some(bounds);
+            })
+        };
+        #[cfg(test)]
+        let order_type_tabs = {
+            let probe = self.chart_layout_probe.clone();
+            order_type_tabs.on_children_prepainted(move |bounds, _, _| {
+                probe.borrow_mut().trade_type_tabs = bounds.to_vec();
+            })
+        };
+
+        let mut action_button =
+            Button::new("trade-submit")
+                .small()
+                .w_full()
+                .label(match self.trade_side {
+                    TradeSide::Buy => "买入/做多",
+                    TradeSide::Sell => "卖出/做空",
+                });
+        action_button = if self.trade_side == TradeSide::Buy {
+            action_button.success()
+        } else {
+            action_button.danger()
+        };
+        let action_button =
+            action_button.on_click(cx.listener(|_panel, _: &ClickEvent, _: &mut Window, cx| {
+                // 仅界面展示：点击只刷新本地视图，不调用任何下单接口。
+                cx.notify();
+            }));
+
+        let card = v_flex()
+            .w(px(TRADE_PANEL_WIDTH))
+            .h_full()
+            .p_2()
+            .gap_2()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .bg(cx.theme().muted.opacity(0.45))
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("trade-mode-cross")
+                            .ghost()
+                            .xsmall()
+                            .label("全仓"),
+                    )
+                    .child(Button::new("trade-leverage").ghost().xsmall().label("10x"))
+                    .child(
+                        Button::new("trade-margin-mode")
+                            .ghost()
+                            .xsmall()
+                            .label("逐仓/统一"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_1()
+                    .items_center()
+                    .child(buy_slot)
+                    .child(sell_slot),
+            )
+            .child(order_type_tabs)
+            .child(trade_info_row(
+                "可用",
+                "-- USDC".to_owned(),
+                muted,
+                foreground,
+            ))
+            .child(trade_info_row(
+                "当前仓位",
+                current_position,
+                muted,
+                foreground,
+            ))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(div().text_color(muted).child("价格"))
+                            .child(div().text_color(muted).child(base_asset.to_owned())),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(border)
+                            .bg(cx.theme().input)
+                            .text_sm()
+                            .child(price_text),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(div().text_color(muted).child("数量"))
+                            .child(div().text_color(muted).child(base_asset.to_owned())),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(border)
+                            .bg(cx.theme().input)
+                            .text_sm()
+                            .child("0.00"),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(
+                        h_flex().w_full().h(px(4.)).rounded_full().bg(border).child(
+                            div()
+                                .h_full()
+                                .w(relative(f32::from(self.trade_percent) / 100.0))
+                                .rounded_full()
+                                .bg(side_color),
+                        ),
+                    )
+                    .child(percent_controls),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_3()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(trade_check_row("只减仓", border))
+                    .child(trade_check_row("止盈/止损", border)),
+            )
+            .child(action_button)
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("仅界面展示，不提交委托"),
+            )
+            .child(trade_info_row(
+                "订单价值",
+                "--".to_owned(),
+                muted,
+                foreground,
+            ))
+            .child(trade_info_row(
+                "所需保证金",
+                "--".to_owned(),
+                muted,
+                foreground,
+            ))
+            .child(trade_info_row("滑点", "--".to_owned(), muted, foreground))
+            .child(trade_info_row(
+                "费用",
+                "0.00 USDC".to_owned(),
+                muted,
+                foreground,
+            ));
+        #[cfg(test)]
+        let card = {
+            let probe = self.chart_layout_probe.clone();
+            card.on_prepaint(move |bounds, _, _| {
+                probe.borrow_mut().trade_panel_bounds = Some(bounds);
+            })
+        };
+        card
+    }
+
+    /// 底部多标签信息区：仓位 / 当前委托 / 行情报价（仅现货）。
+    fn market_bottom_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        let foreground = cx.theme().foreground;
+        let connected = self.gateway.is_some();
+        let is_quote_error = self.status.is_error();
+
+        let mut tabs = h_flex().items_center().gap_2();
+        let mut tab_options = vec![
+            (BottomTab::Positions, "仓位"),
+            (BottomTab::Orders, "当前委托"),
+        ];
+        if self.show_quote_management {
+            tab_options.push((BottomTab::Quotes, "行情报价"));
+        }
+        for (index, (tab, label)) in tab_options.into_iter().enumerate() {
+            let active = self.bottom_tab == tab;
+            let mut button = Button::new(("market-bottom-tab", index))
+                .small()
+                .label(label);
+            button = if active {
+                button.primary()
+            } else {
+                button.ghost()
+            };
+            tabs = tabs.child(button.on_click(cx.listener(
+                move |panel, _: &ClickEvent, _: &mut Window, cx| {
+                    panel.select_bottom_tab(tab, cx);
+                },
+            )));
+        }
+
+        let (status_text, status_error) = match self.bottom_tab {
+            BottomTab::Positions => (
+                self.positions_status.text(),
+                self.positions_status.is_error(),
+            ),
+            BottomTab::Orders => (self.orders_status.text(), self.orders_status.is_error()),
+            BottomTab::Quotes => (self.status.text(), is_quote_error),
+        };
+        let refresh_button = Button::new("market-bottom-refresh")
+            .small()
+            .label("刷新")
+            .on_click(cx.listener(|panel, _: &ClickEvent, _: &mut Window, cx| {
+                panel.refresh_bottom_tab(cx);
+            }));
+        let tab_bar = h_flex()
+            .w_full()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(tabs)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(if status_error { danger } else { muted })
+                    .child(status_text),
+            )
+            .child(refresh_button);
+
+        let content: AnyElement = match self.bottom_tab {
+            BottomTab::Positions => {
+                let body: AnyElement = match &self.positions_status {
+                    PanelStatus::Disconnected => {
+                        placeholder_text("连接服务后查看仓位".to_owned(), muted)
+                    }
+                    PanelStatus::Loading => placeholder_text("正在加载仓位...".to_owned(), muted),
+                    PanelStatus::Error(error) => placeholder_text(error.clone(), danger),
+                    PanelStatus::Ready if self.positions.is_empty() => {
+                        placeholder_text("暂无仓位".to_owned(), muted)
+                    }
+                    PanelStatus::Ready => {
+                        let mut list = v_flex()
+                            .id("market-bottom-positions-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll();
+                        #[cfg(test)]
+                        {
+                            list = list.track_scroll(&self.positions_scroll_handle);
+                        }
+                        for position in &self.positions {
+                            let direction = position_direction(position.quantity);
+                            let direction_color = match position.quantity.signum() {
+                                1 => cx.theme().chart_bullish,
+                                -1 => cx.theme().chart_bearish,
+                                _ => muted,
+                            };
+                            let (pnl_text, pnl_color) = match position.unrealized_pnl {
+                                Some(pnl) if pnl > Decimal::ZERO => (
+                                    format!("+{}", compact_number(pnl)),
+                                    cx.theme().chart_bullish,
+                                ),
+                                Some(pnl) if pnl < Decimal::ZERO => {
+                                    (compact_number(pnl), cx.theme().chart_bearish)
+                                }
+                                Some(pnl) => (compact_number(pnl), muted),
+                                None => ("--".to_owned(), muted),
+                            };
+                            let market_price = position
+                                .market_price
+                                .map_or_else(|| "--".to_owned(), compact_number);
+                            let market_value = position
+                                .market_value
+                                .map_or_else(|| "--".to_owned(), compact_number);
+                            list = list.child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_none()
+                                    .h(px(24.))
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .border_b_1()
+                                    .border_color(border.opacity(0.5))
+                                    .text_xs()
+                                    .child(bottom_cell(position.symbol.clone(), foreground))
+                                    .child(bottom_cell(direction, direction_color))
+                                    .child(bottom_cell(position.quantity.to_string(), foreground))
+                                    .child(bottom_cell(
+                                        compact_number(position.avg_cost),
+                                        foreground,
+                                    ))
+                                    .child(bottom_cell(market_price, foreground))
+                                    .child(bottom_cell(pnl_text, pnl_color))
+                                    .child(bottom_cell(market_value, foreground)),
+                            );
+                        }
+                        list.into_any_element()
+                    }
+                };
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(bottom_table_header(
+                        &[
+                            "市场",
+                            "方向",
+                            "数量",
+                            "开仓价",
+                            "当前价",
+                            "未实现盈亏",
+                            "市值",
+                        ],
+                        border,
+                        muted,
+                    ))
+                    .child(body)
+                    .into_any_element()
+            }
+            BottomTab::Orders => {
+                let body: AnyElement = match &self.orders_status {
+                    PanelStatus::Disconnected => {
+                        placeholder_text("连接服务后查看当前委托".to_owned(), muted)
+                    }
+                    PanelStatus::Loading => {
+                        placeholder_text("正在加载当前委托...".to_owned(), muted)
+                    }
+                    PanelStatus::Error(error) => placeholder_text(error.clone(), danger),
+                    PanelStatus::Ready if self.orders.is_empty() => {
+                        placeholder_text("暂无当前委托".to_owned(), muted)
+                    }
+                    PanelStatus::Ready => {
+                        let mut list = v_flex()
+                            .id("market-bottom-orders-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll();
+                        #[cfg(test)]
+                        {
+                            list = list.track_scroll(&self.orders_scroll_handle);
+                        }
+                        for order in &self.orders {
+                            let side_color = match order.side {
+                                OrderSide::Buy => cx.theme().chart_bullish,
+                                OrderSide::Sell => cx.theme().chart_bearish,
+                            };
+                            list = list.child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_none()
+                                    .h(px(24.))
+                                    .items_center()
+                                    .gap_2()
+                                    .px_2()
+                                    .border_b_1()
+                                    .border_color(border.opacity(0.5))
+                                    .text_xs()
+                                    .child(bottom_cell(
+                                        order.created_at.format("%m-%d %H:%M").to_string(),
+                                        foreground,
+                                    ))
+                                    .child(bottom_cell(order.symbol.clone(), foreground))
+                                    .child(bottom_cell(order_side_label(order.side), side_color))
+                                    .child(bottom_cell(compact_number(order.price), foreground))
+                                    .child(bottom_cell(order.quantity.to_string(), foreground))
+                                    .child(bottom_cell(order_status_label(order.status), muted)),
+                            );
+                        }
+                        list.into_any_element()
+                    }
+                };
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(bottom_table_header(
+                        &["时间", "市场", "方向", "价格", "数量", "状态"],
+                        border,
+                        muted,
+                    ))
+                    .child(body)
+                    .into_any_element()
+            }
+            BottomTab::Quotes => v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .gap_2()
+                .p_2()
+                .child(self.form_bar(cx))
+                .child(if connected {
+                    paginated_table(&self.table, self.pagination_bar(cx), border).into_any_element()
+                } else {
+                    placeholder_text("请先连接服务".to_owned(), muted)
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .text_color(if is_quote_error { danger } else { muted })
+                        .child(self.status.text()),
+                )
+                .into_any_element(),
+        };
+
+        let panel = v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .gap_2()
+            .child(tab_bar)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(border)
+                    .bg(cx.theme().muted.opacity(0.35))
+                    .overflow_hidden()
+                    .child(content),
+            );
+        #[cfg(test)]
+        let panel = {
+            let probe = self.chart_layout_probe.clone();
+            panel.on_prepaint(move |bounds, _, _| {
+                probe.borrow_mut().bottom_panel_bounds = Some(bounds);
+            })
+        };
+        panel
     }
 
     fn load_page(&mut self, page: u32, cx: &mut Context<Self>) {
@@ -1724,20 +2613,112 @@ impl MarketPanel {
     }
 }
 
+fn trade_info_row(
+    label: &'static str,
+    value: String,
+    muted: Hsla,
+    foreground: Hsla,
+) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .text_xs()
+        .child(div().text_color(muted).child(label))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(foreground)
+                .child(value),
+        )
+}
+
+fn trade_check_row(label: &'static str, border: Hsla) -> impl IntoElement {
+    h_flex()
+        .flex_none()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .w(px(10.))
+                .h(px(10.))
+                .rounded_sm()
+                .border_1()
+                .border_color(border),
+        )
+        .child(div().child(label))
+}
+
+fn bottom_table_header(labels: &[&'static str], border: Hsla, muted: Hsla) -> impl IntoElement {
+    let mut row = h_flex()
+        .w_full()
+        .flex_none()
+        .h(px(22.))
+        .items_center()
+        .gap_2()
+        .px_2()
+        .border_b_1()
+        .border_color(border)
+        .text_xs()
+        .text_color(muted);
+    for label in labels {
+        row = row.child(div().flex_1().min_w_0().truncate().child(*label));
+    }
+    row
+}
+
+fn bottom_cell(value: impl Into<SharedString>, color: Hsla) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .text_color(color)
+        .child(value.into())
+}
+
+fn order_side_label(side: OrderSide) -> &'static str {
+    match side {
+        OrderSide::Buy => "买入",
+        OrderSide::Sell => "卖出",
+    }
+}
+
+fn order_status_label(status: OrderStatus) -> &'static str {
+    match status {
+        OrderStatus::Pending => "待成交",
+        OrderStatus::Filled => "已成交",
+        OrderStatus::Cancelled => "已撤单",
+    }
+}
+
+fn position_direction(quantity: i64) -> &'static str {
+    if quantity > 0 {
+        "多"
+    } else if quantity < 0 {
+        "空"
+    } else {
+        "平"
+    }
+}
+
 fn order_book_row(
     level: &ExchangeOrderBookLevel,
     price_color: Hsla,
     quantity_color: Hsla,
     depth_color: Hsla,
     depth_ratio: f32,
+    cumulative: Decimal,
 ) -> impl IntoElement {
     h_flex()
         .relative()
-        .h(px(19.))
+        .h(px(17.))
         .w_full()
         .px_1()
+        .gap_1()
         .items_center()
-        .justify_between()
         .overflow_hidden()
         .rounded_sm()
         .child(
@@ -1752,27 +2733,115 @@ fn order_book_row(
         )
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
                 .text_xs()
                 .text_color(price_color)
                 .child(compact_number(level.price)),
         )
         .child(
             div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_right()
                 .text_xs()
                 .text_color(quantity_color)
-                .child(compact_number(level.quantity)),
+                .child(compact_quantity(level.quantity)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_right()
+                .text_xs()
+                .text_color(quantity_color)
+                .child(compact_quantity(cumulative)),
         )
 }
 
-fn cumulative_depths(levels: &[ExchangeOrderBookLevel]) -> Vec<f32> {
-    let mut total = 0.0_f32;
+fn cumulative_depths(levels: &[ExchangeOrderBookLevel]) -> Vec<Decimal> {
+    let mut total = Decimal::ZERO;
     levels
         .iter()
         .map(|level| {
-            total += level.quantity.to_f32().unwrap_or_default().max(0.0);
+            total += level.quantity.max(Decimal::ZERO);
             total
         })
         .collect()
+}
+
+/// 校验异步列表响应是否仍属于当前会话与最新一次请求。
+fn should_apply_listing_response(
+    gateway_present: bool,
+    current_generation: u64,
+    expected_generation: u64,
+) -> bool {
+    gateway_present && current_generation == expected_generation
+}
+
+/// 仅当列表处于未连接或错误状态时，切换标签才自动触发一次加载。
+fn should_auto_load_bottom_list(status: &PanelStatus, gateway_present: bool) -> bool {
+    gateway_present && matches!(status, PanelStatus::Disconnected | PanelStatus::Error(_))
+}
+
+/// 依次拉取全部持仓页，避免当前交易对落在首屏之外时被误判为 0。
+fn fetch_all_positions(
+    gateway: &dyn PositionGateway,
+) -> Result<Vec<PositionResponse>, GatewayError> {
+    let mut items = Vec::new();
+    let mut page = 1_u32;
+    loop {
+        let page_result = gateway.list_positions(page, BOTTOM_LIST_PAGE_SIZE, None)?;
+        let page_len = page_result.items.len();
+        items.extend(page_result.items);
+        if page_len == 0 || i64::try_from(items.len()).unwrap_or(i64::MAX) >= page_result.total {
+            break;
+        }
+        page = page.saturating_add(1);
+    }
+    Ok(items)
+}
+
+/// 依次拉取全部待成交委托页，使“当前委托”展示完整。
+fn fetch_all_pending_orders(
+    gateway: &dyn OrderGateway,
+) -> Result<Vec<OrderResponse>, GatewayError> {
+    let mut items = Vec::new();
+    let mut page = 1_u32;
+    loop {
+        let page_result =
+            gateway.list_orders(page, BOTTOM_LIST_PAGE_SIZE, Some(OrderStatus::Pending))?;
+        let page_len = page_result.items.len();
+        items.extend(page_result.items);
+        if page_len == 0 || i64::try_from(items.len()).unwrap_or(i64::MAX) >= page_result.total {
+            break;
+        }
+        page = page.saturating_add(1);
+    }
+    Ok(items)
+}
+
+/// 计算交易面板“当前仓位”展示文案：仅在持仓列表就绪后才允许显示 0。
+fn current_position_text(
+    status: &PanelStatus,
+    positions: &[PositionResponse],
+    market_symbol: &str,
+    base_asset: &str,
+) -> String {
+    match status {
+        PanelStatus::Ready => positions
+            .iter()
+            .find(|position| position.symbol == market_symbol)
+            .map_or_else(
+                || format!("0.00 {base_asset}"),
+                |position| format!("{} {base_asset}", position.quantity),
+            ),
+        PanelStatus::Loading => "加载中".to_owned(),
+        PanelStatus::Disconnected | PanelStatus::Error(_) => "--".to_owned(),
+    }
 }
 
 /// 盘口状态指示灯的三种状态。
@@ -1799,7 +2868,13 @@ fn order_book_live_state(
     }
 }
 
-fn depth_ratio(value: f32, max: f32) -> f32 {
+fn depth_ratio(value: Decimal, max: Decimal) -> f32 {
+    let Some(value) = value.to_f32() else {
+        return 0.0;
+    };
+    let Some(max) = max.to_f32() else {
+        return 0.0;
+    };
     if value <= 0.0 || max <= f32::EPSILON || !max.is_finite() {
         0.0
     } else {
@@ -1830,7 +2905,16 @@ fn kline_stat_field(field: &HeaderField, cx: &App) -> impl IntoElement {
 }
 
 fn compact_number(value: Decimal) -> String {
-    let text = format!("{:.4}", value);
+    compact_decimal(value, 4)
+}
+
+/// 数量与累计量合约最多支持 8 位小数，不能沿用 4 位小数的展示精度。
+fn compact_quantity(value: Decimal) -> String {
+    compact_decimal(value, 8)
+}
+
+fn compact_decimal(value: Decimal, scale: usize) -> String {
+    let text = format!("{value:.scale$}");
     let trimmed = text.trim_end_matches('0').trim_end_matches('.');
     if trimmed.is_empty() || trimmed == "-" {
         "0".to_owned()
@@ -1877,11 +2961,7 @@ fn placeholder_text(message: String, color: Hsla) -> AnyElement {
 
 impl Render for MarketPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let connected = self.gateway.is_some();
         let has_exchange = self.exchange_gateway.is_some();
-        let status = self.status.text();
-        let is_error = self.status.is_error();
-
         let alert_message = self.exchange_alert_message();
         let alert_visible =
             visible_exchange_alert(alert_message.as_deref(), self.dismissed_alert.as_deref())
@@ -1896,39 +2976,10 @@ impl Render for MarketPanel {
             }
             root = root
                 .child(self.ticker_bar(cx))
-                .child(self.market_workspace(window, cx));
-        }
-        if self.show_quote_management {
-            root = root.child(self.form_bar(cx));
-            if connected {
-                let border = cx.theme().border;
-                root = root.child(paginated_table(
-                    &self.table,
-                    self.pagination_bar(cx),
-                    border,
-                ));
-            } else {
-                root = root.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("请先连接服务"),
-                );
-            }
-
-            root = root.child(
-                div()
-                    .text_sm()
-                    .text_color(if is_error {
-                        cx.theme().danger
-                    } else {
-                        cx.theme().muted_foreground
-                    })
-                    .child(status),
-            );
+                .child(self.market_workspace(window, cx))
+                .child(self.market_bottom_panel(cx));
+        } else if self.show_quote_management {
+            root = root.child(self.market_bottom_panel(cx));
         }
         #[cfg(test)]
         let root = {
@@ -1947,30 +2998,42 @@ mod tests {
     use std::process::Command;
     use std::rc::Rc;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use chrono::{DateTime, Utc};
     use gpui_kit::{
         AnyWindowHandle, AppContext as _, AsyncApp, Bounds, Entity, InputEvent as _, Modifiers,
-        MouseButton, MouseDownEvent, MouseUpEvent, QuitMode, WindowBounds, WindowOptions, point,
-        px, size,
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, QuitMode, ScrollDelta,
+        ScrollEvent, WindowBounds, WindowOptions, point, px, size,
     };
     use rust_decimal::Decimal;
-    use trade_contract::models::market::{
-        ExchangeKlineSeries, ExchangeOrderBook, ExchangeOrderBookLevel, ExchangeTicker,
+    use trade_contract::models::{
+        market::{ExchangeKlineSeries, ExchangeOrderBook, ExchangeOrderBookLevel, ExchangeTicker},
+        order::OrderResponse,
+        position::PositionResponse,
     };
-    use trade_domain::models::market::{ExchangeKline, KlineInterval};
+    use trade_domain::models::{
+        market::{ExchangeKline, KlineInterval},
+        order::{OrderSide, OrderStatus},
+    };
+    use uuid::Uuid;
 
     use super::chart::{
-        HorizontalPaintKind, chart_body_height, chart_layout, chart_plot_width, paint_probe,
+        HorizontalPaintKind, MACD_SECTION_HEIGHT, RSI_SECTION_HEIGHT, chart_body_height,
+        chart_layout_with_indicators, chart_plot_width, paint_probe,
     };
     use super::{
-        ChangeTone, MARKET_WORKSPACE_HEIGHT, MarketPanel, OrderBookLiveState, TickerBanner,
-        TickerBarStatus, cumulative_depths, depth_ratio, exchange_alert_message,
-        format_change_percent, order_book_live_state, ticker_banner, ticker_bar_status,
+        BottomTab, ChangeTone, MARKET_WORKSPACE_HEIGHT, MarketPanel, OrderBookLiveState,
+        TRADE_PANEL_MIN_VIEWPORT_WIDTH, TickerBanner, TickerBarStatus, TradeOrderType, TradeSide,
+        compact_number, compact_quantity, cumulative_depths, current_position_text, depth_ratio,
+        exchange_alert_message, fetch_all_pending_orders, fetch_all_positions,
+        format_change_percent, order_book_live_state, order_side_label, order_status_label,
+        position_direction, should_apply_listing_response, ticker_banner, ticker_bar_status,
         visible_exchange_alert,
     };
     use crate::app::{MarketTab, Page, TradeApp};
-    use crate::gateway::HttpGateway;
+    use crate::gateway::{HttpGateway, OrderGateway, PositionGateway};
+    use crate::ui::PanelStatus;
 
     const HEADLESS_RUNTIME_SCENARIO: &str = "TRADEX_HEADLESS_CHART_RUNTIME_SCENARIO";
 
@@ -1986,6 +3049,145 @@ mod tests {
             r#"{"exchange":"binance","symbol":"BTC-USDT","last_update_id":1,"bids":[{"price":"44300.00","quantity":"1.5"}],"asks":[{"price":"44310.00","quantity":"2.0"}],"updated_at":"2026-12-18T08:00:00Z"}"#,
         )
         .expect("sample order book is valid JSON")
+    }
+
+    fn sample_positions() -> Vec<PositionResponse> {
+        serde_json::from_str(
+            r#"[{"id":"018f2f9e-4f8a-7b1c-9d2e-3a4b5c6d7e8f","user_id":"00000000-0000-0000-0000-000000000000","symbol":"BTC-USDT","quantity":2,"avg_cost":"44000.00","market_price":"44310.99","market_value":"88621.98","unrealized_pnl":"621.98","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]"#,
+        )
+        .expect("sample positions are valid JSON")
+    }
+
+    fn sample_orders() -> Vec<OrderResponse> {
+        serde_json::from_str(
+            r#"[{"id":"018f2f9e-4f8a-7b1c-9d2e-3a4b5c6d7e8f","user_id":"00000000-0000-0000-0000-000000000000","symbol":"BTC-USDT","side":"buy","quantity":2,"price":"44310.99","status":"pending","created_at":"2026-01-01T08:30:00Z","updated_at":"2026-01-01T08:30:00Z"}]"#,
+        )
+        .expect("sample orders are valid JSON")
+    }
+
+    fn many_positions(count: usize) -> Vec<PositionResponse> {
+        let template = sample_positions().remove(0);
+        (0..count)
+            .map(|index| {
+                let mut position = template.clone();
+                position.id = Uuid::from_u128(index as u128 + 1);
+                position.symbol = format!("POS{index:02}-USDT");
+                position.quantity = index as i64 + 1;
+                position
+            })
+            .collect()
+    }
+
+    fn many_orders(count: usize) -> Vec<OrderResponse> {
+        let template = sample_orders().remove(0);
+        (0..count)
+            .map(|index| {
+                let mut order = template.clone();
+                order.id = Uuid::from_u128(index as u128 + 1);
+                order.symbol = format!("ORD{index:02}-USDT");
+                order
+            })
+            .collect()
+    }
+
+    struct CountingListingGateway {
+        position_requests: Arc<AtomicUsize>,
+        order_requests: Arc<AtomicUsize>,
+    }
+
+    impl PositionGateway for CountingListingGateway {
+        fn list_positions(
+            &self,
+            page: u32,
+            page_size: u32,
+            _user_id: Option<Uuid>,
+        ) -> Result<trade_contract::models::position::PositionPage, crate::gateway::GatewayError>
+        {
+            self.position_requests.fetch_add(1, Ordering::SeqCst);
+            Ok(trade_contract::models::position::PositionPage {
+                items: Vec::new(),
+                page,
+                page_size,
+                total: 0,
+            })
+        }
+
+        fn create_position(
+            &self,
+            _request: trade_contract::models::position::CreatePositionRequest,
+        ) -> Result<PositionResponse, crate::gateway::GatewayError> {
+            unreachable!()
+        }
+
+        fn update_position(
+            &self,
+            _id: Uuid,
+            _request: trade_contract::models::position::UpdatePositionRequest,
+        ) -> Result<PositionResponse, crate::gateway::GatewayError> {
+            unreachable!()
+        }
+
+        fn delete_position(&self, _id: Uuid) -> Result<(), crate::gateway::GatewayError> {
+            unreachable!()
+        }
+
+        fn binance_positions(
+            &self,
+            _request: trade_contract::models::binance::BinanceAccountPositionsRequest,
+        ) -> Result<
+            trade_contract::models::binance::BinancePositionList,
+            crate::gateway::GatewayError,
+        > {
+            unreachable!()
+        }
+    }
+
+    impl OrderGateway for CountingListingGateway {
+        fn list_orders(
+            &self,
+            page: u32,
+            page_size: u32,
+            _status: Option<OrderStatus>,
+        ) -> Result<trade_contract::models::order::OrderPage, crate::gateway::GatewayError>
+        {
+            self.order_requests.fetch_add(1, Ordering::SeqCst);
+            Ok(trade_contract::models::order::OrderPage {
+                items: Vec::new(),
+                page,
+                page_size,
+                total: 0,
+            })
+        }
+    }
+
+    fn panel_has_chart_layout(panel: &Entity<MarketPanel>, cx: &AsyncApp, body: f32) -> bool {
+        panel.read_with(cx, |panel, _| {
+            chart_layout_with_indicators(body, panel.show_indicators).is_some()
+        })
+    }
+
+    fn require_bounds_inside_window(
+        bounds: Bounds<gpui_kit::Pixels>,
+        width: f32,
+        height: f32,
+        label: &str,
+    ) -> Result<(), String> {
+        let left = bounds.origin.x.as_f32();
+        let top = bounds.origin.y.as_f32();
+        let right = left + bounds.size.width.as_f32();
+        let bottom = top + bounds.size.height.as_f32();
+        if bounds.size.width.as_f32() <= 0.0
+            || bounds.size.height.as_f32() <= 0.0
+            || left < -0.5
+            || top < -0.5
+            || right > width + 0.5
+            || bottom > height + 0.5
+        {
+            return Err(format!(
+                "{label} bounds {left:.1}..={right:.1} x {top:.1}..={bottom:.1} overflowed {width:.0}x{height:.0} window"
+            ));
+        }
+        Ok(())
     }
 
     fn sample_series(
@@ -2117,6 +3319,105 @@ mod tests {
         Ok((window, app))
     }
 
+    async fn verify_bottom_list_scrolls_to_last(
+        window: AnyWindowHandle,
+        market: &Entity<MarketPanel>,
+        width: f32,
+        height: f32,
+        label: &str,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
+        let (handle, last_index) = market.read_with(cx, |panel, _| match panel.bottom_tab {
+            BottomTab::Positions => (
+                panel.positions_scroll_handle.clone(),
+                panel.positions.len().saturating_sub(1),
+            ),
+            BottomTab::Orders => (
+                panel.orders_scroll_handle.clone(),
+                panel.orders.len().saturating_sub(1),
+            ),
+            BottomTab::Quotes => unreachable!(),
+        });
+        let list_bounds = handle.bounds();
+        let max_offset = handle.max_offset().y.as_f32();
+        if list_bounds.size.height.as_f32() <= 0.0 || max_offset <= 0.0 {
+            return Err(format!(
+                "{label} bottom list was not scrollable at {width:.0}x{height:.0} (height={:.1}, max_offset={max_offset:.1})",
+                list_bounds.size.height.as_f32()
+            ));
+        }
+        require_bounds_inside_window(list_bounds, width, height, &format!("{label} bottom list"))?;
+        let last_bounds = handle
+            .bounds_for_item(last_index)
+            .ok_or_else(|| format!("{label} bottom list did not measure last row"))?;
+        let list_top = list_bounds.origin.y.as_f32();
+        let list_bottom = list_top + list_bounds.size.height.as_f32();
+        let last_bottom_before = last_bounds.origin.y.as_f32()
+            + last_bounds.size.height.as_f32()
+            + handle.offset().y.as_f32();
+        if last_bottom_before <= list_bottom + 0.5 {
+            return Err(format!(
+                "{label} last row was already fully visible before scrolling"
+            ));
+        }
+        let center = point(
+            px(list_bounds.origin.x.as_f32() + list_bounds.size.width.as_f32() / 2.0),
+            px(list_top + list_bounds.size.height.as_f32() / 2.0),
+        );
+        scroll_down_at(window, center, cx)?;
+        draw_window_frame(window, cx)?;
+        let offset = handle.offset().y.as_f32();
+        if offset >= -0.5 || (offset + max_offset).abs() > 1.0 {
+            return Err(format!(
+                "{label} scroll did not reach the end: offset={offset:.1} max_offset={max_offset:.1}"
+            ));
+        }
+        let last_bounds = handle
+            .bounds_for_item(last_index)
+            .ok_or_else(|| format!("{label} bottom list lost last row after scroll"))?;
+        let last_top = last_bounds.origin.y.as_f32() + offset;
+        let last_bottom = last_top + last_bounds.size.height.as_f32();
+        // 列表可视高度可能小于单行 24px，此时仍要求末行滚动到列表底部且
+        // 至少有一部分落在可视区域内，确保最后一条记录可被访问。
+        let fully_visible = list_bounds.size.height.as_f32() >= last_bounds.size.height.as_f32();
+        if last_bottom > list_bottom + 0.5
+            || last_bottom <= list_top + 0.5
+            || last_top >= list_bottom - 0.5
+            || (fully_visible && last_top < list_top - 0.5)
+        {
+            return Err(format!(
+                "{label} last row {last_top:.1}..={last_bottom:.1} was not reachable inside list {list_top:.1}..={list_bottom:.1} after scrolling"
+            ));
+        }
+        Ok(())
+    }
+
+    fn configure_ready_trade_app(app: &Entity<TradeApp>, cx: &mut AsyncApp) {
+        app.update(cx, |app, cx| {
+            app.page = Page::Market;
+            app.market_tab = MarketTab::Spot;
+            app.market.update(cx, |panel, cx| {
+                install_public_gateway(panel);
+                panel.ticker = Some(sample_ticker());
+                panel.ticker_error = None;
+                panel.order_book = Some(sample_order_book());
+                panel.order_book_error = None;
+                for state in &mut panel.klines {
+                    state.series = Some(sample_series(state.interval, 40, false));
+                    state.error = None;
+                }
+                panel.positions = sample_positions();
+                panel.positions_status = PanelStatus::Ready;
+                panel.orders = sample_orders();
+                panel.orders_status = PanelStatus::Ready;
+                panel.chart_tab = super::ChartTab::Intraday;
+                panel.hovered_kline = None;
+                cx.notify();
+            });
+            cx.notify();
+        });
+    }
+
     fn draw_window_frame(window: AnyWindowHandle, cx: &mut AsyncApp) -> Result<(), String> {
         window
             .update(cx, |_, window, app| {
@@ -2170,6 +3471,35 @@ mod tests {
                         modifiers: Modifiers::default(),
                         button: MouseButton::Left,
                         click_count: 1,
+                    }
+                    .to_platform_input(),
+                    app,
+                );
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    fn scroll_down_at(
+        window: AnyWindowHandle,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
+        window
+            .update(cx, |_, window, app| {
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position,
+                        pressed_button: None,
+                        modifiers: Modifiers::default(),
+                    }
+                    .to_platform_input(),
+                    app,
+                );
+                window.dispatch_event(
+                    ScrollEvent {
+                        position,
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-10_000.))),
+                        ..Default::default()
                     }
                     .to_platform_input(),
                     app,
@@ -2242,6 +3572,40 @@ mod tests {
         Ok(())
     }
 
+    fn require_chart_toolbar(
+        header: Bounds<gpui_kit::Pixels>,
+        period_tabs: &[Bounds<gpui_kit::Pixels>],
+        indicator: Option<Bounds<gpui_kit::Pixels>>,
+        label: &str,
+    ) -> Result<(), String> {
+        if period_tabs.len() != 4 {
+            return Err(format!(
+                "{label} rendered {} period buttons instead of 4",
+                period_tabs.len()
+            ));
+        }
+        let mut previous_right = f32::NEG_INFINITY;
+        for (index, bounds) in period_tabs.iter().copied().enumerate() {
+            require_inside(header, bounds, &format!("{label} period button {index}"))?;
+            let left = bounds.origin.x.as_f32();
+            if left < previous_right - 0.5 {
+                return Err(format!(
+                    "{label} period button {index} overlapped the previous button"
+                ));
+            }
+            previous_right = left + bounds.size.width.as_f32();
+        }
+        let indicator =
+            indicator.ok_or_else(|| format!("{label} did not expose indicator button bounds"))?;
+        require_inside(header, indicator, &format!("{label} indicator button"))?;
+        if indicator.origin.x.as_f32() < previous_right - 0.5 {
+            return Err(format!(
+                "{label} indicator button overlapped the last period button"
+            ));
+        }
+        Ok(())
+    }
+
     fn require_ticker_bar_layout(
         panel: &Entity<MarketPanel>,
         cx: &AsyncApp,
@@ -2302,6 +3666,7 @@ mod tests {
         panel: &Entity<MarketPanel>,
         cx: &mut AsyncApp,
         label: &str,
+        expect_indicators: bool,
     ) -> Result<(), String> {
         paint_probe::reset();
         draw_frame(window, panel, cx)?;
@@ -2325,9 +3690,11 @@ mod tests {
             .iter()
             .filter(|(kind, _)| *kind == HorizontalPaintKind::RsiReference)
             .count();
-        if grid_count != 4 || rsi_count != 2 {
+        let expected_grid = if expect_indicators { 4 } else { 2 };
+        let expected_rsi = if expect_indicators { 2 } else { 0 };
+        if grid_count != expected_grid || rsi_count != expected_rsi {
             return Err(format!(
-                "{label} painted unexpected horizontal line counts: grid={grid_count}, rsi={rsi_count}"
+                "{label} painted unexpected horizontal line counts: grid={grid_count}, rsi={rsi_count}, expected grid={expected_grid}, rsi={expected_rsi}"
             ));
         }
         if let Some((_, width)) = paints
@@ -2391,6 +3758,28 @@ mod tests {
             }
             previous_right = left + bounds.size.width.as_f32();
         }
+        let (indicator_bounds, order_book_bounds, trade_panel_bounds, bottom_panel_bounds) = market
+            .read_with(cx, |panel, _| {
+                let probe = panel.chart_layout_probe.borrow();
+                (
+                    probe.indicator_button_bounds,
+                    probe.order_book_bounds,
+                    probe.trade_panel_bounds,
+                    probe.bottom_panel_bounds,
+                )
+            });
+        let indicator_bounds =
+            indicator_bounds.ok_or("trade app did not expose indicator button bounds at 960px")?;
+        require_inside(header, indicator_bounds, "indicator button")?;
+        let order_book_bounds =
+            order_book_bounds.ok_or("trade app did not expose order book bounds at 960px")?;
+        require_bounds_inside_window(order_book_bounds, 960.0, 760.0, "narrow order book")?;
+        if trade_panel_bounds.is_some() {
+            return Err("trade panel should stay hidden at 960px viewport width".to_owned());
+        }
+        let bottom_panel_bounds =
+            bottom_panel_bounds.ok_or("trade app did not expose bottom panel bounds at 960px")?;
+        require_bounds_inside_window(bottom_panel_bounds, 960.0, 760.0, "narrow bottom panel")?;
 
         let expected_tabs = [
             super::ChartTab::Intraday,
@@ -2539,7 +3928,7 @@ mod tests {
         }
         let app_body_height = app_body_height
             .ok_or("trade app did not measure chart body height at 960x760 with alert banner")?;
-        if chart_layout(app_body_height).is_none() {
+        if chart_layout_with_indicators(app_body_height, false).is_none() {
             return Err(format!(
                 "exchange alert at 960x760 pushed chart body to {app_body_height:.1}px and triggered insufficient-height placeholder"
             ));
@@ -2568,7 +3957,324 @@ mod tests {
             }
         }
 
+        // 底部多标签切换：仓位 / 当前委托 / 行情报价在 960×760 下均不溢出。
+        app.update(cx, |app, cx| {
+            app.market.update(cx, |panel, cx| {
+                let gateway =
+                    HttpGateway::new("http://127.0.0.1:3000".to_owned(), "test-token".to_owned())
+                        .expect("valid test gateway");
+                panel.gateway = Some(Arc::new(gateway));
+                panel.status = PanelStatus::Ready;
+                panel.positions = sample_positions();
+                panel.positions_status = PanelStatus::Ready;
+                panel.orders = sample_orders();
+                panel.orders_status = PanelStatus::Ready;
+                panel.bottom_tab = BottomTab::Positions;
+                panel.chart_layout_probe.borrow_mut().root_children.clear();
+                cx.notify();
+            });
+            cx.notify();
+        });
+        for (label, tab) in [
+            ("positions", BottomTab::Positions),
+            ("orders", BottomTab::Orders),
+            ("quotes", BottomTab::Quotes),
+        ] {
+            app.update(cx, |app, cx| {
+                app.market.update(cx, |panel, cx| {
+                    panel.bottom_tab = tab;
+                    panel.chart_layout_probe.borrow_mut().root_children.clear();
+                    cx.notify();
+                });
+                cx.notify();
+            });
+            for _ in 0..2 {
+                app.update(cx, |_, cx| cx.notify());
+                draw_window_frame(window, cx)?;
+            }
+            let (children, bottom_bounds) = market.read_with(cx, |panel, _| {
+                let probe = panel.chart_layout_probe.borrow();
+                (probe.root_children.clone(), probe.bottom_panel_bounds)
+            });
+            if children.is_empty() {
+                return Err(format!(
+                    "bottom tab {label} did not expose market panel children at 960x760"
+                ));
+            }
+            for (index, bounds) in children.iter().copied().enumerate() {
+                require_bounds_inside_window(
+                    bounds,
+                    960.0,
+                    760.0,
+                    &format!("bottom tab {label} market child {index}"),
+                )?;
+            }
+            let bottom_bounds = bottom_bounds
+                .ok_or_else(|| format!("bottom tab {label} did not paint bottom panel"))?;
+            require_bounds_inside_window(
+                bottom_bounds,
+                960.0,
+                760.0,
+                &format!("bottom tab {label} bottom panel"),
+            )?;
+        }
+
+        // 已就绪列表重复点击当前/其他标签不得重新发出全量请求。
+        let position_requests = Arc::new(AtomicUsize::new(0));
+        let order_requests = Arc::new(AtomicUsize::new(0));
+        let listing_gateway: Arc<CountingListingGateway> = Arc::new(CountingListingGateway {
+            position_requests: position_requests.clone(),
+            order_requests: order_requests.clone(),
+        });
+        app.update(cx, |app, cx| {
+            app.market.update(cx, |panel, cx| {
+                panel.position_gateway = Some(listing_gateway.clone());
+                panel.order_gateway = Some(listing_gateway);
+                panel.positions = sample_positions();
+                panel.positions_status = PanelStatus::Ready;
+                panel.orders = sample_orders();
+                panel.orders_status = PanelStatus::Ready;
+                panel.bottom_tab = BottomTab::Positions;
+                panel.select_bottom_tab(BottomTab::Positions, cx);
+                panel.select_bottom_tab(BottomTab::Positions, cx);
+                panel.select_bottom_tab(BottomTab::Orders, cx);
+                panel.select_bottom_tab(BottomTab::Orders, cx);
+                panel.select_bottom_tab(BottomTab::Positions, cx);
+            });
+            cx.notify();
+        });
+        let position_request_count = position_requests.load(Ordering::SeqCst);
+        let order_request_count = order_requests.load(Ordering::SeqCst);
+        if position_request_count != 0 || order_request_count != 0 {
+            return Err(format!(
+                "selecting ready bottom tabs triggered duplicate loads: positions={position_request_count} orders={order_request_count}"
+            ));
+        }
+        if !matches!(
+            market.read_with(cx, |panel, _| panel.positions_status.clone()),
+            PanelStatus::Ready
+        ) {
+            return Err("selecting a ready bottom tab changed positions status".to_owned());
+        }
+
         window
+            .update(cx, |_, window, _| window.remove_window())
+            .map_err(|error| error.to_string())?;
+
+        // 多行数据下底部列表可滚动，末行在默认与最小窗口下均可访问。
+        for (width, height) in [(1_180.0_f32, 900.0_f32), (960.0_f32, 760.0_f32)] {
+            let (scroll_window, scroll_app) = open_trade_app_window(cx, width, height).await?;
+            configure_ready_trade_app(&scroll_app, cx);
+            scroll_app.update(cx, |app, cx| {
+                app.market.update(cx, |panel, cx| {
+                    panel.positions = many_positions(30);
+                    panel.positions_status = PanelStatus::Ready;
+                    panel.orders = many_orders(30);
+                    panel.orders_status = PanelStatus::Ready;
+                    panel.bottom_tab = BottomTab::Positions;
+                    cx.notify();
+                });
+                cx.notify();
+            });
+            for (label, tab) in [
+                ("positions", BottomTab::Positions),
+                ("orders", BottomTab::Orders),
+            ] {
+                scroll_app.update(cx, |app, cx| {
+                    app.market.update(cx, |panel, cx| {
+                        panel.bottom_tab = tab;
+                        cx.notify();
+                    });
+                    cx.notify();
+                });
+                for _ in 0..2 {
+                    scroll_app.update(cx, |_, cx| cx.notify());
+                    draw_window_frame(scroll_window, cx)?;
+                }
+                let scroll_market = scroll_app.read_with(cx, |app, _| app.market.clone());
+                verify_bottom_list_scrolls_to_last(
+                    scroll_window,
+                    &scroll_market,
+                    width,
+                    height,
+                    &format!("{label} at {width:.0}x{height:.0}"),
+                    cx,
+                )
+                .await?;
+            }
+            scroll_window
+                .update(cx, |_, window, _| window.remove_window())
+                .map_err(|error| error.to_string())?;
+        }
+
+        // 边界宽度：< 1100px 隐藏交易面板；达到 1100px 阈值（含默认 1180px 窗口）
+        // 显示交易面板，且三栏布局不超出窗口。
+        for (width, expect_trade_panel) in [
+            (1_099.0_f32, false),
+            (TRADE_PANEL_MIN_VIEWPORT_WIDTH, true),
+            (1_180.0_f32, true),
+        ] {
+            let (width_window, width_app) = open_trade_app_window(cx, width, 900.0).await?;
+            configure_ready_trade_app(&width_app, cx);
+            for _ in 0..3 {
+                width_app.update(cx, |_, cx| cx.notify());
+                draw_window_frame(width_window, cx)?;
+            }
+            let width_market = width_app.read_with(cx, |app, _| app.market.clone());
+            let (trade_bounds, header_bounds, period_tabs, indicator_bounds, children) =
+                width_market.read_with(cx, |panel, _| {
+                    let probe = panel.chart_layout_probe.borrow();
+                    (
+                        probe.trade_panel_bounds,
+                        probe.header_bounds,
+                        probe.period_tabs.clone(),
+                        probe.indicator_button_bounds,
+                        probe.root_children.clone(),
+                    )
+                });
+            if trade_bounds.is_some() != expect_trade_panel {
+                return Err(format!(
+                    "trade panel visibility at {width:.0}px was {}, expected {}",
+                    if trade_bounds.is_some() {
+                        "visible"
+                    } else {
+                        "hidden"
+                    },
+                    if expect_trade_panel {
+                        "visible"
+                    } else {
+                        "hidden"
+                    }
+                ));
+            }
+            if let Some(trade_bounds) = trade_bounds {
+                require_bounds_inside_window(
+                    trade_bounds,
+                    width,
+                    900.0,
+                    &format!("{width:.0}px trade panel"),
+                )?;
+            }
+            let header_bounds = header_bounds
+                .ok_or_else(|| format!("trade app did not expose chart header at {width:.0}px"))?;
+            if header_bounds.size.width.as_f32() <= 0.0 {
+                return Err(format!(
+                    "chart header at {width:.0}px had non-positive width"
+                ));
+            }
+            require_bounds_inside_window(
+                header_bounds,
+                width,
+                900.0,
+                &format!("{width:.0}px chart header"),
+            )?;
+            require_chart_toolbar(
+                header_bounds,
+                &period_tabs,
+                indicator_bounds,
+                &format!("{width:.0}px chart header"),
+            )?;
+            if children.is_empty() {
+                return Err(format!(
+                    "trade app did not expose market panel children at {width:.0}px"
+                ));
+            }
+            for (index, bounds) in children.iter().copied().enumerate() {
+                require_bounds_inside_window(
+                    bounds,
+                    width,
+                    900.0,
+                    &format!("{width:.0}px market child {index}"),
+                )?;
+            }
+            width_window
+                .update(cx, |_, window, _| window.remove_window())
+                .map_err(|error| error.to_string())?;
+        }
+
+        // 宽屏 1400×900：右侧交易面板、订单簿与底部面板同时可见且不溢出。
+        let (wide_window, wide_app) = open_trade_app_window(cx, 1_400.0, 900.0).await?;
+        configure_ready_trade_app(&wide_app, cx);
+        for _ in 0..3 {
+            wide_app.update(cx, |_, cx| cx.notify());
+            draw_window_frame(wide_window, cx)?;
+        }
+        let wide_market = wide_app.read_with(cx, |app, _| app.market.clone());
+        let (trade_bounds, order_book_bounds, bottom_bounds, children) =
+            wide_market.read_with(cx, |panel, _| {
+                let probe = panel.chart_layout_probe.borrow();
+                (
+                    probe.trade_panel_bounds,
+                    probe.order_book_bounds,
+                    probe.bottom_panel_bounds,
+                    probe.root_children.clone(),
+                )
+            });
+        let trade_bounds =
+            trade_bounds.ok_or("wide layout did not render right trade panel at 1400px")?;
+        require_bounds_inside_window(trade_bounds, 1400.0, 900.0, "wide trade panel")?;
+        let order_book_bounds =
+            order_book_bounds.ok_or("wide layout did not render order book at 1400px")?;
+        require_bounds_inside_window(order_book_bounds, 1400.0, 900.0, "wide order book")?;
+        let bottom_bounds =
+            bottom_bounds.ok_or("wide layout did not render bottom panel at 1400px")?;
+        require_bounds_inside_window(bottom_bounds, 1400.0, 900.0, "wide bottom panel")?;
+        if children.is_empty() {
+            return Err("wide layout did not expose market panel children".to_owned());
+        }
+        for (index, bounds) in children.iter().copied().enumerate() {
+            require_bounds_inside_window(
+                bounds,
+                1400.0,
+                900.0,
+                &format!("wide market child {index}"),
+            )?;
+        }
+
+        // 交易面板仅切换本地界面状态，不触发任何网络/下单调用。
+        let center_of = |bounds: Bounds<gpui_kit::Pixels>| {
+            point(
+                px(bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0),
+                px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0),
+            )
+        };
+        let (side_buttons, type_tabs) = wide_market.read_with(cx, |panel, _| {
+            let probe = panel.chart_layout_probe.borrow();
+            (probe.trade_side_buttons, probe.trade_type_tabs.clone())
+        });
+        let buy_bounds = side_buttons[0].ok_or("trade buy button did not paint at 1400px")?;
+        let sell_bounds = side_buttons[1].ok_or("trade sell button did not paint at 1400px")?;
+        click_at(wide_window, center_of(sell_bounds), cx)?;
+        draw_frame(wide_window, &wide_market, cx)?;
+        if wide_market.read_with(cx, |panel, _| panel.trade_side) != TradeSide::Sell {
+            return Err("clicking sell button did not select sell side".to_owned());
+        }
+        click_at(wide_window, center_of(buy_bounds), cx)?;
+        draw_frame(wide_window, &wide_market, cx)?;
+        if wide_market.read_with(cx, |panel, _| panel.trade_side) != TradeSide::Buy {
+            return Err("clicking buy button did not select buy side".to_owned());
+        }
+        if type_tabs.len() != 3 {
+            return Err(format!(
+                "trade panel rendered {} order type tabs instead of 3",
+                type_tabs.len()
+            ));
+        }
+        for (index, expected) in [
+            (1_usize, TradeOrderType::Limit),
+            (2, TradeOrderType::Pro),
+            (0, TradeOrderType::Market),
+        ] {
+            click_at(wide_window, center_of(type_tabs[index]), cx)?;
+            draw_frame(wide_window, &wide_market, cx)?;
+            if wide_market.read_with(cx, |panel, _| panel.trade_order_type) != expected {
+                return Err(format!(
+                    "clicking order type tab {index} did not select {expected:?}"
+                ));
+            }
+        }
+
+        wide_window
             .update(cx, |_, window, _| window.remove_window())
             .map_err(|error| error.to_string())?;
         eprintln!(
@@ -2612,7 +4318,7 @@ mod tests {
                 "standard chart body {normal_body:.1}px did not match expected {standard_body:.1}px"
             ));
         }
-        if chart_layout(normal_body).is_none() {
+        if !panel_has_chart_layout(&panel, cx, normal_body) {
             return Err(format!(
                 "standard chart body {normal_body:.1}px did not produce a valid layout"
             ));
@@ -2623,22 +4329,74 @@ mod tests {
             panel.hovered_kline = None;
             cx.notify();
         });
-        verify_horizontal_paint_widths(window, &panel, cx, "intraday").await?;
+        verify_horizontal_paint_widths(window, &panel, cx, "intraday", false).await?;
         panel.update(cx, |panel, cx| {
             panel.chart_tab = super::ChartTab::Kline(KlineInterval::OneMinute);
             panel.hovered_kline = None;
             cx.notify();
         });
-        verify_horizontal_paint_widths(window, &panel, cx, "candlestick").await?;
+        verify_horizontal_paint_widths(window, &panel, cx, "candlestick", false).await?;
 
-        resize_and_draw(window, &panel, 1_200.0, 360.0, cx).await?;
+        // 点击“指标”按钮：副图出现、主图高度变化，但主体测量高度保持不变。
+        let indicator_bounds = panel.read_with(cx, |panel, _| {
+            panel.chart_layout_probe.borrow().indicator_button_bounds
+        });
+        let indicator_bounds =
+            indicator_bounds.ok_or("indicator button did not expose bounds at 1600px")?;
+        let indicator_center = point(
+            px(indicator_bounds.origin.x.as_f32() + indicator_bounds.size.width.as_f32() / 2.0),
+            px(indicator_bounds.origin.y.as_f32() + indicator_bounds.size.height.as_f32() / 2.0),
+        );
+        let layout_off = chart_layout_with_indicators(normal_body, false)
+            .ok_or("hidden-indicator layout should be valid")?;
+        let layout_on = chart_layout_with_indicators(normal_body, true)
+            .ok_or("shown-indicator layout should be valid")?;
+        let expected_main_delta = MACD_SECTION_HEIGHT + RSI_SECTION_HEIGHT;
+        if (layout_off.main_height - layout_on.main_height - expected_main_delta).abs() > 1e-3 {
+            return Err(format!(
+                "indicator toggle did not change main height by {expected_main_delta:.1}px"
+            ));
+        }
+        click_at(window, indicator_center, cx)?;
+        draw_frame(window, &panel, cx)?;
+        if !panel.read_with(cx, |panel, _| panel.show_indicators) {
+            return Err("clicking indicator button did not enable MACD/RSI sections".to_owned());
+        }
+        let toggled_on_body =
+            require_chart_body(chart_body(&panel, cx), "indicators enabled panel")?;
+        if (toggled_on_body - normal_body).abs() > 0.5 {
+            return Err(format!(
+                "enabling indicators changed chart body height from {normal_body:.1}px to {toggled_on_body:.1}px"
+            ));
+        }
+        verify_horizontal_paint_widths(window, &panel, cx, "indicators-on", true).await?;
+
+        let indicator_bounds = panel.read_with(cx, |panel, _| {
+            panel.chart_layout_probe.borrow().indicator_button_bounds
+        });
+        let indicator_bounds =
+            indicator_bounds.ok_or("indicator button did not expose bounds after redraw")?;
+        let indicator_center = point(
+            px(indicator_bounds.origin.x.as_f32() + indicator_bounds.size.width.as_f32() / 2.0),
+            px(indicator_bounds.origin.y.as_f32() + indicator_bounds.size.height.as_f32() / 2.0),
+        );
+        click_at(window, indicator_center, cx)?;
+        draw_frame(window, &panel, cx)?;
+        if panel.read_with(cx, |panel, _| panel.show_indicators) {
+            return Err(
+                "clicking indicator button again did not hide MACD/RSI sections".to_owned(),
+            );
+        }
+        verify_horizontal_paint_widths(window, &panel, cx, "indicators-off", false).await?;
+
+        resize_and_draw(window, &panel, 1_200.0, 300.0, cx).await?;
         let compressed_body = require_chart_body(chart_body(&panel, cx), "compressed panel")?;
         if compressed_body >= normal_body {
             return Err(format!(
                 "compressed chart body {compressed_body:.1}px did not shrink below {normal_body:.1}px"
             ));
         }
-        if chart_layout(compressed_body).is_some() {
+        if panel_has_chart_layout(&panel, cx, compressed_body) {
             return Err(format!(
                 "compressed chart body {compressed_body:.1}px unexpectedly produced a full layout"
             ));
@@ -2651,7 +4409,7 @@ mod tests {
                 "restored chart body {restored_body:.1}px did not recover to {normal_body:.1}px"
             ));
         }
-        if chart_layout(restored_body).is_none() {
+        if !panel_has_chart_layout(&panel, cx, restored_body) {
             return Err(format!(
                 "restored chart body {restored_body:.1}px did not recover a valid layout"
             ));
@@ -2667,7 +4425,7 @@ mod tests {
         draw_frame(window, &panel, cx)?;
         let zero_body =
             require_chart_body(chart_body(&panel, cx), "single-frame zero-height panel")?;
-        if zero_body > 0.5 || chart_layout(zero_body).is_some() {
+        if zero_body > 0.5 || panel_has_chart_layout(&panel, cx, zero_body) {
             return Err(format!(
                 "single-frame zero-height panel kept stale body height {zero_body:.1}px"
             ));
@@ -2683,7 +4441,7 @@ mod tests {
 
         // 未测量状态首帧先渲染占位，不按标称高度绘制旧图表。
         let (small_window, small_panel) =
-            open_panel_window(cx, PanelKind::Futures, 1_200.0, 360.0).await?;
+            open_panel_window(cx, PanelKind::Futures, 1_200.0, 300.0).await?;
         small_panel.update(cx, |panel, _| {
             panel.chart_body_height.set(None);
             panel.chart_plot.set(Default::default());
@@ -2699,7 +4457,8 @@ mod tests {
         }
         let initial_compressed_body =
             require_chart_body(chart_body(&small_panel, cx), "short first frame")?;
-        if initial_compressed_body >= normal_body || chart_layout(initial_compressed_body).is_some()
+        if initial_compressed_body >= normal_body
+            || panel_has_chart_layout(&small_panel, cx, initial_compressed_body)
         {
             return Err(format!(
                 "first frame in a short window measured {initial_compressed_body:.1}px instead of degrading"
@@ -2781,7 +4540,7 @@ mod tests {
             });
             draw_frames(window, &panel, cx).await?;
             let body = require_chart_body(chart_body(&panel, cx), label)?;
-            if (body - standard_body).abs() > 0.5 || chart_layout(body).is_none() {
+            if (body - standard_body).abs() > 0.5 || !panel_has_chart_layout(&panel, cx, body) {
                 return Err(format!("{label} state changed chart body to {body:.1}px"));
             }
             if expected_points > 0 {
@@ -2927,11 +4686,209 @@ mod tests {
             },
         ];
         let depths = cumulative_depths(&levels);
-        assert_eq!(depths, vec![10.0, 40.0]);
-        assert_eq!(depth_ratio(10.0, 40.0), 0.25);
-        assert_eq!(depth_ratio(0.1, 40.0), 0.05);
-        assert_eq!(depth_ratio(0.0, 40.0), 0.0);
-        assert_eq!(depth_ratio(10.0, 0.0), 0.0);
+        assert_eq!(depths, vec![Decimal::new(10, 0), Decimal::new(40, 0)]);
+        assert_eq!(depth_ratio(Decimal::new(10, 0), Decimal::new(40, 0)), 0.25);
+        assert_eq!(depth_ratio(Decimal::new(1, 1), Decimal::new(40, 0)), 0.05);
+        assert_eq!(depth_ratio(Decimal::ZERO, Decimal::new(40, 0)), 0.0);
+        assert_eq!(depth_ratio(Decimal::new(10, 0), Decimal::ZERO), 0.0);
+    }
+
+    #[test]
+    fn preserves_small_decimals_in_cumulative_order_book_display() {
+        let levels = vec![
+            ExchangeOrderBookLevel {
+                price: Decimal::new(4590, 1),
+                quantity: Decimal::new(1, 3),
+            },
+            ExchangeOrderBookLevel {
+                price: Decimal::new(4591, 1),
+                quantity: Decimal::new(3, 3),
+            },
+        ];
+        let depths = cumulative_depths(&levels);
+        assert_eq!(depths, vec![Decimal::new(1, 3), Decimal::new(4, 3)]);
+        // 累计量不再固定两位小数，BTC 常见的 0.001/0.004 精度可正确展示。
+        assert_eq!(compact_quantity(depths[0]), "0.001");
+        assert_eq!(compact_quantity(depths[1]), "0.004");
+    }
+
+    #[test]
+    fn preserves_eight_decimal_quantity_precision_in_order_book_display() {
+        let levels = vec![
+            ExchangeOrderBookLevel {
+                price: Decimal::new(4590, 1),
+                quantity: Decimal::new(1, 5),
+            },
+            ExchangeOrderBookLevel {
+                price: Decimal::new(4591, 1),
+                quantity: Decimal::new(2, 5),
+            },
+        ];
+        let depths = cumulative_depths(&levels);
+        assert_eq!(depths, vec![Decimal::new(1, 5), Decimal::new(3, 5)]);
+        assert_eq!(compact_quantity(levels[0].quantity), "0.00001");
+        assert_eq!(compact_quantity(depths[0]), "0.00001");
+        assert_eq!(compact_quantity(depths[1]), "0.00003");
+        assert_eq!(compact_quantity(Decimal::new(1234, 8)), "0.00001234");
+        assert_eq!(compact_quantity(Decimal::new(100000000, 8)), "1");
+        assert_eq!(compact_quantity(Decimal::ZERO), "0");
+        // 其他展示仍保持原有的 4 位小数行为。
+        assert_eq!(compact_number(Decimal::new(1234, 8)), "0");
+        assert_eq!(compact_number(Decimal::new(123456, 4)), "12.3456");
+    }
+
+    #[test]
+    fn listing_responses_only_apply_to_current_connection_generation() {
+        assert!(should_apply_listing_response(true, 2, 2));
+        // 账号切换后旧请求代次过期，即使新网关已重新注入也必须丢弃。
+        assert!(!should_apply_listing_response(true, 3, 2));
+        // 断开连接后网关为空，同样不得回写。
+        assert!(!should_apply_listing_response(false, 2, 2));
+    }
+
+    #[test]
+    fn bottom_tab_auto_load_only_triggers_for_disconnected_or_error_lists() {
+        assert!(super::should_auto_load_bottom_list(
+            &PanelStatus::Disconnected,
+            true
+        ));
+        assert!(super::should_auto_load_bottom_list(
+            &PanelStatus::Error("加载失败".to_owned()),
+            true
+        ));
+        // 已就绪或正在加载的列表切换标签时不再自动请求。
+        assert!(!super::should_auto_load_bottom_list(
+            &PanelStatus::Ready,
+            true
+        ));
+        assert!(!super::should_auto_load_bottom_list(
+            &PanelStatus::Loading,
+            true
+        ));
+        // 没有网关时任何状态都不触发请求。
+        assert!(!super::should_auto_load_bottom_list(
+            &PanelStatus::Disconnected,
+            false
+        ));
+    }
+
+    #[test]
+    fn current_position_text_requires_ready_status_before_showing_zero() {
+        let positions = sample_positions();
+        assert_eq!(
+            current_position_text(&PanelStatus::Ready, &positions, "BTC-USDT", "BTC"),
+            "2 BTC"
+        );
+        assert_eq!(
+            current_position_text(&PanelStatus::Loading, &positions, "BTC-USDT", "BTC"),
+            "加载中"
+        );
+        assert_eq!(
+            current_position_text(
+                &PanelStatus::Error("网络错误".to_owned()),
+                &positions,
+                "BTC-USDT",
+                "BTC"
+            ),
+            "--"
+        );
+        assert_eq!(
+            current_position_text(&PanelStatus::Ready, &positions, "BNB-USDT", "BNB"),
+            "0.00 BNB"
+        );
+    }
+
+    #[test]
+    fn fetches_all_position_pages_and_pending_orders() {
+        struct MultiPageGateway;
+
+        impl PositionGateway for MultiPageGateway {
+            fn list_positions(
+                &self,
+                page: u32,
+                _page_size: u32,
+                _user_id: Option<Uuid>,
+            ) -> Result<trade_contract::models::position::PositionPage, crate::gateway::GatewayError>
+            {
+                let mut items: Vec<PositionResponse> = serde_json::from_str(
+                    r#"[{"id":"018f2f9e-4f8a-7b1c-9d2e-3a4b5c6d7e8f","user_id":"00000000-0000-0000-0000-000000000000","symbol":"BTC-USDT","quantity":2,"avg_cost":"44000.00","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]"#,
+                )
+                .expect("valid positions");
+                if page == 2 {
+                    items[0].symbol = "BNB-USDT".to_owned();
+                } else if page > 2 {
+                    items.clear();
+                }
+                Ok(trade_contract::models::position::PositionPage {
+                    items,
+                    page,
+                    page_size: 20,
+                    total: 2,
+                })
+            }
+
+            fn create_position(
+                &self,
+                _request: trade_contract::models::position::CreatePositionRequest,
+            ) -> Result<PositionResponse, crate::gateway::GatewayError> {
+                unreachable!()
+            }
+
+            fn update_position(
+                &self,
+                _id: Uuid,
+                _request: trade_contract::models::position::UpdatePositionRequest,
+            ) -> Result<PositionResponse, crate::gateway::GatewayError> {
+                unreachable!()
+            }
+
+            fn delete_position(&self, _id: Uuid) -> Result<(), crate::gateway::GatewayError> {
+                unreachable!()
+            }
+
+            fn binance_positions(
+                &self,
+                _request: trade_contract::models::binance::BinanceAccountPositionsRequest,
+            ) -> Result<
+                trade_contract::models::binance::BinancePositionList,
+                crate::gateway::GatewayError,
+            > {
+                unreachable!()
+            }
+        }
+
+        impl OrderGateway for MultiPageGateway {
+            fn list_orders(
+                &self,
+                page: u32,
+                _page_size: u32,
+                status: Option<OrderStatus>,
+            ) -> Result<trade_contract::models::order::OrderPage, crate::gateway::GatewayError>
+            {
+                assert_eq!(status, Some(OrderStatus::Pending));
+                let mut items = sample_orders();
+                if page == 2 {
+                    items[0].symbol = "BNB-USDT".to_owned();
+                } else if page > 2 {
+                    items.clear();
+                }
+                Ok(trade_contract::models::order::OrderPage {
+                    items,
+                    page,
+                    page_size: 20,
+                    total: 2,
+                })
+            }
+        }
+
+        let gateway = MultiPageGateway;
+        let positions = fetch_all_positions(&gateway).expect("positions load");
+        assert_eq!(positions.len(), 2);
+        assert_eq!(positions[1].symbol, "BNB-USDT");
+
+        let orders = fetch_all_pending_orders(&gateway).expect("orders load");
+        assert_eq!(orders.len(), 2);
+        assert_eq!(orders[1].symbol, "BNB-USDT");
     }
 
     #[test]
@@ -3076,6 +5033,18 @@ mod tests {
         // 错误文案变化时重新提醒。
         assert_eq!(visible_exchange_alert(Some("B"), Some("A")), Some("B"));
         assert_eq!(visible_exchange_alert(None, Some("A")), None);
+    }
+
+    #[test]
+    fn maps_order_and_position_labels() {
+        assert_eq!(order_side_label(OrderSide::Buy), "买入");
+        assert_eq!(order_side_label(OrderSide::Sell), "卖出");
+        assert_eq!(order_status_label(OrderStatus::Pending), "待成交");
+        assert_eq!(order_status_label(OrderStatus::Filled), "已成交");
+        assert_eq!(order_status_label(OrderStatus::Cancelled), "已撤单");
+        assert_eq!(position_direction(3), "多");
+        assert_eq!(position_direction(-2), "空");
+        assert_eq!(position_direction(0), "平");
     }
 
     #[test]
