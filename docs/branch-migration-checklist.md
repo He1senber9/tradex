@@ -15,9 +15,30 @@ mkdir -p "$MIGRATION_DIR"
 git fetch --prune origin
 git ls-remote --heads origin > "$MIGRATION_DIR/remote-heads-before.txt"
 gh repo view --json defaultBranchRef --jq .defaultBranchRef.name > "$MIGRATION_DIR/default-branch-before.txt"
-gh api "repos/${REPO}/branches/main/protection" > "$MIGRATION_DIR/main-protection-before.json" 2>/dev/null || true
-gh api "repos/${REPO}/branches/dev/protection" > "$MIGRATION_DIR/dev-protection-before.json" 2>/dev/null || true
-gh api "repos/${REPO}/rulesets" > "$MIGRATION_DIR/rulesets-before.json" 2>/dev/null || true
+# 仅在 gh api 成功、输出非空且为合法 JSON 时落盘备份；失败时写入不可用标记并返回非零。
+backup_gh_api() {
+  local endpoint="$1"
+  local dest="$2"
+  local tmp="${dest}.tmp"
+  local marker="${dest%.json}.unavailable.txt"
+  rm -f "$tmp" "$dest" "$marker"
+  if gh api "$endpoint" > "$tmp" 2>/dev/null \
+    && [ -s "$tmp" ] \
+    && node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$tmp" >/dev/null 2>&1; then
+    mv "$tmp" "$dest"
+  else
+    rm -f "$tmp" "$dest"
+    printf '%s\n' "迁移前未获取到有效备份（分支无保护、无权读取、命令失败或输出非法 JSON）：$endpoint" > "$marker"
+    return 1
+  fi
+}
+backup_status=0
+backup_gh_api "repos/${REPO}/branches/main/protection" "$MIGRATION_DIR/main-protection-before.json" || backup_status=1
+backup_gh_api "repos/${REPO}/branches/dev/protection" "$MIGRATION_DIR/dev-protection-before.json" || backup_status=1
+backup_gh_api "repos/${REPO}/rulesets" "$MIGRATION_DIR/rulesets-before.json" || backup_status=1
+if [ "$backup_status" -ne 0 ]; then
+  printf '%s\n' "存在不可用备份，请查看 $MIGRATION_DIR/*.unavailable.txt，并在变更保护规则前确认处理方式" >&2
+fi
 ```
 
 PowerShell 等价命令：
@@ -26,15 +47,48 @@ PowerShell 等价命令：
 $Repo = gh repo view --json nameWithOwner -q .nameWithOwner
 $MigrationDir = Join-Path $env:TEMP "tradex-branch-migration"
 New-Item -ItemType Directory -Force -Path $MigrationDir | Out-Null
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 git fetch --prune origin
 git ls-remote --heads origin | Set-Content "$MigrationDir\remote-heads-before.txt"
 gh repo view --json defaultBranchRef --jq .defaultBranchRef.name | Set-Content "$MigrationDir\default-branch-before.txt"
-gh api "repos/$Repo/branches/main/protection" | Set-Content "$MigrationDir\main-protection-before.json"
-gh api "repos/$Repo/branches/dev/protection" | Set-Content "$MigrationDir\dev-protection-before.json"
-gh api "repos/$Repo/rulesets" | Set-Content "$MigrationDir\rulesets-before.json"
+function Save-GhJsonBackup {
+  param([string]$Endpoint, [string]$Destination)
+  $tmp = "$Destination.tmp"
+  $marker = "$([System.IO.Path]::ChangeExtension($Destination, '.unavailable.txt'))"
+  Remove-Item -Force -ErrorAction SilentlyContinue $tmp, $Destination, $marker
+  $json = gh api $Endpoint 2>$null
+  $text = ($json -join "`n")
+  $valid = $false
+  if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($text)) {
+    try {
+      $null = $text | ConvertFrom-Json
+      $valid = $true
+    } catch {
+      $valid = $false
+    }
+  }
+  if ($valid) {
+    [System.IO.File]::WriteAllText($tmp, $text, $Utf8NoBom)
+    if ((Test-Path $tmp) -and ((Get-Item $tmp).Length -gt 0)) {
+      Move-Item -Force $tmp $Destination
+      return $true
+    }
+  }
+  Remove-Item -Force -ErrorAction SilentlyContinue $tmp, $Destination
+  [System.IO.File]::WriteAllText($marker, "迁移前未获取到有效备份（分支无保护、无权读取、命令失败或输出非法 JSON）：$Endpoint", $Utf8NoBom)
+  return $false
+}
+$backupFailed = $false
+if (-not (Save-GhJsonBackup "repos/$Repo/branches/main/protection" (Join-Path $MigrationDir "main-protection-before.json"))) { $backupFailed = $true }
+if (-not (Save-GhJsonBackup "repos/$Repo/branches/dev/protection" (Join-Path $MigrationDir "dev-protection-before.json"))) { $backupFailed = $true }
+if (-not (Save-GhJsonBackup "repos/$Repo/rulesets" (Join-Path $MigrationDir "rulesets-before.json"))) { $backupFailed = $true }
+if ($backupFailed) {
+  Write-Warning "存在不可用备份，请查看 $MigrationDir\*.unavailable.txt，并在变更保护规则前确认处理方式"
+}
 ```
 
 - [ ] 记录迁移前 `main`、`dev`、`master`（如存在）提交 SHA、默认分支与保护规则备份。
+- [ ] 确认第 1 步备份完成：有效备份文件非空且为合法 JSON；失败项必须有 `*.unavailable.txt` 标记并记录原因。
 - [ ] 确认 `main` 已包含 `master` 上全部已发布提交，或确认差异均为未发布改动并有人工记录。
 
 ## 2. 仓库配置与 CI 校验
@@ -45,6 +99,49 @@ gh api "repos/$Repo/rulesets" | Set-Content "$MigrationDir\rulesets-before.json"
 - [ ] `node agent-team/plugins/sync.mjs --check` 与 `node --test agent-team/plugins/tests/plugins.test.mjs` 通过。
 
 ## 3. GitHub 默认分支与保护规则
+
+- [ ] 变更前校验第 1 步备份：`main-protection-before.json`、`dev-protection-before.json` 与 `rulesets-before.json` 必须非空且为合法 JSON；不可用项须有 `*.unavailable.txt` 标记并人工确认原因，否则停止变更：
+
+```bash
+backup_check_failed=0
+for name in main-protection-before dev-protection-before rulesets-before; do
+  json="$MIGRATION_DIR/$name.json"
+  marker="$MIGRATION_DIR/$name.unavailable.txt"
+  if [ -f "$marker" ]; then
+    printf '备份不可用（已记录）: %s -> %s\n' "$name" "$marker"
+  elif [ -s "$json" ] \
+    && node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$json" >/dev/null 2>&1; then
+    printf '备份有效: %s.json\n' "$name"
+  else
+    printf '备份缺失、为空或不是合法 JSON: %s\n' "$json" >&2
+    backup_check_failed=1
+  fi
+done
+[ "$backup_check_failed" -eq 0 ]
+```
+
+```powershell
+$backupCheckFailed = $false
+foreach ($name in @("main-protection-before", "dev-protection-before", "rulesets-before")) {
+  $json = Join-Path $MigrationDir "$name.json"
+  $marker = Join-Path $MigrationDir "$name.unavailable.txt"
+  if (Test-Path $marker) {
+    Write-Warning "备份不可用（已记录）: $name -> $marker"
+  } elseif ((Test-Path $json) -and ((Get-Item $json).Length -gt 0)) {
+    try {
+      $null = Get-Content -Raw $json | ConvertFrom-Json
+      Write-Host "备份有效: $name.json"
+    } catch {
+      Write-Error "备份不是合法 JSON: $json"
+      $backupCheckFailed = $true
+    }
+  } else {
+    Write-Error "备份缺失或为空: $json"
+    $backupCheckFailed = $true
+  }
+}
+if ($backupCheckFailed) { throw "备份校验失败，停止变更保护规则" }
+```
 
 - [ ] 仓库默认分支为 `dev`：
 
@@ -120,11 +217,12 @@ gh repo view --json defaultBranchRef --jq .defaultBranchRef.name
 仅在 `main`/`dev` 保护与 CI 验证通过、且确认无协作者依赖后执行：
 
 - [ ] 确认 `master` 不再是默认分支，且 `main` 与 `master` 内容一致或旧提交已保留在 `main`/备份中。
-- [ ] 检查仍以 `master` 为目标或源的打开 PR 并人工处理。
+- [ ] 检查仍以 `master` 为目标或源的打开 PR 并人工处理（以下 base 与 head 两个查询均须核对，输出为空才可继续）：
 - [ ] 为删除受保护的 `master`，先按组织流程临时允许删除（或移除该分支保护），执行删除后保留验证记录：
 
 ```bash
 gh pr list --state open --base master --json number,headRefName,baseRefName,url
+gh pr list --state open --head master --json number,headRefName,baseRefName,url
 gh api --method DELETE "repos/${REPO}/git/refs/heads/master"
 git ls-remote --heads origin master
 ```
@@ -141,6 +239,6 @@ git branch -D master
 ## 5. 回滚
 
 - **配置/文档回滚**：回退相关 PR，并重新执行 `teamctl validate`、`cargo test -p agent-team` 与插件同步测试。
-- **保护规则错误**：使用第 1 步备份恢复 `main`/`dev` 保护与 rulesets；修改前确认备份文件非空。
+- **保护规则错误**：使用第 1 步备份恢复 `main`/`dev` 保护与 rulesets；修改前确认备份文件非空且为合法 JSON。
 - **删除 `master` 后需恢复**：如保留有迁移前 SHA，可按组织审批流程通过新分支或管理员恢复引用；禁止 force push 既有共享分支。
 - [ ] 回滚操作同样留存命令输出、保护规则备份与验证记录。

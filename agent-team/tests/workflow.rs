@@ -1531,6 +1531,7 @@ fn task_new_rejects_production_base_and_invalid_release_hotfix_inputs_without_ar
     let repo = temp_root.join("repo");
     init_repo_with_dev(&repo);
     run_git(&repo, &["branch", "main"]);
+    run_git(&repo, &["branch", "master"]);
 
     for (index, args, expected) in [
         (
@@ -1555,6 +1556,22 @@ fn task_new_rejects_production_base_and_invalid_release_hotfix_inputs_without_ar
                 "task",
                 "new",
                 "--type",
+                "feature",
+                "--title",
+                "Deprecated Master Base",
+                "--id",
+                "feature-master-base",
+                "--base",
+                "master",
+            ],
+            "未知或非法分支命名",
+        ),
+        (
+            2,
+            vec![
+                "task",
+                "new",
+                "--type",
                 "release",
                 "--title",
                 "Bad Release Name",
@@ -1566,7 +1583,7 @@ fn task_new_rejects_production_base_and_invalid_release_hotfix_inputs_without_ar
             "x.y.z",
         ),
         (
-            2,
+            3,
             vec![
                 "task",
                 "new",
@@ -1584,7 +1601,7 @@ fn task_new_rejects_production_base_and_invalid_release_hotfix_inputs_without_ar
             "基线必须为 `dev`",
         ),
         (
-            3,
+            4,
             vec![
                 "task",
                 "new",
@@ -1602,7 +1619,7 @@ fn task_new_rejects_production_base_and_invalid_release_hotfix_inputs_without_ar
             "基线必须为 `main`",
         ),
         (
-            4,
+            5,
             vec![
                 "task",
                 "new",
@@ -1616,7 +1633,7 @@ fn task_new_rejects_production_base_and_invalid_release_hotfix_inputs_without_ar
             "--branch",
         ),
         (
-            5,
+            6,
             vec![
                 "task",
                 "new",
@@ -1632,7 +1649,7 @@ fn task_new_rejects_production_base_and_invalid_release_hotfix_inputs_without_ar
             "x.y.z",
         ),
         (
-            6,
+            7,
             vec![
                 "task",
                 "new",
@@ -1664,6 +1681,7 @@ fn task_new_rejects_production_base_and_invalid_release_hotfix_inputs_without_ar
     }
     for branch in [
         "feat/main-base",
+        "feat/master-base",
         "release/1.4",
         "hotfix/1.4.1",
         "feat/with-branch",
