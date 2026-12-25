@@ -1,6 +1,6 @@
 //! GitHub CLI (`gh`) 集成：同步 Issue、评论进度与生成 PR。
 
-use std::{path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
 
 use anyhow::{Context, Result, bail};
 
@@ -363,7 +363,17 @@ pub fn sync_github(store: &TaskStore, config: &ConfigBundle, create_pr: bool) ->
         } else {
             store.task_dir.join("brief.md")
         };
-        let body_arg = body_file.to_string_lossy().into_owned();
+        let base_body = if body_file.is_file() {
+            fs::read_to_string(&body_file)
+                .with_context(|| format!("读取 PR 正文文件失败: {}", body_file.display()))?
+        } else {
+            String::new()
+        };
+        let pr_body_file = store.task_dir.join("pr-body.md");
+        let pr_body = append_closing_keyword(&base_body, issue_number.as_str());
+        fs::write(&pr_body_file, pr_body)
+            .with_context(|| format!("写入 PR 正文文件失败: {}", pr_body_file.display()))?;
+        let body_arg = pr_body_file.to_string_lossy().into_owned();
         let title = format!("{} ({})", state.title, state.task_id);
         let output = client.run(
             &worktree,
@@ -397,6 +407,23 @@ pub fn sync_github(store: &TaskStore, config: &ConfigBundle, create_pr: bool) ->
     state.updated_at = now_string();
     store.save(&state)?;
     Ok(state)
+}
+
+/// 在 PR 正文末尾追加 GitHub 关闭 Issue 关键字，避免同一关键字重复出现。
+fn append_closing_keyword(body: &str, issue_number: &str) -> String {
+    let keyword = format!("Closes #{issue_number}");
+    let trimmed = body.trim_end();
+    if trimmed
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case(&keyword))
+    {
+        return format!("{trimmed}\n");
+    }
+    if trimmed.is_empty() {
+        format!("{keyword}\n")
+    } else {
+        format!("{trimmed}\n\n{keyword}\n")
+    }
 }
 
 fn build_progress_comment(state: &TaskState) -> String {
@@ -440,7 +467,7 @@ fn parse_url_number(url: &str) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_url, parse_url_number};
+    use super::{append_closing_keyword, extract_url, parse_url_number};
 
     #[test]
     fn parses_github_urls_and_numbers() {
@@ -448,5 +475,22 @@ mod tests {
         let url = extract_url(output).expect("url");
         assert_eq!(url, "https://github.com/example/repo/pull/42");
         assert_eq!(parse_url_number(&url).expect("number"), 42);
+    }
+
+    #[test]
+    fn appends_closing_keyword_without_duplicating() {
+        assert_eq!(
+            append_closing_keyword("# 发布说明\n\n- 变更\n", "23"),
+            "# 发布说明\n\n- 变更\n\nCloses #23\n"
+        );
+        assert_eq!(append_closing_keyword("", "7"), "Closes #7\n");
+        assert_eq!(
+            append_closing_keyword("正文\n\n  closes #23  \n", "23"),
+            "正文\n\n  closes #23\n"
+        );
+        assert_eq!(
+            append_closing_keyword("Closes #24\n\n### 摘要", "23"),
+            "Closes #24\n\n### 摘要\n\nCloses #23\n"
+        );
     }
 }

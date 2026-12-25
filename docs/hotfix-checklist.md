@@ -74,6 +74,7 @@
 
 - [ ] 确认 `hotfix/x.y.z` 已合入 `main` 且 `main` 已回合并 `dev`。
 - [ ] 删除已完成的 `hotfix/x.y.z` 远端/本地分支；不删除 `main`、`dev` 等长期分支。
+- [ ] 确认跟踪 Issue 已关闭；热修 PR 目标为 `main`（非默认分支），若未因 `Closes #` 自动关闭则手动 `gh issue close <issue-number>` 并备注合并提交。
 - [ ] 记录热修 PR、回合并 PR、CI 运行链接与生产验证结果。
 
 ## 7. 异常处理与回滚
