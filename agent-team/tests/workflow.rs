@@ -1107,7 +1107,7 @@ if (args[0] === 'pr' && args[1] === 'view') {
   const counterFile = process.env.FAKE_GH_COUNTER;
   const count = (fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8').trim()) : 0) + 1;
   fs.writeFileSync(counterFile, String(count));
-  const base = count >= 3 ? 'master' : 'dev';
+  const base = count >= 3 ? 'main' : 'dev';
   console.log(JSON.stringify({
     number: 90,
     title: 'Flow Change PR',
@@ -1475,7 +1475,7 @@ fn task_new_missing_baseline_leaves_no_partial_artifacts() {
     assert!(!git_ref_exists(&repo, "refs/heads/feat/missing"));
 
     // 未显式指定 --base 时默认基线为 dev；dev 缺失时同样不得产生半成品。
-    let repo_without_dev = temp_root.join("repo-master-only");
+    let repo_without_dev = temp_root.join("repo-main-only");
     fs::create_dir_all(&repo_without_dev).expect("create repo");
     copy_dir(
         &repo_root().join("agent-team"),
@@ -1487,7 +1487,7 @@ fn task_new_missing_baseline_leaves_no_partial_artifacts() {
         &["config", "user.email", "teamctl@example.com"],
     );
     run_git(&repo_without_dev, &["config", "user.name", "teamctl test"]);
-    run_git(&repo_without_dev, &["checkout", "-b", "master"]);
+    run_git(&repo_without_dev, &["checkout", "-b", "main"]);
     run_git(&repo_without_dev, &["add", "-A"]);
     run_git(&repo_without_dev, &["commit", "-m", "init"]);
     let worktree2 = temp_root.join("wt").join("missing-default");
@@ -1525,13 +1525,12 @@ fn task_new_missing_baseline_leaves_no_partial_artifacts() {
 }
 
 #[test]
-fn task_new_rejects_legacy_main_and_invalid_release_hotfix_inputs_without_artifacts() {
+fn task_new_rejects_production_base_and_invalid_release_hotfix_inputs_without_artifacts() {
     let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("teamctl-invalid-new-{}", Uuid::new_v4()));
     let repo = temp_root.join("repo");
     init_repo_with_dev(&repo);
     run_git(&repo, &["branch", "main"]);
-    run_git(&repo, &["branch", "master"]);
 
     for (index, args, expected) in [
         (
@@ -1542,7 +1541,7 @@ fn task_new_rejects_legacy_main_and_invalid_release_hotfix_inputs_without_artifa
                 "--type",
                 "feature",
                 "--title",
-                "Legacy Base",
+                "Production Base",
                 "--id",
                 "feature-main-base",
                 "--base",
@@ -1580,7 +1579,7 @@ fn task_new_rejects_legacy_main_and_invalid_release_hotfix_inputs_without_artifa
                 "--branch",
                 "release/1.4.0",
                 "--base",
-                "master",
+                "main",
             ],
             "基线必须为 `dev`",
         ),
@@ -1600,7 +1599,7 @@ fn task_new_rejects_legacy_main_and_invalid_release_hotfix_inputs_without_artifa
                 "--base",
                 "dev",
             ],
-            "基线必须为 `master`",
+            "基线必须为 `main`",
         ),
         (
             4,
@@ -1801,18 +1800,18 @@ fn task_new_origin_dev_fallback_does_not_track_base_branch() {
 }
 
 #[test]
-fn release_and_hotfix_prs_target_master() {
+fn release_and_hotfix_prs_target_main() {
     let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("teamctl-release-pr-{}", Uuid::new_v4()));
     let repo = temp_root.join("repo");
     init_repo_with_dev(&repo);
-    run_git(&repo, &["branch", "master"]);
+    run_git(&repo, &["branch", "main"]);
 
     let remote = temp_root.join("remote.git");
     let remote_arg = remote.to_string_lossy().into_owned();
     run_git(&temp_root, &["init", "--bare", &remote_arg]);
     run_git(&repo, &["remote", "add", "origin", &remote_arg]);
-    run_git(&repo, &["push", "origin", "master"]);
+    run_git(&repo, &["push", "origin", "main"]);
     let remote_for_show = remote.clone();
 
     let fake_gh = temp_root.join("fake-gh.js");
@@ -1834,13 +1833,7 @@ fn release_and_hotfix_prs_target_master() {
             "release-wt",
             "dev",
         ),
-        (
-            "hotfix",
-            "hotfix/1.4.1",
-            "hotfix-task",
-            "hotfix-wt",
-            "master",
-        ),
+        ("hotfix", "hotfix/1.4.1", "hotfix-task", "hotfix-wt", "main"),
     ] {
         let worktree = temp_root.join(slug);
         let worktree_arg = worktree.to_string_lossy().into_owned();
@@ -1875,17 +1868,17 @@ fn release_and_hotfix_prs_target_master() {
 
     let gh_calls = fs::read_to_string(&gh_log).expect("read gh log");
     assert!(
-        gh_calls.contains("pr create --base master --head release/1.4.0"),
+        gh_calls.contains("pr create --base main --head release/1.4.0"),
         "gh calls: {gh_calls}"
     );
     assert!(
-        gh_calls.contains("pr create --base master --head hotfix/1.4.1"),
+        gh_calls.contains("pr create --base main --head hotfix/1.4.1"),
         "gh calls: {gh_calls}"
     );
     assert!(!gh_calls.contains("pr create --base dev"), "{gh_calls}");
     assert!(git_ref_exists(&remote_for_show, "refs/heads/release/1.4.0"));
     assert!(git_ref_exists(&remote_for_show, "refs/heads/hotfix/1.4.1"));
-    assert!(git_ref_exists(&remote_for_show, "refs/heads/master"));
+    assert!(git_ref_exists(&remote_for_show, "refs/heads/main"));
 
     let _ = fs::remove_dir_all(&temp_root);
 }
@@ -1896,7 +1889,7 @@ fn github_sync_rejects_protected_or_invalid_source_branches_before_push() {
         .join(format!("teamctl-protected-pr-{}", Uuid::new_v4()));
     let repo = temp_root.join("repo");
     init_repo_with_dev(&repo);
-    run_git(&repo, &["branch", "master"]);
+    run_git(&repo, &["branch", "main"]);
     let remote = temp_root.join("remote.git");
     let remote_arg = remote.to_string_lossy().into_owned();
     run_git(&temp_root, &["init", "--bare", &remote_arg]);
@@ -1917,11 +1910,11 @@ fn github_sync_rejects_protected_or_invalid_source_branches_before_push() {
     for (id, branch, expected) in [
         ("protected-dev", "dev", "默认分支 `dev` 不得为自身创建 PR"),
         (
-            "protected-master",
-            "master",
-            "生产分支 `master` 不得作为任务 PR 源分支",
+            "protected-main",
+            "main",
+            "生产分支 `main` 不得作为任务 PR 源分支",
         ),
-        ("protected-main", "main", "迁移前旧分支"),
+        ("protected-master", "master", "未知或非法分支命名"),
         ("invalid-release", "release/1.4", "x.y.z"),
         ("invalid-hotfix", "hotfix/1.4.0.1", "x.y.z"),
         ("unknown-prefix", "unknown/x", "未知或非法分支命名"),
@@ -1960,9 +1953,9 @@ fn github_sync_requires_pr_target_branch_to_exist() {
     run_git(&temp_root, &["init", "--bare", &remote_arg]);
     run_git(&repo, &["remote", "add", "origin", &remote_arg]);
     run_git(&repo, &["push", "origin", "dev"]);
-    // 仅本地存在 master 也会被拒绝：PR base 必须存在于远端 origin。
-    run_git(&repo, &["branch", "master"]);
-    assert!(git_ref_exists(&repo, "refs/heads/master"));
+    // 仅本地存在 main 也会被拒绝：PR base 必须存在于远端 origin。
+    run_git(&repo, &["branch", "main"]);
+    assert!(git_ref_exists(&repo, "refs/heads/main"));
 
     let worktree = temp_root.join("release-wt");
     let worktree_arg = worktree.to_string_lossy().into_owned();
@@ -1993,9 +1986,9 @@ fn github_sync_requires_pr_target_branch_to_exist() {
     );
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("目标分支不存在: `master`"), "{stderr}");
+    assert!(stderr.contains("目标分支不存在: `main`"), "{stderr}");
     assert!(!gh_log.exists());
-    assert!(!git_ref_exists(&remote, "refs/heads/master"));
+    assert!(!git_ref_exists(&remote, "refs/heads/main"));
     assert!(!git_ref_exists(&remote, "refs/heads/release/2.0.0"));
 
     let _ = fs::remove_dir_all(&temp_root);
@@ -2019,14 +2012,14 @@ if (process.env.FAKE_GH_LOG) {
 }
 if (args[0] === 'pr' && args[1] === 'view') {
   const scenarios = {
-    '501': { head: 'release/1.4.0', base: 'master' },
-    '502': { head: 'master', base: 'dev' },
-    '503': { head: 'feat/x', base: 'master' },
+    '501': { head: 'release/1.4.0', base: 'main' },
+    '502': { head: 'main', base: 'dev' },
+    '503': { head: 'feat/x', base: 'main' },
     '504': { head: 'release/1.4.0', base: 'dev' },
-    '505': { head: 'feat/x', base: 'master', isDraft: true },
-    '506': { head: 'feat/x', base: 'master', mergeable: 'CONFLICTING' },
+    '505': { head: 'feat/x', base: 'main', isDraft: true },
+    '506': { head: 'feat/x', base: 'main', mergeable: 'CONFLICTING' },
     '507': { head: 'feat/x', base: 'dev', isDraft: true },
-    '508': { head: 'backmerge/master-into-dev', base: 'dev' }
+    '508': { head: 'backmerge/main-into-dev', base: 'dev' }
   };
   const scenario = scenarios[args[2]] || { head: 'feat/x', base: 'dev' };
   console.log(JSON.stringify({
@@ -2091,9 +2084,9 @@ if (args[0] === 'pr' && args[1] === 'view') {
 }
 
 #[test]
-fn legacy_main_base_task_remains_readable_advanceable_and_targets_dev() {
+fn historical_base_branch_task_remains_readable_advanceable_and_targets_dev() {
     let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("teamctl-legacy-main-{}", Uuid::new_v4()));
+        .join(format!("teamctl-historical-base-{}", Uuid::new_v4()));
     let repo = temp_root.join("repo");
     init_repo_with_dev(&repo);
     let remote = temp_root.join("remote.git");

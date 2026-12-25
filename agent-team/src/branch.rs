@@ -7,12 +7,10 @@ use crate::config::TeamConfig;
 /// 分支类别。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchKind {
-    /// 生产分支（`master`）。
+    /// 生产分支（`main`）。
     Production,
     /// 集成分支与默认分支（`dev`）。
     Integration,
-    /// 迁移前旧分支（`main`），仅保留只读兼容。
-    LegacyMain,
     /// 合法发布分支（`release/x.y.z`），携带版本号。
     Release { version: String },
     /// 合法热修分支（`hotfix/x.y.z`），携带版本号。
@@ -66,13 +64,10 @@ pub fn classify_branch(branch: &str, team: &TeamConfig) -> Result<BranchKind> {
     if branch == policy.integration {
         return Ok(BranchKind::Integration);
     }
-    if branch == "main" {
-        return Ok(BranchKind::LegacyMain);
-    }
     if let Some(rest) = branch.strip_prefix(&policy.backmerge_prefix) {
         if rest.is_empty() {
             bail!(
-                "非法回合并分支 `{branch}`：`{}` 后必须包含冲突解决分支描述（例如 `{}master-into-dev`）",
+                "非法回合并分支 `{branch}`：`{}` 后必须包含冲突解决分支描述（例如 `{}main-into-dev`）",
                 policy.backmerge_prefix,
                 policy.backmerge_prefix
             );
@@ -117,10 +112,6 @@ pub fn resolve_pr_target(branch: &str, team: &TeamConfig) -> Result<String> {
             "生产分支 `{}` 不得作为任务 PR 源分支；仅允许人工发布/热修流程合入",
             policy.production
         ),
-        BranchKind::LegacyMain => bail!(
-            "`main` 为迁移前旧分支，禁止创建 PR；请从 `{}` 创建任务分支",
-            policy.integration
-        ),
         BranchKind::Release { .. } | BranchKind::Hotfix { .. } => Ok(policy.production.clone()),
         BranchKind::BackMerge => Ok(policy.integration.clone()),
         BranchKind::Task => Ok(policy.integration.clone()),
@@ -132,10 +123,6 @@ pub fn validate_pr_flow(head: &str, base: &str, team: &TeamConfig) -> Result<PrF
     let policy = &team.branch_policy;
     match classify_branch(head, team)? {
         BranchKind::Integration => bail!("默认分支 `{head}` 不得作为 PR 源分支"),
-        BranchKind::LegacyMain => bail!(
-            "`main` 为迁移前旧分支，禁止创建 PR；请从 `{}` 创建任务分支",
-            policy.integration
-        ),
         BranchKind::Production => {
             if base == policy.integration {
                 Ok(PrFlow::BackMerge)
@@ -234,17 +221,14 @@ mod tests {
     fn classifies_valid_and_rejects_unknown_branches() {
         let team = team();
         assert_eq!(
-            classify_branch("master", &team).expect("master"),
+            classify_branch("main", &team).expect("main"),
             BranchKind::Production
         );
         assert_eq!(
             classify_branch("dev", &team).expect("dev"),
             BranchKind::Integration
         );
-        assert_eq!(
-            classify_branch("main", &team).expect("main"),
-            BranchKind::LegacyMain
-        );
+        assert!(classify_branch("master", &team).is_err());
         assert_eq!(
             classify_branch("release/1.4.0", &team).expect("release"),
             BranchKind::Release {
@@ -262,7 +246,7 @@ mod tests {
             BranchKind::Task
         );
         assert_eq!(
-            classify_branch("backmerge/master-into-dev", &team).expect("backmerge"),
+            classify_branch("backmerge/main-into-dev", &team).expect("backmerge"),
             BranchKind::BackMerge
         );
         assert!(classify_branch("release/1.4", &team).is_err());
@@ -281,20 +265,20 @@ mod tests {
         );
         assert_eq!(
             resolve_pr_target("release/1.4.0", &team).expect("release target"),
-            "master"
+            "main"
         );
         assert_eq!(
             resolve_pr_target("hotfix/1.4.1", &team).expect("hotfix target"),
-            "master"
+            "main"
         );
         assert_eq!(
-            resolve_pr_target("backmerge/master-into-dev", &team).expect("backmerge target"),
+            resolve_pr_target("backmerge/main-into-dev", &team).expect("backmerge target"),
             "dev"
         );
         for (branch, expected) in [
             ("dev", "默认分支"),
-            ("master", "生产分支"),
-            ("main", "迁移前旧分支"),
+            ("main", "生产分支"),
+            ("master", "未知或非法分支命名"),
             ("release/1.4", "x.y.z"),
             ("hotfix/1.4.0.1", "x.y.z"),
             ("backmerge/", "回合并分支"),
@@ -313,30 +297,30 @@ mod tests {
             PrFlow::AutoMerge
         );
         assert_eq!(
-            validate_pr_flow("release/1.4.0", "master", &team).expect("release -> master"),
+            validate_pr_flow("release/1.4.0", "main", &team).expect("release -> main"),
             PrFlow::ManualRelease
         );
         assert_eq!(
-            validate_pr_flow("hotfix/1.4.1", "master", &team).expect("hotfix -> master"),
+            validate_pr_flow("hotfix/1.4.1", "main", &team).expect("hotfix -> main"),
             PrFlow::ManualRelease
         );
         assert_eq!(
-            validate_pr_flow("master", "dev", &team).expect("master -> dev"),
+            validate_pr_flow("main", "dev", &team).expect("main -> dev"),
             PrFlow::BackMerge
         );
         assert_eq!(
-            validate_pr_flow("backmerge/master-into-dev", "dev", &team).expect("backmerge -> dev"),
+            validate_pr_flow("backmerge/main-into-dev", "dev", &team).expect("backmerge -> dev"),
             PrFlow::BackMerge
         );
         for (head, base) in [
-            ("feat/x", "master"),
+            ("feat/x", "main"),
             ("release/1.4.0", "dev"),
             ("hotfix/1.4.1", "dev"),
-            ("backmerge/master-into-dev", "master"),
-            ("dev", "master"),
-            ("main", "dev"),
-            ("release/1.4", "master"),
-            ("master", "master"),
+            ("backmerge/main-into-dev", "main"),
+            ("dev", "main"),
+            ("master", "dev"),
+            ("release/1.4", "main"),
+            ("main", "main"),
         ] {
             assert!(
                 validate_pr_flow(head, base, &team).is_err(),

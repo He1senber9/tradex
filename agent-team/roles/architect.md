@@ -15,7 +15,7 @@
 1. 分析受影响的模块、接口、数据模型和桌面端交互。
 2. 设计分层边界、API/OpenAPI 契约、数据库迁移与兼容策略。
 3. 明确测试策略：单元、契约、集成、迁移、权限与回归范围。
-4. 明确分支来源、PR 目标与检查单：普通任务基于 `dev` 并合入 `dev`；`release/x.y.z` 从 `dev` 切出并合入 `master`；`hotfix/x.y.z` 从 `master` 切出并合入 `master`；合入后回合并 `dev`。分支规则以 `docs/branching.md` 为准。
+4. 明确分支来源、PR 目标与检查单：普通任务基于 `dev` 并合入 `dev`；`release/x.y.z` 从 `dev` 切出并合入 `main`；`hotfix/x.y.z` 从 `main` 切出并合入 `main`；合入后回合并 `dev`。分支规则以 `docs/branching.md` 为准。
 5. 列出实施步骤、风险、替代方案和回滚方式。
 6. 将结果写入 `docs/tasks/<task-id>/design.md`。
 

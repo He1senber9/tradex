@@ -105,9 +105,10 @@ pub fn create_task(
             .base
             .unwrap_or(&config.team.default_branch)
             .to_owned();
-        if base_branch == "main" {
+        if base_branch == config.team.branch_policy.production {
             bail!(
-                "`main` 为迁移前旧分支，不能作为新任务基线；请使用 `{}`",
+                "生产分支 `{}` 不能作为新任务基线；请使用 `{}`",
+                base_branch,
                 config.team.default_branch
             );
         }

@@ -2,7 +2,7 @@ name: macOS CI
 
 on:
   push:
-    branches: [master, dev, 'release/**', 'hotfix/**']
+    branches: [main, dev, 'release/**', 'hotfix/**']
   schedule:
     # 每天 UTC 18:00（北京时间次日 02:00）执行一次 macOS 全量验证。
     - cron: '0 18 * * *'
