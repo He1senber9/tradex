@@ -127,7 +127,7 @@ GET/PATCH/DELETE /api/v1/users/{id}
 GET/POST /api/v1/market/quotes      行情报价列表与创建（Bearer）
 GET/PATCH/DELETE /api/v1/market/quotes/{id}
 GET  /api/v1/market/exchange/ticker 币安实时行情，默认 BTC-USDT（公开）
-GET  /api/v1/market/exchange/klines 币安 K 线（1m/5m/1h，默认 BTC-USDT、1m，公开）
+GET  /api/v1/market/exchange/klines 币安 K 线（1m/5m/15m/1h/4h/1d，默认 BTC-USDT、1m，公开）
 GET  /api/v1/market/exchange/depth 币安盘口（默认 BTC-USDT、20 档，公开）
 GET  /api/v1/market/exchange/latency 各交易所公开接口延迟探测（公开）
 POST /api/v1/market/exchange/binance/positions 币安合约账户当前仓位（Bearer；请求体提交 API Key/Secret，由服务端签名查询币安，凭证不落库）

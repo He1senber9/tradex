@@ -169,7 +169,7 @@ pub struct ExchangeKlineQuery {
     pub exchange: ExchangeMarket,
     /// 交易代码，缺省为 `BTC-USDT`；支持 `BTC-USDT` 与 `BTCUSDT` 两种写法。
     pub symbol: String,
-    /// K 线周期，支持 `1m`、`5m`、`1h`，缺省为 `1m`。
+    /// K 线周期，支持 `1m`、`5m`、`15m`、`1h`、`4h`、`1d`，缺省为 `1m`。
     pub interval: KlineInterval,
     /// 返回的 K 线数量，范围 `1..=1000`，缺省为 100。
     pub limit: u32,

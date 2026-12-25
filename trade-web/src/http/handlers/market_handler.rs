@@ -259,8 +259,8 @@ pub(crate) async fn get_exchange_ticker(
 /// 处理 `GET /api/v1/market/exchange/klines`。
 ///
 /// 代理币安公开 K 线接口返回指定周期的行情序列，供行情页默认展示 `BTC-USDT`
-/// 的 1 分钟、5 分钟和 1 小时行情图；交易代码缺省为 `BTC-USDT`，周期缺省为
-/// `1m`。
+/// 的 1 分钟、5 分钟、15 分钟、1 小时、4 小时和日线行情图；交易代码缺省为
+/// `BTC-USDT`，周期缺省为 `1m`。
 ///
 /// # Errors
 ///

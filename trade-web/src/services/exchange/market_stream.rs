@@ -202,7 +202,7 @@ impl BinanceSpotStream {
 
     /// 订阅 K 线流。
     pub(super) fn subscribe_kline(&self, symbol: &str, interval: KlineInterval) {
-        self.subscribe(format!("{}@kline_{}", pair_key(symbol), interval.as_str()));
+        self.subscribe(kline_stream_name(symbol, interval));
     }
 
     fn is_connected(&self) -> bool {
@@ -391,9 +391,7 @@ impl BinanceSpotStream {
             {
                 depths.insert(pair, depth);
             }
-        } else if let Some(interval) = suffix
-            .strip_prefix("kline_")
-            .and_then(|raw| KlineInterval::from_str(raw).ok())
+        } else if let Some(interval) = kline_stream_interval(suffix)
             && let Some(kline) = parse_kline(data)
             && let Ok(mut klines) = self.state.klines.write()
             && let Some(list) = klines.get_mut(&(pair, interval))
@@ -401,6 +399,18 @@ impl BinanceSpotStream {
             apply_kline_update(list, kline);
         }
     }
+}
+
+/// 生成币安组合流的 K 线订阅名。
+fn kline_stream_name(symbol: &str, interval: KlineInterval) -> String {
+    format!("{}@kline_{}", pair_key(symbol), interval.as_str())
+}
+
+/// 从组合流后缀（`kline_<interval>`）解析 K 线周期。
+fn kline_stream_interval(suffix: &str) -> Option<KlineInterval> {
+    suffix
+        .strip_prefix("kline_")
+        .and_then(|raw| KlineInterval::from_str(raw).ok())
 }
 
 /// 解析 WebSocket URL 中的主机与端口。
@@ -590,7 +600,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        apply_kline_update, pair_key, parse_depth, parse_kline, parse_ticker, websocket_target,
+        apply_kline_update, kline_stream_interval, kline_stream_name, pair_key, parse_depth,
+        parse_kline, parse_ticker, websocket_target,
     };
     use trade_domain::models::market::{ExchangeKline, KlineInterval};
 
@@ -598,6 +609,28 @@ mod tests {
     fn pair_key_normalizes_symbol() {
         assert_eq!(pair_key("BTC-USDT"), "btcusdt");
         assert_eq!(pair_key("btcusdt"), "btcusdt");
+    }
+
+    #[test]
+    fn kline_stream_names_and_interval_parsing_cover_all_periods() {
+        let cases = [
+            (KlineInterval::OneMinute, "1m"),
+            (KlineInterval::FiveMinutes, "5m"),
+            (KlineInterval::FifteenMinutes, "15m"),
+            (KlineInterval::OneHour, "1h"),
+            (KlineInterval::FourHours, "4h"),
+            (KlineInterval::OneDay, "1d"),
+        ];
+        for (interval, raw) in cases {
+            assert_eq!(
+                kline_stream_name("BTC-USDT", interval),
+                format!("btcusdt@kline_{raw}")
+            );
+            let suffix = format!("kline_{raw}");
+            assert_eq!(kline_stream_interval(&suffix), Some(interval));
+        }
+        assert_eq!(kline_stream_interval("ticker"), None);
+        assert_eq!(kline_stream_interval("kline_2h"), None);
     }
 
     #[test]
