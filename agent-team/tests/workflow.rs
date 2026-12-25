@@ -2188,13 +2188,20 @@ fn pr_merge_workflow_auto_closes_linked_and_referenced_issues() {
         serde_norway::from_str(&workflow).expect("workflow yaml should be valid");
 
     assert_eq!(yaml["name"], "Auto Close Issues");
-    let closed_types = yaml["on"]["pull_request_target"]["types"]
+    let closed_types = yaml["on"]["pull_request"]["types"]
         .as_array()
-        .expect("pull_request_target types");
+        .expect("pull_request types");
     assert!(closed_types.iter().any(|value| value == "closed"));
-    assert!(
-        yaml["on"].get("pull_request").is_none(),
-        "workflow must use pull_request_target so fork PRs receive a write token"
+    let trigger_events = yaml["on"]
+        .as_object()
+        .expect("workflow on should be a mapping")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        trigger_events,
+        vec!["pull_request"],
+        "workflow must only trigger on pull_request so hosted runner policies allow the event"
     );
     assert_eq!(yaml["permissions"]["issues"], "write");
     assert_eq!(yaml["permissions"]["pull-requests"], "read");
