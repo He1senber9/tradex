@@ -69,7 +69,7 @@ pub enum KlineInterval {
     /// 4 小时 K 线。
     #[serde(rename = "4h")]
     FourHours,
-    /// 1 日 K 线（主要用于回测）。
+    /// 1 日 K 线（用于行情展示与回测）。
     #[serde(rename = "1d")]
     OneDay,
 }

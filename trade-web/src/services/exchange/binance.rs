@@ -314,8 +314,100 @@ fn parse_scaled(raw: &str, scale: u32) -> Result<Decimal, AppError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_amount, parse_kline_row, parse_scaled};
+    use std::{sync::Arc, time::Duration};
+
     use serde_json::json;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use trade_domain::models::market::{ExchangeMarket, KlineInterval};
+
+    use super::{
+        BinanceMarketKind, BinanceMarketSource, parse_amount, parse_kline_row, parse_scaled,
+    };
+    use crate::services::exchange::{
+        ExchangeMarketSource,
+        proxy::{DEFAULT_EXCHANGE_PROXY_URL, ExchangeHttpClient, ExchangeProxyState},
+    };
+
+    async fn captured_klines_request(kind: BinanceMarketKind, interval: KlineInterval) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local test server");
+        let address = listener.local_addr().expect("local address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept request");
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                let read = socket.read(&mut buffer).await.expect("read request");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let body = r#"[[1766044800000,"44310.99","44400","44200.5","44350.25","123.456789",1766044859999,"0",10,"0","0","0"]]"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write response");
+            String::from_utf8(request).expect("request is utf-8")
+        });
+        let proxy = Arc::new(ExchangeProxyState::new(
+            false,
+            DEFAULT_EXCHANGE_PROXY_URL.to_owned(),
+        ));
+        let client = ExchangeHttpClient::new(Duration::from_secs(5), proxy)
+            .expect("build exchange http client");
+        let base_url = format!("http://{address}");
+        let source = match kind {
+            BinanceMarketKind::Spot => BinanceMarketSource::new(base_url, client),
+            BinanceMarketKind::Futures => BinanceMarketSource::futures(base_url, client),
+        };
+        let klines = source
+            .klines(ExchangeMarket::Binance, "BTC-USDT".to_owned(), interval, 60)
+            .await
+            .expect("klines request succeeds");
+        assert_eq!(klines.len(), 1);
+        server.await.expect("server task completes")
+    }
+
+    #[tokio::test]
+    async fn binance_klines_requests_forward_all_intervals_for_spot_and_futures() {
+        let cases = [
+            (KlineInterval::OneMinute, "1m"),
+            (KlineInterval::FiveMinutes, "5m"),
+            (KlineInterval::FifteenMinutes, "15m"),
+            (KlineInterval::OneHour, "1h"),
+            (KlineInterval::FourHours, "4h"),
+            (KlineInterval::OneDay, "1d"),
+        ];
+        for (kind, path) in [
+            (BinanceMarketKind::Spot, "/api/v3/klines"),
+            (BinanceMarketKind::Futures, "/fapi/v1/klines"),
+        ] {
+            for (interval, raw) in cases {
+                let request = captured_klines_request(kind, interval).await;
+                let request_line = request.lines().next().expect("request line");
+                assert!(
+                    request_line.starts_with(&format!("GET {path}?")),
+                    "unexpected request line: {request_line}"
+                );
+                assert!(
+                    request_line.contains(&format!("interval={raw}")),
+                    "missing interval {raw} in request line: {request_line}"
+                );
+                assert!(request_line.contains("symbol=BTCUSDT"));
+                assert!(request_line.contains("limit=60"));
+            }
+        }
+    }
 
     #[test]
     fn parses_and_rounds_exchange_amounts() {

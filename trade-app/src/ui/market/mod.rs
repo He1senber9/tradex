@@ -3674,10 +3674,17 @@ mod tests {
     fn require_chart_toolbar(
         header: Bounds<gpui_kit::Pixels>,
         symbol_tabs: &[Bounds<gpui_kit::Pixels>],
+        expected_symbol_tabs: usize,
         period_tabs: &[Bounds<gpui_kit::Pixels>],
         indicator: Option<Bounds<gpui_kit::Pixels>>,
         label: &str,
     ) -> Result<(), String> {
+        if symbol_tabs.len() != expected_symbol_tabs {
+            return Err(format!(
+                "{label} rendered {} symbol buttons instead of {expected_symbol_tabs}",
+                symbol_tabs.len()
+            ));
+        }
         if period_tabs.len() != 7 {
             return Err(format!(
                 "{label} rendered {} period buttons instead of 7",
@@ -4086,6 +4093,7 @@ mod tests {
         require_chart_toolbar(
             header,
             &symbol_tabs,
+            2,
             &period_tabs,
             Some(indicator_bounds),
             "960px chart header",
@@ -4625,6 +4633,7 @@ mod tests {
             require_chart_toolbar(
                 header_bounds,
                 &symbol_tabs,
+                2,
                 &period_tabs,
                 indicator_bounds,
                 &format!("{width:.0}px chart header"),
