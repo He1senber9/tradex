@@ -1,5 +1,8 @@
 name: Auto Close Issues
 
+# 仅支持同仓库分支 PR：公开仓库的 fork PR 在 pull_request 事件下
+# GITHUB_TOKEN 会被强制降为只读，无法执行 issues: write 关闭 Issue。
+# 如需覆盖 fork PR，应在 pull_request 完成后用 workflow_run 在默认分支上下文执行。
 on:
   pull_request:
     types: [closed]

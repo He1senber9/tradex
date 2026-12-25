@@ -2192,13 +2192,16 @@ fn pr_merge_workflow_auto_closes_linked_and_referenced_issues() {
         .as_array()
         .expect("pull_request types");
     assert!(closed_types.iter().any(|value| value == "closed"));
-    assert!(
-        yaml["on"].get("pull_request_target").is_none(),
-        "workflow must not use pull_request_target"
-    );
-    assert!(
-        !workflow.contains("pull_request_target"),
-        "workflow must use pull_request so hosted runner policies allow the event"
+    let trigger_events = yaml["on"]
+        .as_object()
+        .expect("workflow on should be a mapping")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        trigger_events,
+        vec!["pull_request"],
+        "workflow must only trigger on pull_request so hosted runner policies allow the event"
     );
     assert_eq!(yaml["permissions"]["issues"], "write");
     assert_eq!(yaml["permissions"]["pull-requests"], "read");
