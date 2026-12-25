@@ -2748,7 +2748,7 @@ fn order_book_row(
                 .text_right()
                 .text_xs()
                 .text_color(quantity_color)
-                .child(compact_number(level.quantity)),
+                .child(compact_quantity(level.quantity)),
         )
         .child(
             div()
@@ -2758,7 +2758,7 @@ fn order_book_row(
                 .text_right()
                 .text_xs()
                 .text_color(quantity_color)
-                .child(compact_number(cumulative)),
+                .child(compact_quantity(cumulative)),
         )
 }
 
@@ -2905,7 +2905,16 @@ fn kline_stat_field(field: &HeaderField, cx: &App) -> impl IntoElement {
 }
 
 fn compact_number(value: Decimal) -> String {
-    let text = format!("{:.4}", value);
+    compact_decimal(value, 4)
+}
+
+/// 数量与累计量合约最多支持 8 位小数，不能沿用 4 位小数的展示精度。
+fn compact_quantity(value: Decimal) -> String {
+    compact_decimal(value, 8)
+}
+
+fn compact_decimal(value: Decimal, scale: usize) -> String {
+    let text = format!("{value:.scale$}");
     let trimmed = text.trim_end_matches('0').trim_end_matches('.');
     if trimmed.is_empty() || trimmed == "-" {
         "0".to_owned()
@@ -3016,7 +3025,7 @@ mod tests {
     use super::{
         BottomTab, ChangeTone, MARKET_WORKSPACE_HEIGHT, MarketPanel, OrderBookLiveState,
         TRADE_PANEL_MIN_VIEWPORT_WIDTH, TickerBanner, TickerBarStatus, TradeOrderType, TradeSide,
-        compact_number, cumulative_depths, current_position_text, depth_ratio,
+        compact_number, compact_quantity, cumulative_depths, current_position_text, depth_ratio,
         exchange_alert_message, fetch_all_pending_orders, fetch_all_positions,
         format_change_percent, order_book_live_state, order_side_label, order_status_label,
         position_direction, should_apply_listing_response, ticker_banner, ticker_bar_status,
@@ -4699,8 +4708,33 @@ mod tests {
         let depths = cumulative_depths(&levels);
         assert_eq!(depths, vec![Decimal::new(1, 3), Decimal::new(4, 3)]);
         // 累计量不再固定两位小数，BTC 常见的 0.001/0.004 精度可正确展示。
-        assert_eq!(compact_number(depths[0]), "0.001");
-        assert_eq!(compact_number(depths[1]), "0.004");
+        assert_eq!(compact_quantity(depths[0]), "0.001");
+        assert_eq!(compact_quantity(depths[1]), "0.004");
+    }
+
+    #[test]
+    fn preserves_eight_decimal_quantity_precision_in_order_book_display() {
+        let levels = vec![
+            ExchangeOrderBookLevel {
+                price: Decimal::new(4590, 1),
+                quantity: Decimal::new(1, 5),
+            },
+            ExchangeOrderBookLevel {
+                price: Decimal::new(4591, 1),
+                quantity: Decimal::new(2, 5),
+            },
+        ];
+        let depths = cumulative_depths(&levels);
+        assert_eq!(depths, vec![Decimal::new(1, 5), Decimal::new(3, 5)]);
+        assert_eq!(compact_quantity(levels[0].quantity), "0.00001");
+        assert_eq!(compact_quantity(depths[0]), "0.00001");
+        assert_eq!(compact_quantity(depths[1]), "0.00003");
+        assert_eq!(compact_quantity(Decimal::new(1234, 8)), "0.00001234");
+        assert_eq!(compact_quantity(Decimal::new(100000000, 8)), "1");
+        assert_eq!(compact_quantity(Decimal::ZERO), "0");
+        // 其他展示仍保持原有的 4 位小数行为。
+        assert_eq!(compact_number(Decimal::new(1234, 8)), "0");
+        assert_eq!(compact_number(Decimal::new(123456, 4)), "12.3456");
     }
 
     #[test]
