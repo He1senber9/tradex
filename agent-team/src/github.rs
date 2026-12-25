@@ -430,8 +430,8 @@ fn append_closing_keyword(body: &str, issue_number: &str) -> String {
 
 /// 判断正文中是否存在会关闭指定 Issue 的有效 GitHub 关闭关键字。
 ///
-/// 忽略 fenced code block 与行内代码中的示例文本，并兼容 close/fix/resolve
-/// 的全部关键字变体、可选冒号及多 Issue 列表写法。
+/// 忽略 fenced code block、缩进代码块与行内代码中的示例文本，并兼容
+/// close/fix/resolve 的全部关键字变体、可选冒号及逐项带关键字的多个 Issue 写法。
 fn contains_closing_keyword(body: &str, issue_number: &str) -> bool {
     let mut fence: Option<(u8, usize)> = None;
     for line in body.lines() {
@@ -445,8 +445,27 @@ fn contains_closing_keyword(body: &str, issue_number: &str) -> bool {
             fence = Some(open);
             continue;
         }
+        if is_indented_code_line(line) {
+            continue;
+        }
         let visible = strip_inline_code(line);
         if line_closes_issue(&visible, issue_number) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Markdown 缩进代码块的行（顶层至少 4 列缩进，含 Tab）。
+fn is_indented_code_line(line: &str) -> bool {
+    let mut column = 0;
+    for byte in line.bytes() {
+        match byte {
+            b' ' => column += 1,
+            b'\t' => column += 4 - (column % 4),
+            _ => break,
+        }
+        if column >= 4 {
             return true;
         }
     }
@@ -557,56 +576,22 @@ fn references_issue(line: &str, start: usize, target: Option<u64>) -> bool {
     let bytes = line.as_bytes();
     let mut pos = skip_ascii_whitespace(bytes, start);
     if bytes.get(pos) == Some(&b':') {
-        pos += 1;
+        pos = skip_ascii_whitespace(bytes, pos + 1);
     }
-    loop {
-        // 消费可选冒号、后续关键字及 "and" 连接词，定位下一个 Issue 引用。
-        loop {
-            pos = skip_ascii_whitespace(bytes, pos);
-            if let Some(keyword_len) = matching_keyword_at(bytes, pos) {
-                pos = skip_ascii_whitespace(bytes, pos + keyword_len);
-                if bytes.get(pos) == Some(&b':') {
-                    pos += 1;
-                }
-                continue;
-            }
-            if starts_with_word(bytes, pos, b"and") {
-                pos += 3;
-                continue;
-            }
-            break;
-        }
-        if bytes.get(pos) != Some(&b'#') {
-            return false;
-        }
-        let digits_start = pos + 1;
-        let mut digits_end = digits_start;
-        while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
-            digits_end += 1;
-        }
-        if digits_end == digits_start {
-            return false;
-        }
-        if line[digits_start..digits_end]
-            .parse::<u64>()
-            .is_ok_and(|number| number == target)
-        {
-            return true;
-        }
-        let after_digits = digits_end;
-        pos = skip_ascii_whitespace(bytes, after_digits);
-        if bytes.get(pos) == Some(&b',') {
-            pos += 1;
-            continue;
-        }
-        if pos > after_digits && bytes.get(pos) == Some(&b'#') {
-            continue;
-        }
-        if matching_keyword_at(bytes, pos).is_some() || starts_with_word(bytes, pos, b"and") {
-            continue;
-        }
+    if bytes.get(pos) != Some(&b'#') {
         return false;
     }
+    let digits_start = pos + 1;
+    let mut digits_end = digits_start;
+    while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+        digits_end += 1;
+    }
+    if digits_end == digits_start {
+        return false;
+    }
+    line[digits_start..digits_end]
+        .parse::<u64>()
+        .is_ok_and(|number| number == target)
 }
 
 fn matching_keyword_at(bytes: &[u8], pos: usize) -> Option<usize> {
@@ -623,18 +608,6 @@ fn matching_keyword_at(bytes: &[u8], pos: usize) -> Option<usize> {
         }
     }
     None
-}
-
-fn starts_with_word(bytes: &[u8], pos: usize, word: &[u8]) -> bool {
-    if pos > 0 && is_word_byte(bytes[pos - 1]) {
-        return false;
-    }
-    if bytes.get(pos..pos + word.len()) != Some(word) {
-        return false;
-    }
-    bytes
-        .get(pos + word.len())
-        .is_none_or(|byte| !is_word_byte(*byte))
 }
 
 fn skip_ascii_whitespace(bytes: &[u8], mut pos: usize) -> usize {
@@ -724,16 +697,23 @@ mod tests {
             "Closed #23",
             "fix: #23",
             "Closes #23, #24",
-            "Closes #24, #23",
             "Closes #23 and #24",
             "Closes #23, fixes #24",
             "Closes #24, resolves #23",
-            "Fixes #24 #23",
+            "Closes #24, fixes #23",
+            "Closes #24 and fixes #23",
         ] {
             assert_eq!(
                 append_closing_keyword(body, "23"),
                 format!("{body}\n"),
                 "应识别已有等价关闭写法: {body}"
+            );
+        }
+        for body in ["Closes #24, #23", "Closes #24 and #23", "Fixes #24 #23"] {
+            assert_eq!(
+                append_closing_keyword(body, "23"),
+                format!("{body}\n\nCloses #23\n"),
+                "共享关键字不应用于后续裸引用: {body}"
             );
         }
         assert_eq!(
@@ -763,6 +743,22 @@ mod tests {
         assert_eq!(
             append_closing_keyword("```markdown\nCloses #23\n```\n\nFixes #23\n", "23"),
             "```markdown\nCloses #23\n```\n\nFixes #23\n"
+        );
+        assert_eq!(
+            append_closing_keyword("    Closes #23\n", "23"),
+            "    Closes #23\n\nCloses #23\n"
+        );
+        assert_eq!(
+            append_closing_keyword("\tCloses #23\n", "23"),
+            "\tCloses #23\n\nCloses #23\n"
+        );
+        assert_eq!(
+            append_closing_keyword("示例：\n\n    Resolves #23\n\n正文\n", "23"),
+            "示例：\n\n    Resolves #23\n\n正文\n\nCloses #23\n"
+        );
+        assert_eq!(
+            append_closing_keyword("    Closes #23\n\nFixes #23\n", "23"),
+            "    Closes #23\n\nFixes #23\n"
         );
     }
 }
