@@ -39,7 +39,7 @@ use trade_domain::models::{
     order::{OrderSide, OrderStatus},
 };
 
-use crate::gateway::{MarketGateway, OrderGateway, PositionGateway};
+use crate::gateway::{GatewayError, MarketGateway, OrderGateway, PositionGateway};
 use crate::ui::PanelStatus;
 use crate::ui::table::{PaginationState, paginated_table, pagination_controls};
 use chart::{
@@ -361,6 +361,10 @@ pub struct MarketPanel {
     position_gateway: Option<Arc<dyn PositionGateway>>,
     /// 只读委托查询网关。
     order_gateway: Option<Arc<dyn OrderGateway>>,
+    /// 持仓请求代次；连接切换或重新加载时递增，丢弃过期的异步响应。
+    positions_generation: u64,
+    /// 委托请求代次；连接切换或重新加载时递增，丢弃过期的异步响应。
+    orders_generation: u64,
 }
 
 impl MarketPanel {
@@ -471,6 +475,8 @@ impl MarketPanel {
             orders_status: PanelStatus::Disconnected,
             position_gateway: None,
             order_gateway: None,
+            positions_generation: 0,
+            orders_generation: 0,
         }
     }
 
@@ -502,40 +508,48 @@ impl MarketPanel {
     ) {
         self.position_gateway = positions;
         self.order_gateway = orders;
+        self.positions_generation = self.positions_generation.wrapping_add(1);
+        self.orders_generation = self.orders_generation.wrapping_add(1);
         self.positions.clear();
         self.orders.clear();
         self.positions_status = PanelStatus::Disconnected;
         self.orders_status = PanelStatus::Disconnected;
         if self.position_gateway.is_some() {
-            self.load_positions(1, cx);
+            self.load_positions(cx);
         }
         if self.order_gateway.is_some() {
-            self.load_orders(1, cx);
+            self.load_orders(cx);
         }
         cx.notify();
     }
 
-    fn load_positions(&mut self, page: u32, cx: &mut Context<Self>) {
+    fn load_positions(&mut self, cx: &mut Context<Self>) {
         let Some(gateway) = self.position_gateway.clone() else {
             self.positions_status = PanelStatus::Disconnected;
             cx.notify();
             return;
         };
+        self.positions_generation = self.positions_generation.wrapping_add(1);
+        let generation = self.positions_generation;
         self.positions_status = PanelStatus::Loading;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { gateway.list_positions(page, BOTTOM_LIST_PAGE_SIZE, None) })
+                .spawn(async move { fetch_all_positions(gateway.as_ref()) })
                 .await;
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| {
-                    if panel.position_gateway.is_none() {
+                    if !should_apply_listing_response(
+                        panel.position_gateway.is_some(),
+                        panel.positions_generation,
+                        generation,
+                    ) {
                         return;
                     }
                     match result {
-                        Ok(position_page) => {
-                            panel.positions = position_page.items;
+                        Ok(positions) => {
+                            panel.positions = positions;
                             panel.positions_status = PanelStatus::Ready;
                         }
                         Err(error) => {
@@ -549,27 +563,33 @@ impl MarketPanel {
         .detach();
     }
 
-    fn load_orders(&mut self, page: u32, cx: &mut Context<Self>) {
+    fn load_orders(&mut self, cx: &mut Context<Self>) {
         let Some(gateway) = self.order_gateway.clone() else {
             self.orders_status = PanelStatus::Disconnected;
             cx.notify();
             return;
         };
+        self.orders_generation = self.orders_generation.wrapping_add(1);
+        let generation = self.orders_generation;
         self.orders_status = PanelStatus::Loading;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { gateway.list_orders(page, BOTTOM_LIST_PAGE_SIZE) })
+                .spawn(async move { fetch_all_pending_orders(gateway.as_ref()) })
                 .await;
             if let Some(this) = this.upgrade() {
                 this.update(cx, |panel, cx| {
-                    if panel.order_gateway.is_none() {
+                    if !should_apply_listing_response(
+                        panel.order_gateway.is_some(),
+                        panel.orders_generation,
+                        generation,
+                    ) {
                         return;
                     }
                     match result {
-                        Ok(order_page) => {
-                            panel.orders = order_page.items;
+                        Ok(orders) => {
+                            panel.orders = orders;
                             panel.orders_status = PanelStatus::Ready;
                         }
                         Err(error) => {
@@ -587,20 +607,41 @@ impl MarketPanel {
         self.bottom_tab = tab;
         match tab {
             BottomTab::Positions
-                if matches!(self.positions_status, PanelStatus::Disconnected)
+                if !matches!(self.positions_status, PanelStatus::Loading)
                     && self.position_gateway.is_some() =>
             {
-                self.load_positions(1, cx);
+                self.load_positions(cx);
             }
             BottomTab::Orders
-                if matches!(self.orders_status, PanelStatus::Disconnected)
+                if !matches!(self.orders_status, PanelStatus::Loading)
                     && self.order_gateway.is_some() =>
             {
-                self.load_orders(1, cx);
+                self.load_orders(cx);
             }
             _ => {}
         }
         cx.notify();
+    }
+
+    /// 刷新当前底部标签页对应的列表，供“刷新”按钮和页面切换复用。
+    fn refresh_bottom_tab(&mut self, cx: &mut Context<Self>) {
+        match self.bottom_tab {
+            BottomTab::Positions if self.position_gateway.is_some() => self.load_positions(cx),
+            BottomTab::Orders if self.order_gateway.is_some() => self.load_orders(cx),
+            BottomTab::Quotes if self.gateway.is_some() => self.load_page(1, cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// 重新加载持仓与当前委托；服务未连接时保持断开状态。
+    pub(crate) fn refresh_trading_lists(&mut self, cx: &mut Context<Self>) {
+        if self.position_gateway.is_some() {
+            self.load_positions(cx);
+        }
+        if self.order_gateway.is_some() {
+            self.load_orders(cx);
+        }
     }
 
     /// 设置用于公开交易所行情的网关，并重新开始实时行情与 K 线刷新。
@@ -642,6 +683,7 @@ impl MarketPanel {
         self.display_symbol = option.display;
         let gateway = self.exchange_gateway.clone();
         self.set_exchange_gateway(gateway, cx);
+        self.refresh_trading_lists(cx);
     }
 
     /// 清空悬停索引并刷新视图，供切换市场或面板隐藏时复位头部、数值与十字线。
@@ -1726,18 +1768,12 @@ impl MarketPanel {
             .split('/')
             .next()
             .unwrap_or(self.display_symbol);
-        let positions_connected = !matches!(self.positions_status, PanelStatus::Disconnected);
-        let current_position = if positions_connected {
-            self.positions
-                .iter()
-                .find(|position| position.symbol == self.market_symbol)
-                .map_or_else(
-                    || format!("0.00 {base_asset}"),
-                    |position| format!("{} {base_asset}", position.quantity),
-                )
-        } else {
-            "--".to_owned()
-        };
+        let current_position = current_position_text(
+            &self.positions_status,
+            &self.positions,
+            self.market_symbol,
+            base_asset,
+        );
         let side_color = if self.trade_side == TradeSide::Buy {
             bullish
         } else {
@@ -2069,6 +2105,12 @@ impl MarketPanel {
             BottomTab::Orders => (self.orders_status.text(), self.orders_status.is_error()),
             BottomTab::Quotes => (self.status.text(), is_quote_error),
         };
+        let refresh_button = Button::new("market-bottom-refresh")
+            .small()
+            .label("刷新")
+            .on_click(cx.listener(|panel, _: &ClickEvent, _: &mut Window, cx| {
+                panel.refresh_bottom_tab(cx);
+            }));
         let tab_bar = h_flex()
             .w_full()
             .flex_none()
@@ -2083,7 +2125,8 @@ impl MarketPanel {
                     .text_xs()
                     .text_color(if status_error { danger } else { muted })
                     .child(status_text),
-            );
+            )
+            .child(refresh_button);
 
         let content: AnyElement = match self.bottom_tab {
             BottomTab::Positions => {
@@ -2623,7 +2666,7 @@ fn order_book_row(
     quantity_color: Hsla,
     depth_color: Hsla,
     depth_ratio: f32,
-    cumulative: f32,
+    cumulative: Decimal,
 ) -> impl IntoElement {
     h_flex()
         .relative()
@@ -2671,19 +2714,85 @@ fn order_book_row(
                 .text_right()
                 .text_xs()
                 .text_color(quantity_color)
-                .child(format!("{cumulative:.2}")),
+                .child(compact_number(cumulative)),
         )
 }
 
-fn cumulative_depths(levels: &[ExchangeOrderBookLevel]) -> Vec<f32> {
-    let mut total = 0.0_f32;
+fn cumulative_depths(levels: &[ExchangeOrderBookLevel]) -> Vec<Decimal> {
+    let mut total = Decimal::ZERO;
     levels
         .iter()
         .map(|level| {
-            total += level.quantity.to_f32().unwrap_or_default().max(0.0);
+            total += level.quantity.max(Decimal::ZERO);
             total
         })
         .collect()
+}
+
+/// 校验异步列表响应是否仍属于当前会话与最新一次请求。
+fn should_apply_listing_response(
+    gateway_present: bool,
+    current_generation: u64,
+    expected_generation: u64,
+) -> bool {
+    gateway_present && current_generation == expected_generation
+}
+
+/// 依次拉取全部持仓页，避免当前交易对落在首屏之外时被误判为 0。
+fn fetch_all_positions(
+    gateway: &dyn PositionGateway,
+) -> Result<Vec<PositionResponse>, GatewayError> {
+    let mut items = Vec::new();
+    let mut page = 1_u32;
+    loop {
+        let page_result = gateway.list_positions(page, BOTTOM_LIST_PAGE_SIZE, None)?;
+        let page_len = page_result.items.len();
+        items.extend(page_result.items);
+        if page_len == 0 || i64::try_from(items.len()).unwrap_or(i64::MAX) >= page_result.total {
+            break;
+        }
+        page = page.saturating_add(1);
+    }
+    Ok(items)
+}
+
+/// 依次拉取全部待成交委托页，使“当前委托”展示完整。
+fn fetch_all_pending_orders(
+    gateway: &dyn OrderGateway,
+) -> Result<Vec<OrderResponse>, GatewayError> {
+    let mut items = Vec::new();
+    let mut page = 1_u32;
+    loop {
+        let page_result =
+            gateway.list_orders(page, BOTTOM_LIST_PAGE_SIZE, Some(OrderStatus::Pending))?;
+        let page_len = page_result.items.len();
+        items.extend(page_result.items);
+        if page_len == 0 || i64::try_from(items.len()).unwrap_or(i64::MAX) >= page_result.total {
+            break;
+        }
+        page = page.saturating_add(1);
+    }
+    Ok(items)
+}
+
+/// 计算交易面板“当前仓位”展示文案：仅在持仓列表就绪后才允许显示 0。
+fn current_position_text(
+    status: &PanelStatus,
+    positions: &[PositionResponse],
+    market_symbol: &str,
+    base_asset: &str,
+) -> String {
+    match status {
+        PanelStatus::Ready => positions
+            .iter()
+            .find(|position| position.symbol == market_symbol)
+            .map_or_else(
+                || format!("0.00 {base_asset}"),
+                |position| format!("{} {base_asset}", position.quantity),
+            ),
+        PanelStatus::Loading => "加载中".to_owned(),
+        PanelStatus::Disconnected | PanelStatus::Error(_) => "--".to_owned(),
+    }
 }
 
 /// 盘口状态指示灯的三种状态。
@@ -2710,7 +2819,13 @@ fn order_book_live_state(
     }
 }
 
-fn depth_ratio(value: f32, max: f32) -> f32 {
+fn depth_ratio(value: Decimal, max: Decimal) -> f32 {
+    let Some(value) = value.to_f32() else {
+        return 0.0;
+    };
+    let Some(max) = max.to_f32() else {
+        return 0.0;
+    };
     if value <= 0.0 || max <= f32::EPSILON || !max.is_finite() {
         0.0
     } else {
@@ -2842,6 +2957,7 @@ mod tests {
         market::{ExchangeKline, KlineInterval},
         order::{OrderSide, OrderStatus},
     };
+    use uuid::Uuid;
 
     use super::chart::{
         HorizontalPaintKind, MACD_SECTION_HEIGHT, RSI_SECTION_HEIGHT, chart_body_height,
@@ -2849,10 +2965,11 @@ mod tests {
     };
     use super::{
         BottomTab, ChangeTone, MARKET_WORKSPACE_HEIGHT, MarketPanel, OrderBookLiveState,
-        TickerBanner, TickerBarStatus, TradeOrderType, TradeSide, cumulative_depths, depth_ratio,
-        exchange_alert_message, format_change_percent, order_book_live_state, order_side_label,
-        order_status_label, position_direction, ticker_banner, ticker_bar_status,
-        visible_exchange_alert,
+        TickerBanner, TickerBarStatus, TradeOrderType, TradeSide, compact_number,
+        cumulative_depths, current_position_text, depth_ratio, exchange_alert_message,
+        fetch_all_pending_orders, fetch_all_positions, format_change_percent,
+        order_book_live_state, order_side_label, order_status_label, position_direction,
+        should_apply_listing_response, ticker_banner, ticker_bar_status, visible_exchange_alert,
     };
     use crate::app::{MarketTab, Page, TradeApp};
     use crate::gateway::HttpGateway;
@@ -4105,11 +4222,160 @@ mod tests {
             },
         ];
         let depths = cumulative_depths(&levels);
-        assert_eq!(depths, vec![10.0, 40.0]);
-        assert_eq!(depth_ratio(10.0, 40.0), 0.25);
-        assert_eq!(depth_ratio(0.1, 40.0), 0.05);
-        assert_eq!(depth_ratio(0.0, 40.0), 0.0);
-        assert_eq!(depth_ratio(10.0, 0.0), 0.0);
+        assert_eq!(depths, vec![Decimal::new(10, 0), Decimal::new(40, 0)]);
+        assert_eq!(depth_ratio(Decimal::new(10, 0), Decimal::new(40, 0)), 0.25);
+        assert_eq!(depth_ratio(Decimal::new(1, 1), Decimal::new(40, 0)), 0.05);
+        assert_eq!(depth_ratio(Decimal::ZERO, Decimal::new(40, 0)), 0.0);
+        assert_eq!(depth_ratio(Decimal::new(10, 0), Decimal::ZERO), 0.0);
+    }
+
+    #[test]
+    fn preserves_small_decimals_in_cumulative_order_book_display() {
+        let levels = vec![
+            ExchangeOrderBookLevel {
+                price: Decimal::new(4590, 1),
+                quantity: Decimal::new(1, 3),
+            },
+            ExchangeOrderBookLevel {
+                price: Decimal::new(4591, 1),
+                quantity: Decimal::new(3, 3),
+            },
+        ];
+        let depths = cumulative_depths(&levels);
+        assert_eq!(depths, vec![Decimal::new(1, 3), Decimal::new(4, 3)]);
+        // 累计量不再固定两位小数，BTC 常见的 0.001/0.004 精度可正确展示。
+        assert_eq!(compact_number(depths[0]), "0.001");
+        assert_eq!(compact_number(depths[1]), "0.004");
+    }
+
+    #[test]
+    fn listing_responses_only_apply_to_current_connection_generation() {
+        assert!(should_apply_listing_response(true, 2, 2));
+        // 账号切换后旧请求代次过期，即使新网关已重新注入也必须丢弃。
+        assert!(!should_apply_listing_response(true, 3, 2));
+        // 断开连接后网关为空，同样不得回写。
+        assert!(!should_apply_listing_response(false, 2, 2));
+    }
+
+    #[test]
+    fn current_position_text_requires_ready_status_before_showing_zero() {
+        let positions = sample_positions();
+        assert_eq!(
+            current_position_text(&PanelStatus::Ready, &positions, "BTC-USDT", "BTC"),
+            "2 BTC"
+        );
+        assert_eq!(
+            current_position_text(&PanelStatus::Loading, &positions, "BTC-USDT", "BTC"),
+            "加载中"
+        );
+        assert_eq!(
+            current_position_text(
+                &PanelStatus::Error("网络错误".to_owned()),
+                &positions,
+                "BTC-USDT",
+                "BTC"
+            ),
+            "--"
+        );
+        assert_eq!(
+            current_position_text(&PanelStatus::Ready, &positions, "BNB-USDT", "BNB"),
+            "0.00 BNB"
+        );
+    }
+
+    #[test]
+    fn fetches_all_position_pages_and_pending_orders() {
+        use crate::gateway::{OrderGateway, PositionGateway};
+
+        struct MultiPageGateway;
+
+        impl PositionGateway for MultiPageGateway {
+            fn list_positions(
+                &self,
+                page: u32,
+                _page_size: u32,
+                _user_id: Option<Uuid>,
+            ) -> Result<trade_contract::models::position::PositionPage, crate::gateway::GatewayError>
+            {
+                let mut items: Vec<PositionResponse> = serde_json::from_str(
+                    r#"[{"id":"018f2f9e-4f8a-7b1c-9d2e-3a4b5c6d7e8f","user_id":"00000000-0000-0000-0000-000000000000","symbol":"BTC-USDT","quantity":2,"avg_cost":"44000.00","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]"#,
+                )
+                .expect("valid positions");
+                if page == 2 {
+                    items[0].symbol = "BNB-USDT".to_owned();
+                } else if page > 2 {
+                    items.clear();
+                }
+                Ok(trade_contract::models::position::PositionPage {
+                    items,
+                    page,
+                    page_size: 20,
+                    total: 2,
+                })
+            }
+
+            fn create_position(
+                &self,
+                _request: trade_contract::models::position::CreatePositionRequest,
+            ) -> Result<PositionResponse, crate::gateway::GatewayError> {
+                unreachable!()
+            }
+
+            fn update_position(
+                &self,
+                _id: Uuid,
+                _request: trade_contract::models::position::UpdatePositionRequest,
+            ) -> Result<PositionResponse, crate::gateway::GatewayError> {
+                unreachable!()
+            }
+
+            fn delete_position(&self, _id: Uuid) -> Result<(), crate::gateway::GatewayError> {
+                unreachable!()
+            }
+
+            fn binance_positions(
+                &self,
+                _request: trade_contract::models::binance::BinanceAccountPositionsRequest,
+            ) -> Result<
+                trade_contract::models::binance::BinancePositionList,
+                crate::gateway::GatewayError,
+            > {
+                unreachable!()
+            }
+        }
+
+        impl OrderGateway for MultiPageGateway {
+            fn list_orders(
+                &self,
+                page: u32,
+                _page_size: u32,
+                status: Option<OrderStatus>,
+            ) -> Result<trade_contract::models::order::OrderPage, crate::gateway::GatewayError>
+            {
+                assert_eq!(status, Some(OrderStatus::Pending));
+                let mut items = sample_orders();
+                if page == 2 {
+                    items[0].symbol = "BNB-USDT".to_owned();
+                } else if page > 2 {
+                    items.clear();
+                }
+                Ok(trade_contract::models::order::OrderPage {
+                    items,
+                    page,
+                    page_size: 20,
+                    total: 2,
+                })
+            }
+        }
+
+        let gateway = MultiPageGateway;
+        let positions = fetch_all_positions(&gateway).expect("positions load");
+        assert_eq!(positions.len(), 2);
+        assert_eq!(positions[1].symbol, "BNB-USDT");
+
+        let orders = fetch_all_pending_orders(&gateway).expect("orders load");
+        assert_eq!(orders.len(), 2);
+        assert_eq!(orders[1].symbol, "BNB-USDT");
     }
 
     #[test]

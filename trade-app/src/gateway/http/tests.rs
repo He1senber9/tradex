@@ -238,7 +238,7 @@ fn list_orders_uses_expected_path() {
     let (base_url, handle) = serve_once("200 OK", "application/json", body);
 
     let page = gateway(base_url, "secret-token")
-        .list_orders(1, 20)
+        .list_orders(1, 20, None)
         .expect("list orders succeeds");
 
     assert_eq!(page.page, 1);
@@ -254,6 +254,18 @@ fn list_orders_uses_expected_path() {
             .to_ascii_lowercase()
             .contains("authorization: bearer secret-token")
     );
+
+    // 当前委托只查询待成交状态，避免首屏被历史委托占满。
+    let (base_url, handle) = serve_once("200 OK", "application/json", body);
+    gateway(base_url, "secret-token")
+        .list_orders(
+            1,
+            20,
+            Some(trade_domain::models::order::OrderStatus::Pending),
+        )
+        .expect("list pending orders succeeds");
+    let request = handle.join().expect("mock server finished");
+    assert!(request.starts_with("GET /api/v1/orders?page=1&page_size=20&status=pending HTTP/1.1"));
 }
 
 #[test]

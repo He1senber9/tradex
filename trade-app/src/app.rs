@@ -328,9 +328,25 @@ impl TradeApp {
                     .update(cx, |panel, cx| panel.clear_hover(cx));
                 this.us_stock_token_market
                     .update(cx, |panel, cx| panel.clear_hover(cx));
+                this.refresh_active_market_panel(cx);
                 cx.notify();
             }),
         )
+    }
+
+    /// 刷新当前市场子页面的持仓与委托列表，用于切换市场或返回行情页后同步数据。
+    fn refresh_active_market_panel(&self, cx: &mut Context<Self>) {
+        match self.market_tab {
+            MarketTab::Spot => self
+                .market
+                .update(cx, |panel, cx| panel.refresh_trading_lists(cx)),
+            MarketTab::Futures => self
+                .futures_market
+                .update(cx, |panel, cx| panel.refresh_trading_lists(cx)),
+            MarketTab::UsStockToken => self
+                .us_stock_token_market
+                .update(cx, |panel, cx| panel.refresh_trading_lists(cx)),
+        }
     }
 
     /// 账户页子标签按钮。
@@ -370,6 +386,9 @@ impl TradeApp {
         button.on_click(
             cx.listener(move |this, _: &ClickEvent, _: &mut Window, cx| {
                 this.page = page;
+                if page == Page::Market {
+                    this.refresh_active_market_panel(cx);
+                }
                 cx.notify();
             }),
         )
