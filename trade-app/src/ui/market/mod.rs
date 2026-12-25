@@ -18,7 +18,7 @@ use std::{cell::Cell, rc::Rc, str::FromStr, sync::Arc, time::Duration};
 use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::table::TableState;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
@@ -100,8 +100,8 @@ const ORDER_BOOK_CHROME_HEIGHT: f32 = ORDER_BOOK_TITLE_HEIGHT
     + ORDER_BOOK_GAP * 4.0;
 /// 订单簿卡片宽度。
 const ORDER_BOOK_WIDTH: f32 = 240.0;
-/// 买入/卖出面板固定高度（横向紧凑条）。
-const TRADE_PANEL_HEIGHT: f32 = 96.0;
+/// 买入/卖出面板固定高度（参数区 + 双大按钮 + 信息行）。
+const TRADE_PANEL_HEIGHT: f32 = 100.0;
 /// 图表工作区最小高度，保证最小窗口下主图、成交量与 MACD/RSI 副图均可用。
 ///
 /// 图表卡片 chrome 为 118px，开启指标时固定副图与最小主图共需 268px 主体，
@@ -183,9 +183,17 @@ enum TradeSide {
 /// 右侧交易面板的下单类型标签（仅本地界面状态）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TradeOrderType {
-    Market,
     Limit,
-    Pro,
+    Market,
+}
+
+impl TradeOrderType {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Limit => "现价单",
+            Self::Market => "市场价",
+        }
+    }
 }
 
 /// 单个 K 线周期的加载状态。
@@ -362,8 +370,11 @@ struct ChartLayoutProbe {
     trade_side_buttons: [Option<Bounds<Pixels>>; 2],
     trade_type_tabs: Vec<Bounds<Pixels>>,
     trade_percent_buttons: Vec<Bounds<Pixels>>,
+    trade_price_bounds: Option<Bounds<Pixels>>,
     trade_panel_row1_children: Vec<Bounds<Pixels>>,
     trade_panel_row2_children: Vec<Bounds<Pixels>>,
+    trade_panel_row3_children: Vec<Bounds<Pixels>>,
+    trade_panel_row_bounds: [Option<Bounds<Pixels>>; 3],
     bottom_panel_bounds: Option<Bounds<Pixels>>,
 }
 
@@ -420,6 +431,18 @@ pub struct MarketPanel {
     trade_side: TradeSide,
     /// 右侧交易面板当前订单类型。
     trade_order_type: TradeOrderType,
+    /// 右侧交易面板可编辑价格输入。
+    trade_price: Entity<InputState>,
+    /// 右侧交易面板可编辑数量输入。
+    trade_quantity: Entity<InputState>,
+    /// 用户是否手动修改过价格（包括清空输入）；为 true 时行情刷新不得覆盖输入值。
+    trade_price_manual: bool,
+    /// 最近一次同步到无手动编辑价格输入的默认价，用于仅在行情变化时回填。
+    trade_price_last_default: Option<String>,
+    /// 监听价格输入变更，用于区分手动编辑与程序同步。
+    _trade_price_subscription: Subscription,
+    /// 监听数量输入变更，触发订单价值等派生展示刷新。
+    _trade_quantity_subscription: Subscription,
     /// 右侧交易面板本地比例选择（仅界面状态）。
     trade_percent: u8,
     /// 底部仓位列表数据。
@@ -504,6 +527,24 @@ impl MarketPanel {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("名称"));
         let price = cx.new(|cx| InputState::new(window, cx).placeholder("最新价"));
         let change_percent = cx.new(|cx| InputState::new(window, cx).placeholder("涨跌幅 %"));
+        let trade_price = cx.new(|cx| InputState::new(window, cx).placeholder("价格"));
+        let trade_quantity = cx.new(|cx| InputState::new(window, cx).placeholder("0.00"));
+        let trade_price_subscription =
+            cx.subscribe(&trade_price, |panel, _input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    // 任何用户改动（包括清空）都视为手动编辑，避免行情刷新回填
+                    // 默认价打断“清空重填”；需要恢复默认价时通过方向/订单类型
+                    // 切换显式重置。
+                    panel.trade_price_manual = true;
+                    cx.notify();
+                }
+            });
+        let trade_quantity_subscription =
+            cx.subscribe(&trade_quantity, |_panel, _input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
         let owner = cx.weak_entity();
         let table = cx.new(|cx| {
             let delegate = MarketRows {
@@ -546,7 +587,13 @@ impl MarketPanel {
             show_indicators: false,
             bottom_tab: BottomTab::Positions,
             trade_side: TradeSide::Buy,
-            trade_order_type: TradeOrderType::Market,
+            trade_order_type: TradeOrderType::Limit,
+            trade_price,
+            trade_quantity,
+            trade_price_manual: false,
+            trade_price_last_default: None,
+            _trade_price_subscription: trade_price_subscription,
+            _trade_quantity_subscription: trade_quantity_subscription,
             trade_percent: 0,
             positions: Vec::new(),
             positions_status: PanelStatus::Disconnected,
@@ -753,6 +800,7 @@ impl MarketPanel {
         for kline in &mut self.klines {
             kline.reset();
         }
+        self.sync_trade_price_from_market(cx);
         if self.exchange_gateway.is_some() {
             self.start_ticker_refresh(generation, cx);
             self.start_order_book_refresh(generation, cx);
@@ -762,14 +810,26 @@ impl MarketPanel {
     }
 
     /// 切换当前市场交易对并重新开始行情刷新。
-    pub fn select_market_symbol(&mut self, option: MarketSymbolOption, cx: &mut Context<Self>) {
+    pub fn select_market_symbol(
+        &mut self,
+        option: MarketSymbolOption,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.market_symbol == option.symbol && self.display_symbol == option.display {
             return;
         }
         self.market_symbol = option.symbol;
         self.display_symbol = option.display;
+        // 切换交易对属于上下文切换：清除手动编辑标记并重置默认价追踪，
+        // 避免旧交易对手动输入泄漏到新交易对。
+        self.trade_price_manual = false;
+        self.trade_price_last_default = None;
         let gateway = self.exchange_gateway.clone();
         self.set_exchange_gateway(gateway, cx);
+        if self.trade_order_type == TradeOrderType::Limit {
+            self.sync_trade_price_to_default(window, cx);
+        }
         self.refresh_trading_lists(cx);
     }
 
@@ -865,6 +925,7 @@ impl MarketPanel {
                     if panel.hovered_kline.is_some_and(|index| index >= active_len) {
                         panel.hovered_kline = None;
                     }
+                    panel.sync_trade_price_from_market(cx);
                     panel.reset_dismissed_alert_if_recovered();
                     cx.notify();
                     true
@@ -908,6 +969,7 @@ impl MarketPanel {
                         }
                         Err(error) => panel.order_book_error = Some(error.to_string()),
                     }
+                    panel.sync_trade_price_from_market(cx);
                     panel.reset_dismissed_alert_if_recovered();
                     cx.notify();
                     true
@@ -1178,8 +1240,8 @@ impl MarketPanel {
                     button.ghost()
                 };
                 symbol_tabs = symbol_tabs.child(button.on_click(cx.listener(
-                    move |panel, _: &ClickEvent, _: &mut Window, cx| {
-                        panel.select_market_symbol(option, cx);
+                    move |panel, _: &ClickEvent, window: &mut Window, cx| {
+                        panel.select_market_symbol(option, window, cx);
                     },
                 )));
             }
@@ -1891,11 +1953,92 @@ impl MarketPanel {
         card
     }
 
-    /// 图表下方横向紧凑买入/卖出面板（仅界面展示，不提交任何委托）。
+    /// 将价格输入重置为当前方向的默认价（买一/卖一/最新价/空），并清除手动编辑标记。
+    fn sync_trade_price_to_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.trade_price_manual = false;
+        let desired = default_trade_price(
+            self.trade_side,
+            self.order_book.as_ref(),
+            self.ticker.as_ref(),
+        )
+        .map(|price| price.to_string());
+        self.trade_price_last_default = desired.clone();
+        self.trade_price.update(cx, |state, cx| {
+            state.set_value(desired.unwrap_or_default(), window, cx);
+        });
+        cx.notify();
+    }
+
+    /// 行情/订单簿更新后同步默认价：仅在现价单且未手动编辑时跟随最新默认价。
+    ///
+    /// 手动编辑（含清空输入）后保留用户输入，直到通过方向/订单类型切换或切换交易对显式重置。
+    fn sync_trade_price_from_market(&mut self, cx: &mut Context<Self>) {
+        if self.trade_order_type != TradeOrderType::Limit {
+            return;
+        }
+        let desired = default_trade_price(
+            self.trade_side,
+            self.order_book.as_ref(),
+            self.ticker.as_ref(),
+        )
+        .map(|price| price.to_string());
+        if self.trade_price_manual {
+            self.trade_price_last_default = desired;
+            return;
+        }
+        let next_value = desired.clone().unwrap_or_default();
+        if self.trade_price.read(cx).value().as_ref() == next_value {
+            self.trade_price_last_default = desired;
+            return;
+        }
+        let entity_id = cx.entity_id();
+        let trade_price = self.trade_price.clone();
+        let applied = cx
+            .with_window(entity_id, move |window, cx| {
+                trade_price.update(cx, |state, cx| state.set_value(next_value, window, cx));
+            })
+            .is_some();
+        if applied {
+            self.trade_price_last_default = desired;
+        }
+    }
+
+    /// 切换交易方向：仅更新本地状态并同步默认价，不调用任何下单接口。
+    fn select_trade_side(&mut self, side: TradeSide, window: &mut Window, cx: &mut Context<Self>) {
+        self.trade_side = side;
+        if self.trade_order_type == TradeOrderType::Limit {
+            self.sync_trade_price_to_default(window, cx);
+        } else {
+            self.trade_price_manual = false;
+            cx.notify();
+        }
+    }
+
+    /// 切换订单类型：市场价禁用价格输入并显示“市价”，现价单恢复当前方向默认价。
+    fn select_trade_order_type(
+        &mut self,
+        kind: TradeOrderType,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.trade_order_type = kind;
+        match kind {
+            TradeOrderType::Limit => self.sync_trade_price_to_default(window, cx),
+            TradeOrderType::Market => {
+                self.trade_price_manual = false;
+                self.trade_price
+                    .update(cx, |state, cx| state.set_value("市价", window, cx));
+                cx.notify();
+            }
+        }
+    }
+
+    /// 图表下方交易面板：参数行 + 双大买入/卖出按钮 + 信息行（仅界面展示，不提交委托）。
     fn trade_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let foreground = cx.theme().foreground;
+        let is_market = self.trade_order_type == TradeOrderType::Market;
         let base_asset = self
             .display_symbol
             .split('/')
@@ -1907,63 +2050,60 @@ impl MarketPanel {
             self.market_symbol,
             base_asset,
         );
-
-        let mut buy_button = Button::new("trade-side-buy").xsmall().label("买入/做多");
-        buy_button = if self.trade_side == TradeSide::Buy {
-            buy_button.success()
-        } else {
-            buy_button.ghost()
-        };
-        let buy_button =
-            buy_button.on_click(cx.listener(|panel, _: &ClickEvent, _: &mut Window, cx| {
-                panel.trade_side = TradeSide::Buy;
-                cx.notify();
-            }));
-        let mut sell_button = Button::new("trade-side-sell").xsmall().label("卖出/做空");
-        sell_button = if self.trade_side == TradeSide::Sell {
-            sell_button.danger()
-        } else {
-            sell_button.ghost()
-        };
-        let sell_button =
-            sell_button.on_click(cx.listener(|panel, _: &ClickEvent, _: &mut Window, cx| {
-                panel.trade_side = TradeSide::Sell;
-                cx.notify();
-            }));
+        let order_value = trade_order_value_text(
+            self.trade_order_type,
+            self.trade_side,
+            self.trade_price.read(cx).value().as_ref(),
+            self.trade_quantity.read(cx).value().as_ref(),
+            self.order_book.as_ref(),
+            self.ticker.as_ref(),
+        );
 
         let mut order_type_tabs = h_flex().flex_none().gap_1().items_center();
-        for (index, (kind, label)) in [
-            (TradeOrderType::Market, "市价"),
-            (TradeOrderType::Limit, "限价"),
-            (TradeOrderType::Pro, "专业"),
-        ]
-        .into_iter()
-        .enumerate()
+        for (index, kind) in [TradeOrderType::Limit, TradeOrderType::Market]
+            .into_iter()
+            .enumerate()
         {
             let active = self.trade_order_type == kind;
             let mut button = Button::new(("trade-order-type", index))
                 .xsmall()
-                .label(label);
+                .label(kind.label());
             button = if active {
                 button.primary()
             } else {
                 button.ghost()
             };
             order_type_tabs = order_type_tabs.child(button.on_click(cx.listener(
-                move |panel, _: &ClickEvent, _: &mut Window, cx| {
-                    panel.trade_order_type = kind;
-                    cx.notify();
+                move |panel, _: &ClickEvent, window: &mut Window, cx| {
+                    panel.select_trade_order_type(kind, window, cx);
                 },
             )));
         }
-
-        let price_text = if self.trade_order_type == TradeOrderType::Market {
-            "市价".to_owned()
-        } else {
-            self.ticker
-                .as_ref()
-                .map_or_else(|| "--".to_owned(), |ticker| ticker.price.to_string())
+        #[cfg(test)]
+        let order_type_tabs = {
+            let probe = self.chart_layout_probe.clone();
+            order_type_tabs.on_children_prepainted(move |bounds, _, _| {
+                probe.borrow_mut().trade_type_tabs = bounds.to_vec();
+            })
         };
+
+        let price_input = div().flex_none().w(px(100.)).child(
+            Input::new(&self.trade_price)
+                .small()
+                .aria_label("价格")
+                .disabled(is_market),
+        );
+        #[cfg(test)]
+        let price_input = {
+            let probe = self.chart_layout_probe.clone();
+            price_input.on_prepaint(move |bounds, _, _| {
+                probe.borrow_mut().trade_price_bounds = Some(bounds);
+            })
+        };
+        let quantity_input = div()
+            .flex_none()
+            .w(px(80.))
+            .child(Input::new(&self.trade_quantity).small().aria_label("数量"));
 
         let mut percent_controls = h_flex().flex_none().gap_1().items_center();
         for (index, percent) in [0_u8, 25, 50, 75, 100].into_iter().enumerate() {
@@ -1991,7 +2131,52 @@ impl MarketPanel {
             })
         };
 
-        let buy_slot = div().flex_none().child(buy_button);
+        let row1 = h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .overflow_hidden()
+            .child(order_type_tabs)
+            .child(price_input)
+            .child(quantity_input)
+            .child(percent_controls)
+            .child(div().flex_1().min_w_0());
+        #[cfg(test)]
+        let row1 = {
+            let children_probe = self.chart_layout_probe.clone();
+            let bounds_probe = self.chart_layout_probe.clone();
+            let row1 = row1.on_children_prepainted(move |bounds, _, _| {
+                children_probe.borrow_mut().trade_panel_row1_children = bounds.to_vec();
+            });
+            div()
+                .w_full()
+                .on_prepaint(move |bounds, _, _| {
+                    bounds_probe.borrow_mut().trade_panel_row_bounds[0] = Some(bounds);
+                })
+                .child(row1)
+        };
+
+        let buy_button = Button::new("trade-side-buy")
+            .success()
+            .label("买入")
+            .h(px(36.))
+            .w_full()
+            .on_click(
+                cx.listener(|panel, _: &ClickEvent, window: &mut Window, cx| {
+                    panel.select_trade_side(TradeSide::Buy, window, cx);
+                }),
+            );
+        let sell_button = Button::new("trade-side-sell")
+            .danger()
+            .label("卖出")
+            .h(px(36.))
+            .w_full()
+            .on_click(
+                cx.listener(|panel, _: &ClickEvent, window: &mut Window, cx| {
+                    panel.select_trade_side(TradeSide::Sell, window, cx);
+                }),
+            );
+        let buy_slot = div().flex_1().min_w_0().child(buy_button);
         #[cfg(test)]
         let buy_slot = {
             let probe = self.chart_layout_probe.clone();
@@ -1999,7 +2184,7 @@ impl MarketPanel {
                 probe.borrow_mut().trade_side_buttons[0] = Some(bounds);
             })
         };
-        let sell_slot = div().flex_none().child(sell_button);
+        let sell_slot = div().flex_1().min_w_0().child(sell_button);
         #[cfg(test)]
         let sell_slot = {
             let probe = self.chart_layout_probe.clone();
@@ -2007,97 +2192,28 @@ impl MarketPanel {
                 probe.borrow_mut().trade_side_buttons[1] = Some(bounds);
             })
         };
-        let side_controls = h_flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .child(buy_slot)
-            .child(sell_slot);
-        #[cfg(test)]
-        let order_type_tabs = {
-            let probe = self.chart_layout_probe.clone();
-            order_type_tabs.on_children_prepainted(move |bounds, _, _| {
-                probe.borrow_mut().trade_type_tabs = bounds.to_vec();
-            })
-        };
-
-        let price_box = h_flex()
-            .flex_none()
-            .w(px(96.))
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .border_1()
-            .border_color(border)
-            .bg(cx.theme().input)
-            .overflow_hidden()
-            .child(div().flex_none().text_xs().text_color(muted).child("价格"))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .child(price_text),
-            );
-
-        let quantity_box = h_flex()
-            .flex_none()
-            .w(px(72.))
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .border_1()
-            .border_color(border)
-            .bg(cx.theme().input)
-            .overflow_hidden()
-            .child(div().flex_none().text_xs().text_color(muted).child("数量"))
-            .child(div().flex_1().min_w_0().truncate().text_xs().child("0.00"));
-
-        let mut action_button =
-            Button::new("trade-submit")
-                .xsmall()
-                .w(px(80.))
-                .label(match self.trade_side {
-                    TradeSide::Buy => "买入/做多",
-                    TradeSide::Sell => "卖出/做空",
-                });
-        action_button = if self.trade_side == TradeSide::Buy {
-            action_button.success()
-        } else {
-            action_button.danger()
-        };
-        let action_button =
-            action_button.on_click(cx.listener(|_panel, _: &ClickEvent, _: &mut Window, cx| {
-                // 仅界面展示：点击只刷新本地视图，不调用任何下单接口。
-                cx.notify();
-            }));
-
-        let row1 = h_flex()
+        let row2 = h_flex()
             .w_full()
             .items_center()
             .gap_2()
-            .overflow_hidden()
-            .child(side_controls)
-            .child(order_type_tabs)
-            .child(price_box)
-            .child(quantity_box)
-            .child(percent_controls)
-            .child(div().flex_1().min_w_0())
-            .child(action_button);
+            .child(buy_slot)
+            .child(sell_slot);
         #[cfg(test)]
-        let row1 = {
-            let probe = self.chart_layout_probe.clone();
-            row1.on_children_prepainted(move |bounds, _, _| {
-                probe.borrow_mut().trade_panel_row1_children = bounds.to_vec();
-            })
+        let row2 = {
+            let children_probe = self.chart_layout_probe.clone();
+            let bounds_probe = self.chart_layout_probe.clone();
+            let row2 = row2.on_children_prepainted(move |bounds, _, _| {
+                children_probe.borrow_mut().trade_panel_row2_children = bounds.to_vec();
+            });
+            div()
+                .w_full()
+                .on_prepaint(move |bounds, _, _| {
+                    bounds_probe.borrow_mut().trade_panel_row_bounds[1] = Some(bounds);
+                })
+                .child(row2)
         };
 
-        let row2 = h_flex()
+        let row3 = h_flex()
             .w_full()
             .items_center()
             .gap_2()
@@ -2118,7 +2234,7 @@ impl MarketPanel {
             ))
             .child(trade_info_inline(
                 "订单价值",
-                "0.00 USDC".to_owned(),
+                order_value,
                 muted,
                 foreground,
             ))
@@ -2150,11 +2266,18 @@ impl MarketPanel {
                     .child("仅界面展示，不提交委托"),
             );
         #[cfg(test)]
-        let row2 = {
-            let probe = self.chart_layout_probe.clone();
-            row2.on_children_prepainted(move |bounds, _, _| {
-                probe.borrow_mut().trade_panel_row2_children = bounds.to_vec();
-            })
+        let row3 = {
+            let children_probe = self.chart_layout_probe.clone();
+            let bounds_probe = self.chart_layout_probe.clone();
+            let row3 = row3.on_children_prepainted(move |bounds, _, _| {
+                children_probe.borrow_mut().trade_panel_row3_children = bounds.to_vec();
+            });
+            div()
+                .w_full()
+                .on_prepaint(move |bounds, _, _| {
+                    bounds_probe.borrow_mut().trade_panel_row_bounds[2] = Some(bounds);
+                })
+                .child(row3)
         };
 
         let card = v_flex()
@@ -2163,15 +2286,16 @@ impl MarketPanel {
             .h(px(TRADE_PANEL_HEIGHT))
             .justify_center()
             .px_3()
-            .py(px(8.))
-            .gap_2()
+            .py(px(2.))
+            .gap_1()
             .rounded_md()
             .border_1()
             .border_color(border)
             .bg(cx.theme().muted.opacity(0.45))
             .overflow_hidden()
             .child(row1)
-            .child(row2);
+            .child(row2)
+            .child(row3);
         #[cfg(test)]
         let card = {
             let probe = self.chart_layout_probe.clone();
@@ -2706,6 +2830,55 @@ impl MarketPanel {
     }
 }
 
+/// 按交易方向取默认价格：买入取买一、卖出取卖一，缺订单簿时回退最新价。
+fn default_trade_price(
+    side: TradeSide,
+    order_book: Option<&ExchangeOrderBook>,
+    ticker: Option<&ExchangeTicker>,
+) -> Option<Decimal> {
+    let book_price = order_book.and_then(|book| match side {
+        TradeSide::Buy => book.bids.first().map(|level| level.price),
+        TradeSide::Sell => book.asks.first().map(|level| level.price),
+    });
+    book_price.or_else(|| ticker.map(|ticker| ticker.price))
+}
+
+/// 解析交易面板里的正数输入；空值、非法文本与非正数均视为无效。
+fn parse_trade_decimal(value: &str) -> Option<Decimal> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Decimal::from_str(trimmed)
+        .ok()
+        .filter(|value| *value > Decimal::ZERO)
+}
+
+/// 计算并格式化交易面板“订单价值”：合法价格 × 数量显示两位小数，否则占位 0.00。
+fn trade_order_value_text(
+    order_type: TradeOrderType,
+    side: TradeSide,
+    price_text: &str,
+    quantity_text: &str,
+    order_book: Option<&ExchangeOrderBook>,
+    ticker: Option<&ExchangeTicker>,
+) -> String {
+    let price = match order_type {
+        TradeOrderType::Limit => parse_trade_decimal(price_text),
+        TradeOrderType::Market => {
+            default_trade_price(side, order_book, ticker).filter(|price| *price > Decimal::ZERO)
+        }
+    };
+    let quantity = parse_trade_decimal(quantity_text);
+    match (price, quantity) {
+        (Some(price), Some(quantity)) => match price.checked_mul(quantity) {
+            Some(value) => format!("{value:.2} USDC"),
+            None => "0.00 USDC".to_owned(),
+        },
+        _ => "0.00 USDC".to_owned(),
+    }
+}
+
 fn trade_info_inline(
     label: &'static str,
     value: String,
@@ -3094,9 +3267,9 @@ mod tests {
 
     use chrono::{DateTime, Utc};
     use gpui_kit::{
-        AnyWindowHandle, AppContext as _, AsyncApp, Bounds, Entity, InputEvent as _, Modifiers,
-        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, QuitMode, ScrollDelta,
-        ScrollEvent, WindowBounds, WindowOptions, point, px, size,
+        AnyWindowHandle, AppContext as _, AsyncApp, Bounds, Entity, InputEvent as _, Keystroke,
+        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, QuitMode,
+        ScrollDelta, ScrollEvent, WindowBounds, WindowOptions, point, px, size,
     };
     use rust_decimal::Decimal;
     use trade_contract::models::{
@@ -3117,11 +3290,12 @@ mod tests {
     use super::{
         BottomTab, ChangeTone, MARKET_CHART_MIN_HEIGHT, MarketPanel, ORDER_BOOK_MAX_VISIBLE_LEVELS,
         OrderBookLiveState, TickerBanner, TickerBarStatus, TradeOrderType, TradeSide,
-        compact_number, compact_quantity, cumulative_depths, current_position_text, depth_ratio,
-        exchange_alert_message, fetch_all_pending_orders, fetch_all_positions,
-        format_change_percent, market_chart_height, order_book_live_state,
+        compact_number, compact_quantity, cumulative_depths, current_position_text,
+        default_trade_price, depth_ratio, exchange_alert_message, fetch_all_pending_orders,
+        fetch_all_positions, format_change_percent, market_chart_height, order_book_live_state,
         order_book_visible_levels, order_side_label, order_status_label, position_direction,
-        should_apply_listing_response, ticker_banner, ticker_bar_status, visible_exchange_alert,
+        should_apply_listing_response, ticker_banner, ticker_bar_status, trade_order_value_text,
+        visible_exchange_alert,
     };
     use crate::app::{MarketTab, Page, TradeApp};
     use crate::gateway::{HttpGateway, OrderGateway, PositionGateway};
@@ -3496,6 +3670,7 @@ mod tests {
                 panel.ticker_error = None;
                 panel.order_book = Some(sample_order_book());
                 panel.order_book_error = None;
+                panel.sync_trade_price_from_market(cx);
                 for state in &mut panel.klines {
                     state.series = Some(sample_series(state.interval, 40, false));
                     state.error = None;
@@ -3539,6 +3714,55 @@ mod tests {
     ) -> Result<(), String> {
         panel.update(cx, |_, cx| cx.notify());
         draw_window_frame(window, cx)
+    }
+
+    fn replace_trade_price_text(
+        window: AnyWindowHandle,
+        market: &Entity<MarketPanel>,
+        text: &str,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
+        window
+            .update(cx, |_, window, app| {
+                market.update(app, |panel, cx| {
+                    let input = panel.trade_price.clone();
+                    input.update(cx, |state, cx| {
+                        state.replace_all(text.to_owned(), window, cx);
+                    });
+                });
+            })
+            .map_err(|error| error.to_string())
+    }
+
+    fn type_text_at(
+        window: AnyWindowHandle,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        text: &str,
+        cx: &mut AsyncApp,
+    ) -> Result<(), String> {
+        click_at(window, position, cx)?;
+        window
+            .update(cx, |_, window, app| {
+                for ch in text.chars() {
+                    let key = match ch {
+                        '0' => "0",
+                        '1' => "1",
+                        '2' => "2",
+                        '3' => "3",
+                        '4' => "4",
+                        '5' => "5",
+                        '6' => "6",
+                        '7' => "7",
+                        '8' => "8",
+                        '9' => "9",
+                        _ => continue,
+                    };
+                    if let Ok(keystroke) = Keystroke::parse(key) {
+                        window.dispatch_keystroke(keystroke, app);
+                    }
+                }
+            })
+            .map_err(|error| error.to_string())
     }
 
     fn click_at(
@@ -3776,29 +4000,73 @@ mod tests {
         panel_bounds: Bounds<gpui_kit::Pixels>,
         label: &str,
     ) -> Result<(), String> {
-        let (row1, row2, type_tabs, side_buttons, percent_buttons) =
+        let (row1, row2, row3, row_bounds, type_tabs, side_buttons, percent_buttons, price_bounds) =
             panel.read_with(cx, |panel, _| {
                 let probe = panel.chart_layout_probe.borrow();
                 (
                     probe.trade_panel_row1_children.clone(),
                     probe.trade_panel_row2_children.clone(),
+                    probe.trade_panel_row3_children.clone(),
+                    probe.trade_panel_row_bounds,
                     probe.trade_type_tabs.clone(),
                     probe.trade_side_buttons,
                     probe.trade_percent_buttons.clone(),
+                    probe.trade_price_bounds,
                 )
             });
-        if row1.is_empty() || row2.is_empty() {
+        if row1.is_empty() || row2.is_empty() || row3.is_empty() {
             return Err(format!(
-                "{label} did not expose both trade panel rows (row1={}, row2={})",
+                "{label} did not expose all three trade panel rows (row1={}, row2={}, row3={})",
                 row1.len(),
-                row2.len()
+                row2.len(),
+                row3.len()
             ));
         }
         require_horizontal_row_inside(&row1, panel_bounds, &format!("{label} row 1"))?;
         require_horizontal_row_inside(&row2, panel_bounds, &format!("{label} row 2"))?;
-        if type_tabs.len() != 3 {
+        require_horizontal_row_inside(&row3, panel_bounds, &format!("{label} row 3"))?;
+
+        let panel_left = panel_bounds.origin.x.as_f32();
+        let panel_top = panel_bounds.origin.y.as_f32();
+        let panel_right = panel_left + panel_bounds.size.width.as_f32();
+        let panel_bottom = panel_top + panel_bounds.size.height.as_f32();
+        let row_bounds = [
+            row_bounds[0].ok_or_else(|| format!("{label} did not measure parameter row"))?,
+            row_bounds[1].ok_or_else(|| format!("{label} did not measure side button row"))?,
+            row_bounds[2].ok_or_else(|| format!("{label} did not measure info row"))?,
+        ];
+        for (index, bounds) in row_bounds.iter().copied().enumerate() {
+            let left = bounds.origin.x.as_f32();
+            let top = bounds.origin.y.as_f32();
+            let right = left + bounds.size.width.as_f32();
+            let bottom = top + bounds.size.height.as_f32();
+            if bounds.size.width.as_f32() <= 0.0
+                || bounds.size.height.as_f32() <= 0.0
+                || left < panel_left - 0.5
+                || right > panel_right + 0.5
+                || top < panel_top - 0.5
+                || bottom > panel_bottom + 0.5
+            {
+                return Err(format!(
+                    "{label} row {index} bounds {left:.1}..={right:.1} x {top:.1}..={bottom:.1} escaped panel {panel_left:.1}..={panel_right:.1} x {panel_top:.1}..={panel_bottom:.1}"
+                ));
+            }
+        }
+        for index in 0..2 {
+            let upper_bottom =
+                row_bounds[index].origin.y.as_f32() + row_bounds[index].size.height.as_f32();
+            let lower_top = row_bounds[index + 1].origin.y.as_f32();
+            if lower_top < upper_bottom - 0.5 {
+                return Err(format!(
+                    "{label} row {} top {lower_top:.1} overlapped row {index} bottom {upper_bottom:.1}",
+                    index + 1
+                ));
+            }
+        }
+
+        if type_tabs.len() != 2 {
             return Err(format!(
-                "{label} rendered {} order type tabs instead of 3",
+                "{label} rendered {} order type tabs instead of 2",
                 type_tabs.len()
             ));
         }
@@ -3808,11 +4076,22 @@ mod tests {
                 percent_buttons.len()
             ));
         }
-        if side_buttons[0].is_none() || side_buttons[1].is_none() {
-            return Err(format!("{label} did not expose both trade side buttons"));
+        let price_bounds =
+            price_bounds.ok_or_else(|| format!("{label} did not expose editable price input"))?;
+        let price_left = price_bounds.origin.x.as_f32();
+        let price_right = price_left + price_bounds.size.width.as_f32();
+        if price_bounds.size.width.as_f32() <= 0.0
+            || price_bounds.size.height.as_f32() <= 0.0
+            || price_left < panel_left - 0.5
+            || price_right > panel_right + 0.5
+            || price_bounds.origin.y.as_f32() < panel_top - 0.5
+            || price_bounds.origin.y.as_f32() + price_bounds.size.height.as_f32()
+                > panel_bottom + 0.5
+        {
+            return Err(format!(
+                "{label} price input bounds {price_left:.1}..={price_right:.1} escaped panel"
+            ));
         }
-        let panel_left = panel_bounds.origin.x.as_f32();
-        let panel_right = panel_left + panel_bounds.size.width.as_f32();
         for (index, bounds) in type_tabs
             .iter()
             .chain(percent_buttons.iter())
@@ -3830,6 +4109,67 @@ mod tests {
                     "{label} control {index} bounds {left:.1}..={right:.1} escaped trade panel {panel_left:.1}..={panel_right:.1}"
                 ));
             }
+        }
+
+        let buy =
+            side_buttons[0].ok_or_else(|| format!("{label} did not expose left buy button"))?;
+        let sell =
+            side_buttons[1].ok_or_else(|| format!("{label} did not expose right sell button"))?;
+        let buy_left = buy.origin.x.as_f32();
+        let buy_top = buy.origin.y.as_f32();
+        let buy_right = buy_left + buy.size.width.as_f32();
+        let buy_bottom = buy_top + buy.size.height.as_f32();
+        let sell_left = sell.origin.x.as_f32();
+        let sell_top = sell.origin.y.as_f32();
+        let sell_right = sell_left + sell.size.width.as_f32();
+        let sell_bottom = sell_top + sell.size.height.as_f32();
+        if buy_left < panel_left - 0.5
+            || sell_right > panel_right + 0.5
+            || buy_top < panel_top - 0.5
+            || buy_bottom > panel_bottom + 0.5
+            || sell_top < panel_top - 0.5
+            || sell_bottom > panel_bottom + 0.5
+        {
+            return Err(format!("{label} side buttons escaped panel bounds"));
+        }
+        if buy_left >= sell_left || buy_right > sell_left + 0.5 {
+            return Err(format!(
+                "{label} buy button {buy_left:.1}..={buy_right:.1} was not left of sell button {sell_left:.1}..={sell_right:.1}"
+            ));
+        }
+        if (buy_top - sell_top).abs() > 1.0 || (buy_bottom - sell_bottom).abs() > 1.0 {
+            return Err(format!(
+                "{label} side buttons were not aligned horizontally"
+            ));
+        }
+        let button_height = buy.size.height.as_f32().min(sell.size.height.as_f32());
+        if button_height < 32.0 {
+            return Err(format!(
+                "{label} side buttons height {button_height:.1}px was not prominent enough"
+            ));
+        }
+        let button_width = buy.size.width.as_f32().min(sell.size.width.as_f32());
+        if button_width < panel_bounds.size.width.as_f32() * 0.4 {
+            return Err(format!(
+                "{label} side button width {button_width:.1}px was less than 40% of panel width {:.1}px",
+                panel_bounds.size.width.as_f32()
+            ));
+        }
+        if (buy.size.width.as_f32() - sell.size.width.as_f32()).abs() > 1.0 {
+            return Err(format!(
+                "{label} side buttons were not equal width ({:.1}px vs {:.1}px)",
+                buy.size.width.as_f32(),
+                sell.size.width.as_f32()
+            ));
+        }
+        let button_row_top = row_bounds[1].origin.y.as_f32();
+        let button_row_bottom = button_row_top + row_bounds[1].size.height.as_f32();
+        if buy_top < button_row_top - 0.5
+            || buy_bottom > button_row_bottom + 0.5
+            || sell_top < button_row_top - 0.5
+            || sell_bottom > button_row_bottom + 0.5
+        {
+            return Err(format!("{label} side buttons escaped the side button row"));
         }
         Ok(())
     }
@@ -4029,6 +4369,7 @@ mod tests {
                 panel.ticker_error = None;
                 panel.order_book = Some(sample_order_book());
                 panel.order_book_error = None;
+                panel.sync_trade_price_from_market(cx);
                 for state in &mut panel.klines {
                     state.series = Some(sample_series(state.interval, 40, false));
                     state.error = None;
@@ -4797,41 +5138,193 @@ mod tests {
                 px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0),
             )
         };
-        let (side_buttons, type_tabs) = wide_market.read_with(cx, |panel, _| {
+        let read_price = |market: &Entity<MarketPanel>, cx: &AsyncApp| -> (String, bool) {
+            market.read_with(cx, |panel, cx| {
+                (
+                    panel.trade_price.read(cx).value().to_string(),
+                    panel.trade_price_manual,
+                )
+            })
+        };
+        let (initial_side, initial_type, initial_price, initial_manual) =
+            wide_market.read_with(cx, |panel, cx| {
+                (
+                    panel.trade_side,
+                    panel.trade_order_type,
+                    panel.trade_price.read(cx).value().to_string(),
+                    panel.trade_price_manual,
+                )
+            });
+        if initial_side != TradeSide::Buy
+            || initial_type != TradeOrderType::Limit
+            || initial_price != "44300.00"
+            || initial_manual
+        {
+            return Err(format!(
+                "wide trade panel did not default to buy/limit/bid price: side={initial_side:?} type={initial_type:?} price={initial_price:?} manual={initial_manual}"
+            ));
+        }
+        let (side_buttons, type_tabs, price_bounds) = wide_market.read_with(cx, |panel, _| {
             let probe = panel.chart_layout_probe.borrow();
-            (probe.trade_side_buttons, probe.trade_type_tabs.clone())
+            (
+                probe.trade_side_buttons,
+                probe.trade_type_tabs.clone(),
+                probe.trade_price_bounds,
+            )
         });
         let buy_bounds = side_buttons[0].ok_or("trade buy button did not paint at 1400px")?;
         let sell_bounds = side_buttons[1].ok_or("trade sell button did not paint at 1400px")?;
+        if type_tabs.len() != 2 {
+            return Err(format!(
+                "trade panel rendered {} order type tabs instead of 2",
+                type_tabs.len()
+            ));
+        }
+        if type_tabs[0].origin.x.as_f32() >= type_tabs[1].origin.x.as_f32() {
+            return Err("order type tabs were not ordered Limit before Market".to_owned());
+        }
+
         click_at(wide_window, center_of(sell_bounds), cx)?;
         draw_frame(wide_window, &wide_market, cx)?;
         if wide_market.read_with(cx, |panel, _| panel.trade_side) != TradeSide::Sell {
             return Err("clicking sell button did not select sell side".to_owned());
+        }
+        if read_price(&wide_market, cx).0 != "44310.00" {
+            return Err(format!(
+                "selecting sell side did not reset price to ask: {:?}",
+                read_price(&wide_market, cx)
+            ));
         }
         click_at(wide_window, center_of(buy_bounds), cx)?;
         draw_frame(wide_window, &wide_market, cx)?;
         if wide_market.read_with(cx, |panel, _| panel.trade_side) != TradeSide::Buy {
             return Err("clicking buy button did not select buy side".to_owned());
         }
-        if type_tabs.len() != 3 {
+        if read_price(&wide_market, cx).0 != "44300.00" {
             return Err(format!(
-                "trade panel rendered {} order type tabs instead of 3",
-                type_tabs.len()
+                "selecting buy side did not reset price to bid: {:?}",
+                read_price(&wide_market, cx)
             ));
         }
-        for (index, expected) in [
-            (1_usize, TradeOrderType::Limit),
-            (2, TradeOrderType::Pro),
-            (0, TradeOrderType::Market),
-        ] {
-            click_at(wide_window, center_of(type_tabs[index]), cx)?;
-            draw_frame(wide_window, &wide_market, cx)?;
-            if wide_market.read_with(cx, |panel, _| panel.trade_order_type) != expected {
-                return Err(format!(
-                    "clicking order type tab {index} did not select {expected:?}"
-                ));
-            }
+
+        // 手动编辑后模拟行情/订单簿刷新，输入值不得被默认价覆盖。
+        replace_trade_price_text(wide_window, &wide_market, "12345.00", cx)?;
+        draw_frame(wide_window, &wide_market, cx)?;
+        let (manual_price, manual_flag) = read_price(&wide_market, cx);
+        if manual_price != "12345.00" || !manual_flag {
+            return Err(format!(
+                "manual price edit was not recorded: price={manual_price:?} manual={manual_flag}"
+            ));
         }
+        wide_market.update(cx, |panel, cx| {
+            let mut book = sample_order_book();
+            book.bids[0].price = "44400.00".parse().expect("valid bid");
+            book.asks[0].price = "44410.00".parse().expect("valid ask");
+            panel.order_book = Some(book);
+            let mut ticker = sample_ticker();
+            ticker.price = "44405.00".parse().expect("valid ticker");
+            panel.ticker = Some(ticker);
+            panel.sync_trade_price_from_market(cx);
+            cx.notify();
+        });
+        draw_frame(wide_window, &wide_market, cx)?;
+        let (refreshed_price, refreshed_manual) = read_price(&wide_market, cx);
+        if refreshed_price != "12345.00" || !refreshed_manual {
+            return Err(format!(
+                "market refresh overwrote manual price: price={refreshed_price:?} manual={refreshed_manual}"
+            ));
+        }
+
+        // 清空价格输入视为手动编辑：默认价不变或变化时刷新都不得回填覆盖用户输入。
+        replace_trade_price_text(wide_window, &wide_market, "", cx)?;
+        draw_frame(wide_window, &wide_market, cx)?;
+        let (cleared_price, cleared_manual) = read_price(&wide_market, cx);
+        if !cleared_price.is_empty() || !cleared_manual {
+            return Err(format!(
+                "clearing price did not remain a manual edit: price={cleared_price:?} manual={cleared_manual}"
+            ));
+        }
+        wide_market.update(cx, |panel, cx| {
+            panel.sync_trade_price_from_market(cx);
+            cx.notify();
+        });
+        draw_frame(wide_window, &wide_market, cx)?;
+        let (same_default_price, same_default_manual) = read_price(&wide_market, cx);
+        if !same_default_price.is_empty() || !same_default_manual {
+            return Err(format!(
+                "market refresh with unchanged default refilled cleared price: price={same_default_price:?} manual={same_default_manual}"
+            ));
+        }
+        wide_market.update(cx, |panel, cx| {
+            let mut book = sample_order_book();
+            book.bids[0].price = "44450.00".parse().expect("valid bid");
+            book.asks[0].price = "44410.00".parse().expect("valid ask");
+            panel.order_book = Some(book);
+            panel.sync_trade_price_from_market(cx);
+            cx.notify();
+        });
+        draw_frame(wide_window, &wide_market, cx)?;
+        let (changed_default_price, changed_default_manual) = read_price(&wide_market, cx);
+        if !changed_default_price.is_empty() || !changed_default_manual {
+            return Err(format!(
+                "market refresh with changed default refilled cleared price: price={changed_default_price:?} manual={changed_default_manual}"
+            ));
+        }
+
+        // 再次点击当前方向按钮会同步回最新默认买一价并清除手动标记。
+        click_at(wide_window, center_of(buy_bounds), cx)?;
+        draw_frame(wide_window, &wide_market, cx)?;
+        let (synced_price, synced_manual) = read_price(&wide_market, cx);
+        if synced_price != "44450.00" || synced_manual {
+            return Err(format!(
+                "clicking buy button did not restore default bid: price={synced_price:?} manual={synced_manual}"
+            ));
+        }
+
+        // 切换到市场价：价格显示“市价”且不可编辑；切换方向仍保持市场价占位。
+        click_at(wide_window, center_of(type_tabs[1]), cx)?;
+        draw_frame(wide_window, &wide_market, cx)?;
+        if wide_market.read_with(cx, |panel, _| panel.trade_order_type) != TradeOrderType::Market {
+            return Err("clicking market order type tab did not select Market".to_owned());
+        }
+        let (market_price, _) = read_price(&wide_market, cx);
+        if market_price != "市价" {
+            return Err(format!(
+                "market order type displayed {market_price:?} instead of 市价"
+            ));
+        }
+        let price_bounds =
+            price_bounds.ok_or("trade panel did not expose price input bounds at 1400px")?;
+        type_text_at(wide_window, center_of(price_bounds), "999", cx)?;
+        draw_frame(wide_window, &wide_market, cx)?;
+        let (disabled_price, _) = read_price(&wide_market, cx);
+        if disabled_price != "市价" {
+            return Err(format!(
+                "market order type price input accepted edits: {disabled_price:?}"
+            ));
+        }
+        click_at(wide_window, center_of(sell_bounds), cx)?;
+        draw_frame(wide_window, &wide_market, cx)?;
+        if wide_market.read_with(cx, |panel, _| panel.trade_side) != TradeSide::Sell {
+            return Err("clicking sell button in market mode did not select sell side".to_owned());
+        }
+        if read_price(&wide_market, cx).0 != "市价" {
+            return Err("market mode price placeholder changed after side switch".to_owned());
+        }
+
+        // 切回现价单：恢复当前方向（卖出）默认卖一价。
+        click_at(wide_window, center_of(type_tabs[0]), cx)?;
+        draw_frame(wide_window, &wide_market, cx)?;
+        if wide_market.read_with(cx, |panel, _| panel.trade_order_type) != TradeOrderType::Limit {
+            return Err("clicking limit order type tab did not select Limit".to_owned());
+        }
+        let (limit_price, limit_manual) = read_price(&wide_market, cx);
+        if limit_price != "44410.00" || limit_manual {
+            return Err(format!(
+                "switching back to limit did not restore current side default ask: price={limit_price:?} manual={limit_manual}"
+            ));
+        }
+
         let percent_buttons = wide_market.read_with(cx, |panel, _| {
             panel
                 .chart_layout_probe
@@ -4847,6 +5340,58 @@ mod tests {
         draw_frame(wide_window, &wide_market, cx)?;
         if wide_market.read_with(cx, |panel, _| panel.trade_percent) != 100 {
             return Err("clicking 100% shortcut did not update local trade percent".to_owned());
+        }
+
+        // 手动编辑价格后切换交易对：清除手动状态并重置为新交易对默认价/空值。
+        replace_trade_price_text(wide_window, &wide_market, "12345.00", cx)?;
+        draw_frame(wide_window, &wide_market, cx)?;
+        let (edited_symbol_price, edited_symbol_manual) = read_price(&wide_market, cx);
+        if edited_symbol_price != "12345.00" || !edited_symbol_manual {
+            return Err(format!(
+                "manual price before symbol switch was not recorded: price={edited_symbol_price:?} manual={edited_symbol_manual}"
+            ));
+        }
+        let symbol_tabs = wide_market.read_with(cx, |panel, _| {
+            panel.chart_layout_probe.borrow().symbol_tabs.clone()
+        });
+        let next_symbol = symbol_tabs
+            .get(1)
+            .copied()
+            .ok_or("wide trade panel did not expose second symbol tab")?;
+        click_at(wide_window, center_of(next_symbol), cx)?;
+        draw_frame(wide_window, &wide_market, cx)?;
+        let (switched_symbol, switched_display, switched_price, switched_manual) = wide_market
+            .read_with(cx, |panel, cx| {
+                (
+                    panel.market_symbol,
+                    panel.display_symbol,
+                    panel.trade_price.read(cx).value().to_string(),
+                    panel.trade_price_manual,
+                )
+            });
+        if switched_symbol != "BNB-USDT"
+            || switched_display != "BNB/USDT"
+            || !switched_price.is_empty()
+            || switched_manual
+        {
+            return Err(format!(
+                "switching market after manual edit did not reset price: symbol={switched_symbol} display={switched_display} price={switched_price:?} manual={switched_manual}"
+            ));
+        }
+        wide_market.update(cx, |panel, cx| {
+            let mut book = sample_order_book();
+            book.bids[0].price = "310.50".parse().expect("valid bid");
+            book.asks[0].price = "310.60".parse().expect("valid ask");
+            panel.order_book = Some(book);
+            panel.sync_trade_price_from_market(cx);
+            cx.notify();
+        });
+        draw_frame(wide_window, &wide_market, cx)?;
+        let (switched_market_price, switched_market_manual) = read_price(&wide_market, cx);
+        if switched_market_price != "310.60" || switched_market_manual {
+            return Err(format!(
+                "new market default did not apply after symbol switch: price={switched_market_price:?} manual={switched_market_manual}"
+            ));
         }
 
         wide_window
@@ -5707,6 +6252,160 @@ mod tests {
         // 错误文案变化时重新提醒。
         assert_eq!(visible_exchange_alert(Some("B"), Some("A")), Some("B"));
         assert_eq!(visible_exchange_alert(None, Some("A")), None);
+    }
+
+    #[test]
+    fn default_trade_price_uses_bid_ask_and_falls_back_to_ticker() {
+        let book = sample_order_book();
+        let ticker = sample_ticker();
+        assert_eq!(
+            default_trade_price(TradeSide::Buy, Some(&book), Some(&ticker)),
+            Some("44300.00".parse().expect("valid bid"))
+        );
+        assert_eq!(
+            default_trade_price(TradeSide::Sell, Some(&book), Some(&ticker)),
+            Some("44310.00".parse().expect("valid ask"))
+        );
+        assert_eq!(
+            default_trade_price(TradeSide::Buy, None, Some(&ticker)),
+            Some(ticker.price)
+        );
+        assert_eq!(
+            default_trade_price(TradeSide::Sell, None, Some(&ticker)),
+            Some(ticker.price)
+        );
+        let empty_book = ExchangeOrderBook {
+            exchange: "binance".to_owned(),
+            symbol: "BTC-USDT".to_owned(),
+            last_update_id: 1,
+            bids: Vec::new(),
+            asks: Vec::new(),
+            updated_at: DateTime::from_timestamp(1_766_100_000, 0)
+                .expect("valid order book timestamp"),
+        };
+        assert_eq!(
+            default_trade_price(TradeSide::Buy, Some(&empty_book), Some(&ticker)),
+            Some(ticker.price)
+        );
+        assert_eq!(default_trade_price(TradeSide::Buy, None, None), None);
+        assert_eq!(default_trade_price(TradeSide::Sell, None, None), None);
+    }
+
+    #[test]
+    fn formats_trade_order_value_for_limit_market_and_invalid_input() {
+        let ticker = sample_ticker();
+        let book = sample_order_book();
+        assert_eq!(
+            trade_order_value_text(
+                TradeOrderType::Limit,
+                TradeSide::Buy,
+                "44300",
+                "2",
+                Some(&book),
+                Some(&ticker),
+            ),
+            "88600.00 USDC"
+        );
+        assert_eq!(
+            trade_order_value_text(
+                TradeOrderType::Limit,
+                TradeSide::Buy,
+                "",
+                "2",
+                Some(&book),
+                Some(&ticker),
+            ),
+            "0.00 USDC"
+        );
+        assert_eq!(
+            trade_order_value_text(
+                TradeOrderType::Limit,
+                TradeSide::Buy,
+                "abc",
+                "2",
+                Some(&book),
+                Some(&ticker),
+            ),
+            "0.00 USDC"
+        );
+        assert_eq!(
+            trade_order_value_text(
+                TradeOrderType::Limit,
+                TradeSide::Buy,
+                "44300",
+                "0",
+                Some(&book),
+                Some(&ticker),
+            ),
+            "0.00 USDC"
+        );
+        assert_eq!(
+            trade_order_value_text(
+                TradeOrderType::Market,
+                TradeSide::Buy,
+                "市价",
+                "2",
+                Some(&book),
+                Some(&ticker),
+            ),
+            "88600.00 USDC"
+        );
+        assert_eq!(
+            trade_order_value_text(
+                TradeOrderType::Market,
+                TradeSide::Sell,
+                "市价",
+                "1.5",
+                Some(&book),
+                Some(&ticker),
+            ),
+            "66465.00 USDC"
+        );
+        assert_eq!(
+            trade_order_value_text(
+                TradeOrderType::Market,
+                TradeSide::Sell,
+                "市价",
+                "1.5",
+                None,
+                None,
+            ),
+            "0.00 USDC"
+        );
+    }
+
+    #[test]
+    fn trade_order_value_overflow_falls_back_to_zero() {
+        let ticker = sample_ticker();
+        let book = sample_order_book();
+        assert_eq!(
+            trade_order_value_text(
+                TradeOrderType::Limit,
+                TradeSide::Buy,
+                "9999999999999999999999999999",
+                "100",
+                Some(&book),
+                Some(&ticker),
+            ),
+            "0.00 USDC"
+        );
+        assert_eq!(
+            trade_order_value_text(
+                TradeOrderType::Limit,
+                TradeSide::Buy,
+                "44300",
+                "9999999999999999999999999999",
+                Some(&book),
+                Some(&ticker),
+            ),
+            "0.00 USDC"
+        );
+    }
+
+    #[test]
+    fn trade_order_type_labels_keep_only_limit_and_market() {
+        assert_eq!(TradeOrderType::Limit.label(), "现价单");
+        assert_eq!(TradeOrderType::Market.label(), "市场价");
     }
 
     #[test]
