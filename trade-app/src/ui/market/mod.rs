@@ -192,6 +192,7 @@ struct ChartLayoutProbe {
     data_rows: [Vec<Bounds<Pixels>>; 2],
     alert_bounds: Option<Bounds<Pixels>>,
     alert_close_bounds: Option<Bounds<Pixels>>,
+    root_children: Vec<Bounds<Pixels>>,
 }
 
 /// 行情报价管理视图。
@@ -579,6 +580,7 @@ impl MarketPanel {
                 .ghost()
                 .xsmall()
                 .label("✕")
+                .accessibility_label("关闭错误通知")
                 .on_click(
                     cx.listener(move |panel, _: &ClickEvent, _: &mut Window, cx| {
                         panel.dismissed_alert = Some(close_message.clone());
@@ -1799,6 +1801,13 @@ impl Render for MarketPanel {
                     .child(status),
             );
         }
+        #[cfg(test)]
+        let root = {
+            let probe = self.chart_layout_probe.clone();
+            root.on_children_prepainted(move |bounds, _, _| {
+                probe.borrow_mut().root_children = bounds.to_vec();
+            })
+        };
         root
     }
 }
@@ -2239,13 +2248,118 @@ mod tests {
             }
         }
 
+        // 真实最小窗口（960x760）完整 Spot 页面注入交易所错误：通知条可见，
+        // 页面不产生纵向溢出，图表主体不落入“窗口高度不足”占位。
+        let long_error =
+            "行情源暂时不可用，请稍后重试（EXCHANGE_UNAVAILABLE）：这是一条用于验证截断的较长错误文案"
+                .to_owned();
+        app.update(cx, |app, cx| {
+            app.market.update(cx, |panel, cx| {
+                panel.ticker = None;
+                panel.ticker_error = Some(long_error.clone());
+                panel.klines[0].error = Some(long_error.clone());
+                panel.order_book = None;
+                panel.order_book_error = Some(long_error.clone());
+                panel.dismissed_alert = None;
+                panel.hovered_kline = None;
+                let mut probe = panel.chart_layout_probe.borrow_mut();
+                probe.alert_bounds = None;
+                probe.alert_close_bounds = None;
+                probe.root_children.clear();
+                drop(probe);
+                cx.notify();
+            });
+            cx.notify();
+        });
+        for _ in 0..3 {
+            app.update(cx, |_, cx| cx.notify());
+            draw_window_frame(window, cx)?;
+        }
+        let (alert_bounds, close_bounds, body_bounds, app_body_height, root_children) = market
+            .read_with(cx, |panel, _| {
+                let probe = panel.chart_layout_probe.borrow();
+                (
+                    probe.alert_bounds,
+                    probe.alert_close_bounds,
+                    probe.body_bounds,
+                    panel.chart_body_height.get(),
+                    probe.root_children.clone(),
+                )
+            });
+        let alert_bounds =
+            alert_bounds.ok_or("trade app did not paint exchange alert banner at 960x760")?;
+        let close_bounds =
+            close_bounds.ok_or("trade app did not paint alert close button at 960x760")?;
+        let alert_left = alert_bounds.origin.x.as_f32();
+        let alert_top = alert_bounds.origin.y.as_f32();
+        let alert_right = alert_left + alert_bounds.size.width.as_f32();
+        let alert_bottom = alert_top + alert_bounds.size.height.as_f32();
+        if alert_bounds.size.width.as_f32() <= 0.0
+            || alert_bounds.size.height.as_f32() <= 0.0
+            || alert_left < 15.5
+            || alert_right > 944.5
+            || alert_top < 0.0
+            || alert_bottom > 760.5
+        {
+            return Err(format!(
+                "trade app alert banner {alert_left:.1}..={alert_right:.1} x {alert_top:.1}..={alert_bottom:.1} escaped 960x760 panel bounds"
+            ));
+        }
+        let close_left = close_bounds.origin.x.as_f32();
+        let close_top = close_bounds.origin.y.as_f32();
+        let close_right = close_left + close_bounds.size.width.as_f32();
+        let close_bottom = close_top + close_bounds.size.height.as_f32();
+        if close_bounds.size.width.as_f32() <= 0.0
+            || close_bounds.size.height.as_f32() <= 0.0
+            || close_left < alert_left - 0.5
+            || close_right > alert_right + 0.5
+            || close_top < alert_top - 0.5
+            || close_bottom > alert_bottom + 0.5
+        {
+            return Err(format!(
+                "trade app alert close button {close_left:.1}..={close_right:.1} x {close_top:.1}..={close_bottom:.1} escaped banner {alert_left:.1}..={alert_right:.1} x {alert_top:.1}..={alert_bottom:.1}"
+            ));
+        }
+        let app_body_height = app_body_height
+            .ok_or("trade app did not measure chart body height at 960x760 with alert banner")?;
+        if chart_layout(app_body_height).is_none() {
+            return Err(format!(
+                "exchange alert at 960x760 pushed chart body to {app_body_height:.1}px and triggered insufficient-height placeholder"
+            ));
+        }
+        let body_bounds =
+            body_bounds.ok_or("trade app did not expose chart body bounds at 960x760")?;
+        let body_top = body_bounds.origin.y.as_f32();
+        let body_bottom = body_top + body_bounds.size.height.as_f32();
+        if body_bounds.size.height.as_f32() <= 0.0 || body_top < 0.0 || body_bottom > 760.5 {
+            return Err(format!(
+                "trade app chart body {body_top:.1}..={body_bottom:.1} overflowed 960x760 with alert banner"
+            ));
+        }
+        if root_children.is_empty() {
+            return Err("trade app did not expose market panel child bounds at 960x760".to_owned());
+        }
+        for (index, bounds) in root_children.iter().enumerate() {
+            let left = bounds.origin.x.as_f32();
+            let top = bounds.origin.y.as_f32();
+            let right = left + bounds.size.width.as_f32();
+            let bottom = top + bounds.size.height.as_f32();
+            if left < -0.5 || top < -0.5 || right > 960.5 || bottom > 760.5 {
+                return Err(format!(
+                    "trade app market child {index} bounds {left:.1}..={right:.1} x {top:.1}..={bottom:.1} overflowed 960x760 with alert banner"
+                ));
+            }
+        }
+
         window
             .update(cx, |_, window, _| window.remove_window())
             .map_err(|error| error.to_string())?;
         eprintln!(
-            "headless 960px TradeApp check: chart_header_width={:.1}px period_buttons={} hourly_rows=4+2",
+            "headless 960px TradeApp check: chart_header_width={:.1}px period_buttons={} hourly_rows=4+2 alert_body={:.1}px panel_children={}",
             header.size.width.as_f32(),
-            period_tabs.len()
+            period_tabs.len(),
+            app_body_height,
+            root_children.len()
         );
         Ok(())
     }
