@@ -810,14 +810,26 @@ impl MarketPanel {
     }
 
     /// 切换当前市场交易对并重新开始行情刷新。
-    pub fn select_market_symbol(&mut self, option: MarketSymbolOption, cx: &mut Context<Self>) {
+    pub fn select_market_symbol(
+        &mut self,
+        option: MarketSymbolOption,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.market_symbol == option.symbol && self.display_symbol == option.display {
             return;
         }
         self.market_symbol = option.symbol;
         self.display_symbol = option.display;
+        // 切换交易对属于上下文切换：清除手动编辑标记并重置默认价追踪，
+        // 避免旧交易对手动输入泄漏到新交易对。
+        self.trade_price_manual = false;
+        self.trade_price_last_default = None;
         let gateway = self.exchange_gateway.clone();
         self.set_exchange_gateway(gateway, cx);
+        if self.trade_order_type == TradeOrderType::Limit {
+            self.sync_trade_price_to_default(window, cx);
+        }
         self.refresh_trading_lists(cx);
     }
 
@@ -1228,8 +1240,8 @@ impl MarketPanel {
                     button.ghost()
                 };
                 symbol_tabs = symbol_tabs.child(button.on_click(cx.listener(
-                    move |panel, _: &ClickEvent, _: &mut Window, cx| {
-                        panel.select_market_symbol(option, cx);
+                    move |panel, _: &ClickEvent, window: &mut Window, cx| {
+                        panel.select_market_symbol(option, window, cx);
                     },
                 )));
             }
@@ -1959,7 +1971,7 @@ impl MarketPanel {
 
     /// 行情/订单簿更新后同步默认价：仅在现价单且未手动编辑时跟随最新默认价。
     ///
-    /// 手动编辑（含清空输入）后保留用户输入，直到通过方向/订单类型切换显式重置。
+    /// 手动编辑（含清空输入）后保留用户输入，直到通过方向/订单类型切换或切换交易对显式重置。
     fn sync_trade_price_from_market(&mut self, cx: &mut Context<Self>) {
         if self.trade_order_type != TradeOrderType::Limit {
             return;
@@ -1970,9 +1982,6 @@ impl MarketPanel {
             self.ticker.as_ref(),
         )
         .map(|price| price.to_string());
-        if desired == self.trade_price_last_default {
-            return;
-        }
         if self.trade_price_manual {
             self.trade_price_last_default = desired;
             return;
@@ -5331,6 +5340,58 @@ mod tests {
         draw_frame(wide_window, &wide_market, cx)?;
         if wide_market.read_with(cx, |panel, _| panel.trade_percent) != 100 {
             return Err("clicking 100% shortcut did not update local trade percent".to_owned());
+        }
+
+        // 手动编辑价格后切换交易对：清除手动状态并重置为新交易对默认价/空值。
+        replace_trade_price_text(wide_window, &wide_market, "12345.00", cx)?;
+        draw_frame(wide_window, &wide_market, cx)?;
+        let (edited_symbol_price, edited_symbol_manual) = read_price(&wide_market, cx);
+        if edited_symbol_price != "12345.00" || !edited_symbol_manual {
+            return Err(format!(
+                "manual price before symbol switch was not recorded: price={edited_symbol_price:?} manual={edited_symbol_manual}"
+            ));
+        }
+        let symbol_tabs = wide_market.read_with(cx, |panel, _| {
+            panel.chart_layout_probe.borrow().symbol_tabs.clone()
+        });
+        let next_symbol = symbol_tabs
+            .get(1)
+            .copied()
+            .ok_or("wide trade panel did not expose second symbol tab")?;
+        click_at(wide_window, center_of(next_symbol), cx)?;
+        draw_frame(wide_window, &wide_market, cx)?;
+        let (switched_symbol, switched_display, switched_price, switched_manual) = wide_market
+            .read_with(cx, |panel, cx| {
+                (
+                    panel.market_symbol,
+                    panel.display_symbol,
+                    panel.trade_price.read(cx).value().to_string(),
+                    panel.trade_price_manual,
+                )
+            });
+        if switched_symbol != "BNB-USDT"
+            || switched_display != "BNB/USDT"
+            || !switched_price.is_empty()
+            || switched_manual
+        {
+            return Err(format!(
+                "switching market after manual edit did not reset price: symbol={switched_symbol} display={switched_display} price={switched_price:?} manual={switched_manual}"
+            ));
+        }
+        wide_market.update(cx, |panel, cx| {
+            let mut book = sample_order_book();
+            book.bids[0].price = "310.50".parse().expect("valid bid");
+            book.asks[0].price = "310.60".parse().expect("valid ask");
+            panel.order_book = Some(book);
+            panel.sync_trade_price_from_market(cx);
+            cx.notify();
+        });
+        draw_frame(wide_window, &wide_market, cx)?;
+        let (switched_market_price, switched_market_manual) = read_price(&wide_market, cx);
+        if switched_market_price != "310.60" || switched_market_manual {
+            return Err(format!(
+                "new market default did not apply after symbol switch: price={switched_market_price:?} manual={switched_market_manual}"
+            ));
         }
 
         wide_window
