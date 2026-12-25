@@ -287,6 +287,21 @@ if (args[0] === 'issue' && args[1] === 'create') {
         gh_calls.contains("pr create --base dev --head feat/test"),
         "gh calls: {gh_calls}"
     );
+    let pr_line = gh_calls
+        .lines()
+        .find(|line| line.contains("pr create --base dev --head feat/test"))
+        .expect("recorded pr create command");
+    let body_file = pr_line
+        .split_whitespace()
+        .skip_while(|arg| *arg != "--body-file")
+        .nth(1)
+        .expect("pr create should pass --body-file");
+    let pr_body = fs::read_to_string(body_file).expect("read created pr body");
+    assert!(pr_body.contains("# release"), "pr body: {pr_body}");
+    assert!(
+        pr_body.trim_end().ends_with("Closes #7"),
+        "pr body missing closing keyword: {pr_body}"
+    );
 
     let _ = fs::remove_dir_all(&temp_root);
 }

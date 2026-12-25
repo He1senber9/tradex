@@ -1,6 +1,6 @@
 //! GitHub CLI (`gh`) 集成：同步 Issue、评论进度与生成 PR。
 
-use std::{path::Path, process::Command};
+use std::{fs, path::Path, process::Command};
 
 use anyhow::{Context, Result, bail};
 
@@ -363,7 +363,17 @@ pub fn sync_github(store: &TaskStore, config: &ConfigBundle, create_pr: bool) ->
         } else {
             store.task_dir.join("brief.md")
         };
-        let body_arg = body_file.to_string_lossy().into_owned();
+        let base_body = if body_file.is_file() {
+            fs::read_to_string(&body_file)
+                .with_context(|| format!("读取 PR 正文文件失败: {}", body_file.display()))?
+        } else {
+            String::new()
+        };
+        let pr_body_file = store.task_dir.join("pr-body.md");
+        let pr_body = append_closing_keyword(&base_body, issue_number.as_str());
+        fs::write(&pr_body_file, pr_body)
+            .with_context(|| format!("写入 PR 正文文件失败: {}", pr_body_file.display()))?;
+        let body_arg = pr_body_file.to_string_lossy().into_owned();
         let title = format!("{} ({})", state.title, state.task_id);
         let output = client.run(
             &worktree,
@@ -397,6 +407,218 @@ pub fn sync_github(store: &TaskStore, config: &ConfigBundle, create_pr: bool) ->
     state.updated_at = now_string();
     store.save(&state)?;
     Ok(state)
+}
+
+/// GitHub 支持的 Issue 关闭关键字，大小写不敏感。
+const CLOSING_KEYWORDS: [&str; 9] = [
+    "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
+];
+
+/// 在 PR 正文末尾追加 GitHub 关闭 Issue 关键字，避免同一关键字重复出现。
+fn append_closing_keyword(body: &str, issue_number: &str) -> String {
+    let keyword = format!("Closes #{issue_number}");
+    let trimmed = body.trim_end();
+    if contains_closing_keyword(body, issue_number) {
+        return format!("{trimmed}\n");
+    }
+    if trimmed.is_empty() {
+        format!("{keyword}\n")
+    } else {
+        format!("{trimmed}\n\n{keyword}\n")
+    }
+}
+
+/// 判断正文中是否存在会关闭指定 Issue 的有效 GitHub 关闭关键字。
+///
+/// 忽略 fenced code block、缩进代码块与行内代码中的示例文本，并兼容
+/// close/fix/resolve 的全部关键字变体、可选冒号及逐项带关键字的多个 Issue 写法。
+fn contains_closing_keyword(body: &str, issue_number: &str) -> bool {
+    let mut fence: Option<(u8, usize)> = None;
+    for line in body.lines() {
+        if let Some((marker, len)) = fence {
+            if is_closing_fence(line, marker, len) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = opening_fence(line) {
+            fence = Some(open);
+            continue;
+        }
+        if is_indented_code_line(line) {
+            continue;
+        }
+        let visible = strip_inline_code(line);
+        if line_closes_issue(&visible, issue_number) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Markdown 缩进代码块的行（顶层至少 4 列缩进，含 Tab）。
+fn is_indented_code_line(line: &str) -> bool {
+    let mut column = 0;
+    for byte in line.bytes() {
+        match byte {
+            b' ' => column += 1,
+            b'\t' => column += 4 - (column % 4),
+            _ => break,
+        }
+        if column >= 4 {
+            return true;
+        }
+    }
+    false
+}
+
+fn opening_fence(line: &str) -> Option<(u8, usize)> {
+    let bytes = line.as_bytes();
+    let indent = bytes.iter().take_while(|byte| **byte == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let rest_bytes = rest.as_bytes();
+    let marker = *rest_bytes.first()?;
+    if marker != b'`' && marker != b'~' {
+        return None;
+    }
+    let len = rest_bytes
+        .iter()
+        .take_while(|byte| **byte == marker)
+        .count();
+    if len < 3 {
+        return None;
+    }
+    if marker == b'`' && rest[len..].contains('`') {
+        return None;
+    }
+    Some((marker, len))
+}
+
+fn is_closing_fence(line: &str, marker: u8, len: usize) -> bool {
+    let bytes = line.as_bytes();
+    let indent = bytes.iter().take_while(|byte| **byte == b' ').count();
+    if indent > 3 {
+        return false;
+    }
+    let rest = &bytes[indent..];
+    let count = rest.iter().take_while(|byte| **byte == marker).count();
+    count >= len
+        && rest[count..]
+            .iter()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\r'))
+}
+
+fn strip_inline_code(line: &str) -> String {
+    let mut visible = String::with_capacity(line.len());
+    let mut cursor = 0;
+    while let Some(rel) = line[cursor..].find('`') {
+        let start = cursor + rel;
+        let run = line.as_bytes()[start..]
+            .iter()
+            .take_while(|byte| **byte == b'`')
+            .count();
+        let search_start = start + run;
+        let mut probe = search_start;
+        let mut close = None;
+        while let Some(rel) = line[probe..].find('`') {
+            let pos = probe + rel;
+            let close_run = line.as_bytes()[pos..]
+                .iter()
+                .take_while(|byte| **byte == b'`')
+                .count();
+            if close_run == run {
+                close = Some(pos + close_run);
+                break;
+            }
+            probe = pos + close_run;
+        }
+        if let Some(end) = close {
+            visible.push_str(&line[cursor..start]);
+            visible.push(' ');
+            cursor = end;
+        } else {
+            visible.push_str(&line[cursor..search_start]);
+            cursor = search_start;
+        }
+    }
+    visible.push_str(&line[cursor..]);
+    visible
+}
+
+fn line_closes_issue(line: &str, issue_number: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let target = issue_number.parse::<u64>().ok();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if bytes[pos].is_ascii_alphabetic()
+            && (pos == 0 || !is_word_byte(bytes[pos - 1]))
+            && let Some(keyword_len) = matching_keyword_at(bytes, pos)
+        {
+            if references_issue(&lower, pos + keyword_len, target) {
+                return true;
+            }
+            pos += keyword_len;
+            continue;
+        }
+        pos += 1;
+    }
+    false
+}
+
+fn references_issue(line: &str, start: usize, target: Option<u64>) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    let bytes = line.as_bytes();
+    let mut pos = skip_ascii_whitespace(bytes, start);
+    if bytes.get(pos) == Some(&b':') {
+        pos = skip_ascii_whitespace(bytes, pos + 1);
+    }
+    if bytes.get(pos) != Some(&b'#') {
+        return false;
+    }
+    let digits_start = pos + 1;
+    let mut digits_end = digits_start;
+    while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+        digits_end += 1;
+    }
+    if digits_end == digits_start {
+        return false;
+    }
+    line[digits_start..digits_end]
+        .parse::<u64>()
+        .is_ok_and(|number| number == target)
+}
+
+fn matching_keyword_at(bytes: &[u8], pos: usize) -> Option<usize> {
+    if pos > 0 && is_word_byte(bytes[pos - 1]) {
+        return None;
+    }
+    for keyword in CLOSING_KEYWORDS {
+        let keyword_bytes = keyword.as_bytes();
+        if bytes.get(pos..pos + keyword_bytes.len()) == Some(keyword_bytes) {
+            let end = pos + keyword_bytes.len();
+            if bytes.get(end).is_none_or(|byte| !is_word_byte(*byte)) {
+                return Some(keyword_bytes.len());
+            }
+        }
+    }
+    None
+}
+
+fn skip_ascii_whitespace(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r') {
+        pos += 1;
+    }
+    pos
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
 fn build_progress_comment(state: &TaskState) -> String {
@@ -440,7 +662,7 @@ fn parse_url_number(url: &str) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_url, parse_url_number};
+    use super::{append_closing_keyword, extract_url, parse_url_number};
 
     #[test]
     fn parses_github_urls_and_numbers() {
@@ -448,5 +670,95 @@ mod tests {
         let url = extract_url(output).expect("url");
         assert_eq!(url, "https://github.com/example/repo/pull/42");
         assert_eq!(parse_url_number(&url).expect("number"), 42);
+    }
+
+    #[test]
+    fn appends_closing_keyword_without_duplicating() {
+        assert_eq!(
+            append_closing_keyword("# 发布说明\n\n- 变更\n", "23"),
+            "# 发布说明\n\n- 变更\n\nCloses #23\n"
+        );
+        assert_eq!(append_closing_keyword("", "7"), "Closes #7\n");
+        assert_eq!(
+            append_closing_keyword("正文\n\n  closes #23  \n", "23"),
+            "正文\n\n  closes #23\n"
+        );
+        assert_eq!(
+            append_closing_keyword("Closes #24\n\n### 摘要", "23"),
+            "Closes #24\n\n### 摘要\n\nCloses #23\n"
+        );
+    }
+
+    #[test]
+    fn recognizes_equivalent_closing_keywords_and_issue_lists() {
+        for body in [
+            "Fixes #23",
+            "Resolves #23",
+            "Closed #23",
+            "fix: #23",
+            "Closes #23, #24",
+            "Closes #23 and #24",
+            "Closes #23, fixes #24",
+            "Closes #24, resolves #23",
+            "Closes #24, fixes #23",
+            "Closes #24 and fixes #23",
+        ] {
+            assert_eq!(
+                append_closing_keyword(body, "23"),
+                format!("{body}\n"),
+                "应识别已有等价关闭写法: {body}"
+            );
+        }
+        for body in ["Closes #24, #23", "Closes #24 and #23", "Fixes #24 #23"] {
+            assert_eq!(
+                append_closing_keyword(body, "23"),
+                format!("{body}\n\nCloses #23\n"),
+                "共享关键字不应用于后续裸引用: {body}"
+            );
+        }
+        assert_eq!(
+            append_closing_keyword("Fixes #230", "23"),
+            "Fixes #230\n\nCloses #23\n"
+        );
+        assert_eq!(
+            append_closing_keyword("Closes #24 and #25", "23"),
+            "Closes #24 and #25\n\nCloses #23\n"
+        );
+    }
+
+    #[test]
+    fn ignores_closing_keywords_inside_code_blocks() {
+        assert_eq!(
+            append_closing_keyword("```markdown\nCloses #23\n```\n", "23"),
+            "```markdown\nCloses #23\n```\n\nCloses #23\n"
+        );
+        assert_eq!(
+            append_closing_keyword("~~~\nFixes #23, #24\n~~~", "23"),
+            "~~~\nFixes #23, #24\n~~~\n\nCloses #23\n"
+        );
+        assert_eq!(
+            append_closing_keyword("示例 `Closes #23` 用法", "23"),
+            "示例 `Closes #23` 用法\n\nCloses #23\n"
+        );
+        assert_eq!(
+            append_closing_keyword("```markdown\nCloses #23\n```\n\nFixes #23\n", "23"),
+            "```markdown\nCloses #23\n```\n\nFixes #23\n"
+        );
+        assert_eq!(
+            append_closing_keyword("    Closes #23\n", "23"),
+            "    Closes #23\n\nCloses #23\n"
+        );
+        assert_eq!(
+            append_closing_keyword("\tCloses #23\n", "23"),
+            "\tCloses #23\n\nCloses #23\n"
+        );
+        assert_eq!(
+            append_closing_keyword("示例：\n\n    Resolves #23\n\n正文\n", "23"),
+            "示例：\n\n    Resolves #23\n\n正文\n\nCloses #23\n"
+        );
+        assert_eq!(
+            append_closing_keyword("    Closes #23\n\nFixes #23\n", "23"),
+            "    Closes #23\n\nFixes #23\n"
+        );
     }
 }
