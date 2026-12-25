@@ -1,7 +1,7 @@
 name: Auto Close Issues
 
 on:
-  pull_request:
+  pull_request_target:
     types: [closed]
 
 permissions:
@@ -24,7 +24,11 @@ jobs:
           tmp="$(mktemp)"
           trap 'rm -f "$tmp"' EXIT
           gh pr view "$PR_NUMBER" --repo "$REPO" --json closingIssuesReferences \
-            --jq '.closingIssuesReferences[].number' >> "$tmp"
+            | jq -r --arg repo "$REPO" '
+                .closingIssuesReferences[]
+                | select(((.repository.owner.login // "") + "/" + (.repository.name // "")) == $repo)
+                | .number
+              ' >> "$tmp"
           gh api --paginate --slurp "repos/${REPO}/issues?state=open&per_page=100" \
             | jq -r --arg repo "$REPO" --arg pr "$PR_NUMBER" '
                 def escape_regex:

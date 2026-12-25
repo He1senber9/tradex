@@ -2188,10 +2188,14 @@ fn pr_merge_workflow_auto_closes_linked_and_referenced_issues() {
         serde_norway::from_str(&workflow).expect("workflow yaml should be valid");
 
     assert_eq!(yaml["name"], "Auto Close Issues");
-    let closed_types = yaml["on"]["pull_request"]["types"]
+    let closed_types = yaml["on"]["pull_request_target"]["types"]
         .as_array()
-        .expect("pull_request types");
+        .expect("pull_request_target types");
     assert!(closed_types.iter().any(|value| value == "closed"));
+    assert!(
+        yaml["on"].get("pull_request").is_none(),
+        "workflow must use pull_request_target so fork PRs receive a write token"
+    );
     assert_eq!(yaml["permissions"]["issues"], "write");
     assert_eq!(yaml["permissions"]["pull-requests"], "read");
 
@@ -2235,6 +2239,7 @@ fn pr_merge_workflow_auto_closes_linked_and_referenced_issues() {
     );
 }
 
+#[cfg(unix)]
 fn write_auto_close_fake_gh(path: &Path) {
     fs::write(
         path,
@@ -2301,7 +2306,7 @@ fn run_auto_close_script(
     script: &str,
     work_dir: &Path,
     bin_dir: &Path,
-    closing: &str,
+    closing_json: &str,
     pages: &serde_json::Value,
     closed: &str,
     fail_mode: &str,
@@ -2332,7 +2337,7 @@ fn run_auto_close_script(
         .env("PR_NUMBER", "44")
         .env("MERGE_COMMIT", "abc123")
         .env("FAKE_GH_ISSUES", &pages_path)
-        .env("FAKE_GH_CLOSING", closing)
+        .env("FAKE_GH_CLOSING", closing_json)
         .env("FAKE_GH_CLOSED", closed)
         .env("FAKE_GH_FAIL", fail_mode)
         .env("FAKE_GH_LOG", &log)
@@ -2374,8 +2379,39 @@ fn auto_close_script_matches_scoped_urls_ignores_code_and_dedupes() {
         ]
     ]);
 
-    let output =
-        run_auto_close_script(&run_script, &temp_root, &bin_dir, "1\n3\n", &pages, "3", "");
+    let closing = serde_json::json!({
+        "closingIssuesReferences": [
+            {
+                "number": 1,
+                "repository": {"name": "trade.x", "owner": {"login": "example"}},
+                "url": "https://github.com/example/trade.x/issues/1"
+            },
+            {
+                "number": 3,
+                "repository": {"name": "trade.x", "owner": {"login": "example"}},
+                "url": "https://github.com/example/trade.x/issues/3"
+            },
+            {
+                "number": 2,
+                "repository": {"name": "other", "owner": {"login": "example"}},
+                "url": "https://github.com/example/other/issues/2"
+            },
+            {
+                "number": 99,
+                "repository": {"name": "trade.x", "owner": {"login": "other"}},
+                "url": "https://github.com/other/trade.x/issues/99"
+            }
+        ]
+    });
+    let output = run_auto_close_script(
+        &run_script,
+        &temp_root,
+        &bin_dir,
+        &closing.to_string(),
+        &pages,
+        "3",
+        "",
+    );
     assert!(
         output.status.success(),
         "script failed: stdout={} stderr={}",
@@ -2447,7 +2483,7 @@ fn auto_close_script_succeeds_without_matches() {
         &run_script,
         &temp_root,
         &bin_dir,
-        "",
+        r#"{"closingIssuesReferences":[]}"#,
         &serde_json::json!([[]]),
         "",
         "",
@@ -2481,7 +2517,7 @@ fn auto_close_script_fails_when_github_commands_fail() {
             &run_script,
             &temp_root,
             &bin_dir,
-            "1\n",
+            r#"{"closingIssuesReferences":[{"number":1,"repository":{"name":"trade.x","owner":{"login":"example"}}}]}"#,
             &serde_json::json!([]),
             "",
             fail_mode,
