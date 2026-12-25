@@ -59,7 +59,7 @@ impl Default for BranchPolicyConfig {
     fn default() -> Self {
         Self {
             integration: "dev".to_owned(),
-            production: "master".to_owned(),
+            production: "main".to_owned(),
             release_prefix: "release/".to_owned(),
             hotfix_prefix: "hotfix/".to_owned(),
             backmerge_prefix: "backmerge/".to_owned(),
@@ -696,7 +696,7 @@ mod tests {
         config.validate().expect("validate config");
         assert_eq!(config.team.default_branch, "dev");
         assert_eq!(config.team.branch_policy.integration, "dev");
-        assert_eq!(config.team.branch_policy.production, "master");
+        assert_eq!(config.team.branch_policy.production, "main");
         assert_eq!(config.team.branch_policy.release_prefix, "release/");
         assert_eq!(config.team.branch_policy.hotfix_prefix, "hotfix/");
         assert_eq!(config.team.branch_policy.backmerge_prefix, "backmerge/");
@@ -729,7 +729,7 @@ mod tests {
         assert!(error.to_string().contains("默认分支必须为集成分支"));
 
         let mut config = valid_config();
-        config.team.branch_policy.integration = "master".to_owned();
+        config.team.branch_policy.integration = "main".to_owned();
         let error = config.validate().expect_err("integration == production");
         assert!(error.to_string().contains("不能相同"));
 

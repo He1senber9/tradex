@@ -2,7 +2,7 @@
 
 - 任务 ID：`{{TASK_ID}}`
 - 分支：`{{BRANCH}}`
-- 分支类型与 PR 目标（普通任务 `dev` / 发布 `master` / 回合并 `dev`）：
+- 分支类型与 PR 目标（普通任务 `dev` / 发布 `main` / 回合并 `dev`）：
 - 适用检查单：`docs/release-checklist.md` 或 `docs/hotfix-checklist.md` 或普通任务 PR 检查
 
 ## 变更摘要
@@ -29,9 +29,9 @@
 
 - 分支来源与命名：
 - CI 与评审结论/证据：
-- 合入 `master` 与人工发布评审：
+- 合入 `main` 与人工发布评审：
 - 回合并 `dev` 计划与冲突处理：
-- 分支清理与旧 `main` 处置（如涉及）：
+- 分支清理与长期分支（`main`/`dev`）保护核对：
 
 ## PR 描述
 

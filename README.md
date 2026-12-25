@@ -51,10 +51,10 @@ cargo run
 - 架构优化步骤与后续候选项见 [`docs/architecture-refactor-plan.md`](docs/architecture-refactor-plan.md)。
 - Agents Team 研发流程、`teamctl` 控制平面与工具适配说明见
   [`agent-team/README.md`](agent-team/README.md) 与 [`AGENTS.md`](AGENTS.md)。
-- Git 分支模型以 [`docs/branching.md`](docs/branching.md) 为准：`master` 为生产分支，
+- Git 分支模型以 [`docs/branching.md`](docs/branching.md) 为准：`main` 为生产分支，
   `dev` 为默认集成分支；普通任务从 `dev` 创建并合入 `dev`，`release/x.y.z` 从 `dev`
-  切出并经 PR 合入 `master`，`hotfix/x.y.z` 从 `master` 切出并经 PR 合入 `master`，
-  发布/热修后将 `master` 回合并 `dev`。发布、热修、远端迁移与保护清单见
+  切出并经 PR 合入 `main`，`hotfix/x.y.z` 从 `main` 切出并经 PR 合入 `main`，
+  发布/热修后将 `main` 回合并 `dev`。发布、热修、远端迁移与保护清单见
   [`docs/release-checklist.md`](docs/release-checklist.md)、
   [`docs/hotfix-checklist.md`](docs/hotfix-checklist.md) 与
   [`docs/branch-migration-checklist.md`](docs/branch-migration-checklist.md)。

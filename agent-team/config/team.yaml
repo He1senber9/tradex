@@ -2,7 +2,7 @@ version: 1
 default_branch: dev
 branch_policy:
   integration: dev
-  production: master
+  production: main
   release_prefix: release/
   hotfix_prefix: hotfix/
   backmerge_prefix: backmerge/

@@ -79,11 +79,11 @@ teamctl agents assign 456 --agent Mira
 
 分支规则以 `docs/branching.md` 为单一事实来源：
 
-- `master`：唯一生产分支；`dev`：长期集成分支与 GitHub 默认分支。
-- 普通任务分支（`feat/`、`fix/`、`refactor/`、`docs/`、`chore/` 等已配置前缀）默认从 `dev` 创建并创建目标为 `dev` 的 PR；新任务显式 `--base main` 会被拒绝，`main` 仅保留历史任务只读兼容。
-- 发布/热修使用 `teamctl task new --type release|hotfix --branch release/x.y.z|hotfix/x.y.z` 创建受校验的任务分支与 worktree（`release` 基线为 `dev`，`hotfix` 基线为 `master`）；`release/x.y.z` 从 `dev` 切出，`hotfix/x.y.z` 从 `master` 切出，版本号必须为三段非负整数，PR 目标为 `master`。
-- 发布/热修合入 `master` 后，通过独立 PR 将 `master` 回合并到 `dev`，再清理阶段性分支；冲突可在回合并 PR 或 `backmerge/*` 辅助分支解决，该流向不自动合并。
-- `dev` 不得作为任意 PR 源分支，`main` 为迁移前旧分支禁止作为任意 PR 源分支；`master` 仅可作为 `master -> dev` 回合并 PR 的源分支（需人工检查、不自动合并），不得作为其他目标的 PR 源分支；非法版本命名、未知前缀或错误目标会被 `teamctl` 拒绝且不推送；目标分支须在远端存在（仅本地同名分支会被拒绝）。
+- `main`：唯一生产分支；`dev`：长期集成分支与 GitHub 默认分支。
+- 普通任务分支（`feat/`、`fix/`、`refactor/`、`docs/`、`chore/` 等已配置前缀）默认从 `dev` 创建并创建目标为 `dev` 的 PR；新任务显式 `--base main`（生产分支）会被拒绝，历史任务 `baseBranch: main` 仅保留只读兼容。
+- 发布/热修使用 `teamctl task new --type release|hotfix --branch release/x.y.z|hotfix/x.y.z` 创建受校验的任务分支与 worktree（`release` 基线为 `dev`，`hotfix` 基线为 `main`）；`release/x.y.z` 从 `dev` 切出，`hotfix/x.y.z` 从 `main` 切出，版本号必须为三段非负整数，PR 目标为 `main`。
+- 发布/热修合入 `main` 后，通过独立 PR 将 `main` 回合并到 `dev`，再清理阶段性分支；冲突可在回合并 PR 或 `backmerge/*` 辅助分支解决，该流向不自动合并。
+- `dev` 不得作为任意 PR 源分支；`main` 仅可作为 `main -> dev` 回合并 PR 的源分支（需人工检查、不自动合并），不得作为其他目标的 PR 源分支；非法版本命名、未知前缀或错误目标会被 `teamctl` 拒绝且不推送；目标分支须在远端存在（仅本地同名分支会被拒绝）。
 - 旧任务 `state.json` 中的 `baseBranch: main` 保持只读兼容，可继续读取和推进；新任务默认基线为 `dev`。
 
 `team.yaml` 相关配置示例：
@@ -92,7 +92,7 @@ teamctl agents assign 456 --agent Mira
 default_branch: dev
 branch_policy:
   integration: dev
-  production: master
+  production: main
   release_prefix: release/
   hotfix_prefix: hotfix/
   backmerge_prefix: backmerge/
@@ -156,8 +156,8 @@ teamctl pr auto --all --tool opencode --no-merge   # 只评审和修复，不合
 单次循环流程：
 
 1. 读取 PR 元数据并立即校验 `headRefName`/`baseRefName` 流向：`AutoMerge`（普通任务
-   分支 -> `dev`）、`ManualRelease`（`release/x.y.z`/`hotfix/x.y.z` -> `master`）与
-   `BackMerge`（`master -> dev`、`backmerge/* -> dev`）为合法；错误或非法流向始终
+   分支 -> `dev`）、`ManualRelease`（`release/x.y.z`/`hotfix/x.y.z` -> `main`）与
+   `BackMerge`（`main -> dev`、`backmerge/* -> dev`）为合法；错误或非法流向始终
    直接报错（包括 Draft、冲突或非 OPEN 的 PR），不执行后续操作。
 2. 跳过非 OPEN、Draft 或存在合并冲突的 PR。
 3. 对 `ManualRelease` 与 `BackMerge` 返回 `skipped` 并交由人工按检查单处理；仅
@@ -227,5 +227,5 @@ intake(product) -> planned(architect) -> approved(lead) -> implementing(implemen
 - 每个门禁记录命令、退出码、耗时、日志、Git HEAD 与工作区指纹；代码变化后旧门禁结果自动失效。
 - `teamctl validate` 校验分支策略一致性（默认分支为集成 `dev`、长期分支/前缀/三段版本规则）、状态引用、角色文件、模板文件、Schema JSON 和工具占位符。
 - `teamctl task new` 基线解析优先本地分支、其次 `origin/<base>`；创建任务分支时使用 `--no-track`，不回退设置指向长期分支的上游；新任务拒绝 `--base main`；缺失基线、非法发布/热修分支或 worktree/初始化失败不会留下任务目录/分支/worktree 半成品。
-- 集成测试在临时 Git 仓库中创建真实 worktree 并覆盖分支策略、默认基线、PR 目标/非法流向、自动合并保护、旧 `main` 基线兼容与重试上限。
-- 不直接推送 `master`/`dev` 等长期分支；`github sync` 只推送任务分支并按分支类型创建目标为 `dev` 或 `master` 的 PR。
+- 集成测试在临时 Git 仓库中创建真实 worktree 并覆盖分支策略、默认基线、PR 目标/非法流向、自动合并保护、历史 `baseBranch` 兼容与重试上限。
+- 不直接推送 `main`/`dev` 等长期分支；`github sync` 只推送任务分支并按分支类型创建目标为 `dev` 或 `main` 的 PR。

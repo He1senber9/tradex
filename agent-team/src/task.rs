@@ -105,11 +105,28 @@ pub fn create_task(
             .base
             .unwrap_or(&config.team.default_branch)
             .to_owned();
-        if base_branch == "main" {
-            bail!(
-                "`main` 为迁移前旧分支，不能作为新任务基线；请使用 `{}`",
-                config.team.default_branch
-            );
+        // 基线必须属于合法分支类别，且普通任务只能基于集成分支创建。
+        match branch::classify_branch(&base_branch, &config.team) {
+            Ok(branch::BranchKind::Integration) => {}
+            Ok(branch::BranchKind::Production) => {
+                bail!(
+                    "生产分支 `{}` 不能作为新任务基线；请使用 `{}`",
+                    base_branch,
+                    config.team.default_branch
+                );
+            }
+            Ok(_) => {
+                bail!(
+                    "普通任务只能基于集成分支 `{}` 创建，当前基线: `{}`",
+                    config.team.branch_policy.integration,
+                    base_branch
+                );
+            }
+            Err(classify_error) => {
+                // 未知名称若不存在，保留“基线分支不存在”的既有错误语义。
+                let _ = git::resolve_branch_start_point(repo_root, &base_branch)?;
+                return Err(classify_error);
+            }
         }
         (branch, base_branch)
     };

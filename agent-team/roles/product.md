@@ -22,7 +22,7 @@
    teamctl requirement check <task-id>
    ```
    校验不通过必须继续修订。
-7. **分支与发布约束**：在需求中明确分支来源、PR 目标、发布/热修检查单与失败场景（参考 `docs/branching.md`）；新任务默认基于 `dev` 并合入 `dev`，不得将 `main` 作为新任务基线或 PR 目标，兼容历史任务 `baseBranch: main` 时需注明。
+7. **分支与发布约束**：在需求中明确分支来源、PR 目标、发布/热修检查单与失败场景（参考 `docs/branching.md`）；普通任务默认基于 `dev` 并合入 `dev`，不得将 `main` 作为普通任务基线或 PR 目标；`release/x.y.z`/`hotfix/x.y.z` 的 PR 目标为 `main`；兼容历史任务 `baseBranch: main` 时需注明。
 8. **向用户确认**：将最终需求摘要、验收标准、非目标和剩余风险发给用户确认；用户确认前不得推进到 `planned`。
 
 ## 需求文档强制结构

@@ -5,7 +5,7 @@
 - 任务 ID：`{{TASK_ID}}`
 - 阶段：`{{PHASE}}`
 - 分支：`{{BRANCH}}`
-- 基线 / PR 目标（普通任务 `dev`；发布/热修 `master`；回合并 `dev`）：
+- 基线 / PR 目标（普通任务 `dev`；发布/热修 `main`；回合并 `dev`）：
 - 分支与检查单约束：`docs/branching.md`、发布/热修/迁移检查单
 
 ## 输入

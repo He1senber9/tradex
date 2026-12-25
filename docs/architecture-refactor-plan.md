@@ -94,13 +94,11 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 ## 第二阶段：`trade-core` 领域与契约分层
 
-> 历史说明：本计划编写时仓库默认主干为 `main`。当前分支模型已迁移为
-> `master`（生产）/ `dev`（默认集成），详见 `docs/branching.md`；以下 `main`
-> 仅描述迁移前基线，不用于新任务或 PR 目标。
+> 说明：当前分支模型为 `main`（生产）/ `dev`（默认集成），详见 `docs/branching.md`。
 
-第二阶段从 `refactor/architecture-phase2` 独立分支和 git worktree 开展，不直接向长期
-分支（迁移前为 `main`，现为 `dev`/`master`）提交；每个步骤完成后推送功能分支，合入
-`dev` 前通过评审或 PR 流程，发布/热修按 `docs/branching.md` 与对应检查单执行。
+第二阶段从 `dev` 切出的独立分支和 git worktree 开展，不直接向长期分支（`main`/`dev`）
+提交；每个步骤完成后推送功能分支，合入 `dev` 前通过评审或 PR 流程，发布/热修按
+`docs/branching.md` 与对应检查单执行。
 
 ### 步骤 5：拆分 `trade-domain` 与 `trade-contract`
 
