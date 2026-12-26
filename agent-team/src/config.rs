@@ -534,6 +534,7 @@ impl ConfigBundle {
             "brief.md",
             "design.md",
             "test-plan.md",
+            "product-review.md",
             "review.md",
             "release.md",
             "handoff.md",
@@ -702,6 +703,28 @@ mod tests {
         assert_eq!(config.team.branch_policy.backmerge_prefix, "backmerge/");
         assert_eq!(config.team.branch_policy.version_segments, 3);
         assert!(config.team.states.contains_key("qa"));
+        let qa = config.team.states.get("qa").expect("qa state");
+        assert_eq!(qa.next.as_deref(), Some("product_review"));
+        let product_review = config
+            .team
+            .states
+            .get("product_review")
+            .expect("product_review state");
+        assert_eq!(product_review.owner, "product-manager");
+        assert_eq!(product_review.required_artifacts, ["product-review.md"]);
+        assert_eq!(product_review.on_failure.as_deref(), Some("implementing"));
+        assert_eq!(product_review.max_attempts, Some(3));
+        assert_eq!(product_review.next.as_deref(), Some("review"));
+        let review = config.team.states.get("review").expect("review state");
+        assert_eq!(review.next.as_deref(), Some("ready_for_release"));
+        let product_manager = config
+            .agents
+            .by_id("product-manager")
+            .expect("product-manager agent");
+        assert_eq!(product_manager.name, "Iris");
+        assert_eq!(product_manager.role, "product-manager");
+        assert!(product_manager.areas.is_empty());
+        assert!(product_manager.github_login.is_none());
         assert!(config.tools.contains_key("opencode"));
         assert!(config.tools.contains_key("codex"));
         assert_eq!(
@@ -719,6 +742,18 @@ mod tests {
             Some("implementer-desktop")
         );
         assert!(repo_root.join(TEAM_DIR).join("roles/product.md").is_file());
+        assert!(
+            repo_root
+                .join(TEAM_DIR)
+                .join("roles/product-manager.md")
+                .is_file()
+        );
+        assert!(
+            repo_root
+                .join(TEAM_DIR)
+                .join("templates/product-review.md")
+                .is_file()
+        );
     }
 
     #[test]

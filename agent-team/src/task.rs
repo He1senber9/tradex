@@ -363,14 +363,15 @@ pub fn retry_task(
         format!("状态 {current} 不支持自动退回；请人工检查后通过 task advance 处理")
     })?;
     let max_attempts = state_config.max_attempts.unwrap_or(3);
-    let attempts = state.attempts.get(&current).copied().unwrap_or(0);
+    let attempt_key = attempt_key(&current);
+    let attempts = state.attempts.get(&attempt_key).copied().unwrap_or(0);
     if attempts >= max_attempts {
         bail!(
             "状态 {current} 已达到最大重试次数 {max_attempts}，需要人工介入（task advance 或人工修复）"
         );
     }
     let next_attempt = attempts + 1;
-    state.attempts.insert(current.clone(), next_attempt);
+    state.attempts.insert(attempt_key, next_attempt);
     let now = now_string();
     state.phase = target.clone();
     state.updated_at = now.clone();
@@ -456,9 +457,37 @@ pub fn slugify(title: &str) -> String {
     }
 }
 
+/// 将 snake_case 状态名转换为 lowerCamelCase 尝试计数键；
+/// 单段状态名（如 `qa`、`review`）保持原样以兼容既有状态文件。
+fn attempt_key(state: &str) -> String {
+    let mut key = String::with_capacity(state.len());
+    let mut uppercase_next = false;
+    for ch in state.chars() {
+        if ch == '_' {
+            uppercase_next = true;
+            continue;
+        }
+        if uppercase_next {
+            key.extend(ch.to_uppercase());
+            uppercase_next = false;
+        } else {
+            key.push(ch);
+        }
+    }
+    key
+}
+
 #[cfg(test)]
 mod tests {
-    use super::slugify;
+    use super::{attempt_key, slugify};
+
+    #[test]
+    fn attempt_keys_convert_snake_case_to_lower_camel_case() {
+        assert_eq!(attempt_key("qa"), "qa");
+        assert_eq!(attempt_key("review"), "review");
+        assert_eq!(attempt_key("product_review"), "productReview");
+        assert_eq!(attempt_key("ready_for_release"), "readyForRelease");
+    }
 
     #[test]
     fn slugifies_ascii_titles_and_falls_back_for_non_ascii() {

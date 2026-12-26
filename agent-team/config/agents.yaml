@@ -33,6 +33,10 @@ agents:
     role: qa
     github_login: He1senber9
 
+  - id: product-manager
+    name: Iris
+    role: product-manager
+
   - id: reviewer
     name: Critic
     role: reviewer

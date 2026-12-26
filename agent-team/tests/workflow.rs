@@ -217,6 +217,65 @@ if (args[0] === 'issue' && args[1] === 'create') {
     run_teamctl_ok(&worktree, &["gate", "run", "feature-test"]);
     run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
 
+    // QA 通过后进入 product_review；缺少 product-review.md 时禁止推进且阶段不变
+    let after_qa = serde_json::from_str::<serde_json::Value>(&run_teamctl_ok(
+        &worktree,
+        &["task", "status", "feature-test", "--json"],
+    ))
+    .expect("state");
+    assert_eq!(after_qa["phase"], "product_review");
+    let missing_product_review = run_teamctl(&worktree, &["task", "advance", "feature-test"]);
+    assert!(!missing_product_review.status.success());
+    let missing_review_state = serde_json::from_str::<serde_json::Value>(&run_teamctl_ok(
+        &worktree,
+        &["task", "status", "feature-test", "--json"],
+    ))
+    .expect("state");
+    assert_eq!(missing_review_state["phase"], "product_review");
+
+    // product_review 需修改退回 implementing，独立记录 attempts.productReview，最多 3 次
+    for attempt in 1..=3 {
+        run_teamctl_ok(
+            &worktree,
+            &[
+                "task",
+                "retry",
+                "feature-test",
+                "--reason",
+                &format!("product review {attempt}"),
+            ],
+        );
+        let state = serde_json::from_str::<serde_json::Value>(&run_teamctl_ok(
+            &worktree,
+            &["task", "status", "feature-test", "--json"],
+        ))
+        .expect("state");
+        assert_eq!(state["phase"], "implementing");
+        assert_eq!(state["attempts"]["productReview"], attempt);
+        // implementing -> qa -> product_review 以继续下一次退回
+        run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
+        run_teamctl_ok(&worktree, &["gate", "run", "feature-test"]);
+        run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
+    }
+    let limited_product_review = run_teamctl(&worktree, &["task", "retry", "feature-test"]);
+    assert!(!limited_product_review.status.success());
+    let stderr = String::from_utf8_lossy(&limited_product_review.stderr);
+    assert!(stderr.contains("最大重试次数"));
+
+    // 补全 product-review.md 并通过后进入 review
+    fs::write(
+        task_dir.join("product-review.md"),
+        "# product review\n\n结论：通过\n",
+    )
+    .expect("write product review");
+    run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
+    let review_state = serde_json::from_str::<serde_json::Value>(&run_teamctl_ok(
+        &worktree,
+        &["task", "status", "feature-test", "--json"],
+    ))
+    .expect("state");
+    assert_eq!(review_state["phase"], "review");
+
     // review 失败退回 implementing，并验证最多 3 次重试
     for attempt in 1..=3 {
         run_teamctl_ok(
@@ -236,9 +295,10 @@ if (args[0] === 'issue' && args[1] === 'create') {
         .expect("state");
         assert_eq!(state["phase"], "implementing");
         assert_eq!(state["attempts"]["review"], attempt);
-        // implementing -> qa -> review 以继续下一次退回
+        // implementing -> qa -> product_review -> review 以继续下一次退回
         run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
         run_teamctl_ok(&worktree, &["gate", "run", "feature-test"]);
+        run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
         run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
     }
     let limited = run_teamctl(&worktree, &["task", "retry", "feature-test"]);
@@ -2163,6 +2223,81 @@ fn historical_base_branch_task_remains_readable_advanceable_and_targets_dev() {
         gh_calls.contains("pr create --base dev --head feat/legacy"),
         "{gh_calls}"
     );
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn validate_rejects_missing_product_manager_role_or_product_review_template() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "teamctl-validate-product-review-{}",
+        Uuid::new_v4()
+    ));
+    let repo = temp_root.join("repo");
+    init_repo_with_dev(&repo);
+
+    let role = repo.join("agent-team/roles/product-manager.md");
+    let role_backup = fs::read_to_string(&role).expect("read product-manager role");
+    fs::remove_file(&role).expect("remove product-manager role");
+    let missing_role = run_teamctl(&repo, &["validate"]);
+    assert!(!missing_role.status.success());
+    let stderr = String::from_utf8_lossy(&missing_role.stderr);
+    assert!(stderr.contains("product-manager"), "{stderr}");
+    fs::write(&role, role_backup).expect("restore product-manager role");
+
+    let template = repo.join("agent-team/templates/product-review.md");
+    let template_backup = fs::read_to_string(&template).expect("read product-review template");
+    fs::remove_file(&template).expect("remove product-review template");
+    let missing_template = run_teamctl(&repo, &["validate"]);
+    assert!(!missing_template.status.success());
+    let stderr = String::from_utf8_lossy(&missing_template.stderr);
+    assert!(stderr.contains("product-review.md"), "{stderr}");
+    fs::write(&template, template_backup).expect("restore product-review template");
+
+    let restored = run_teamctl_ok(&repo, &["validate"]);
+    assert!(restored.contains("配置有效"), "{restored}");
+    let agents = run_teamctl_ok(&repo, &["agents", "list"]);
+    assert!(
+        agents.contains("product-manager (Iris) role=product-manager"),
+        "{agents}"
+    );
+
+    let _ = fs::remove_dir_all(&temp_root);
+}
+
+#[test]
+fn historical_review_task_advances_without_rewriting_base_branch() {
+    let temp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("teamctl-historical-review-{}", Uuid::new_v4()));
+    let repo = temp_root.join("repo");
+    init_repo_with_dev(&repo);
+    run_git(&repo, &["branch", "feat/legacy-review"]);
+    let worktree = temp_root.join("legacy-review-wt");
+    let worktree_arg = worktree.to_string_lossy().into_owned();
+    run_git(
+        &repo,
+        &["worktree", "add", &worktree_arg, "feat/legacy-review"],
+    );
+    let task_dir = write_task_state(
+        &worktree,
+        "legacy-review",
+        "feat/legacy-review",
+        "main",
+        "review",
+    );
+    fs::write(task_dir.join("review.md"), "# review\n\n结论：通过\n").expect("write review");
+
+    let status = run_teamctl_ok(&worktree, &["task", "status", "legacy-review", "--json"]);
+    let state: serde_json::Value = serde_json::from_str(&status).expect("state json");
+    assert_eq!(state["baseBranch"], "main");
+    assert_eq!(state["phase"], "review");
+
+    let advanced = run_teamctl_ok(&worktree, &["task", "advance", "legacy-review"]);
+    assert!(advanced.contains("ready_for_release"), "{advanced}");
+    let status = run_teamctl_ok(&worktree, &["task", "status", "legacy-review", "--json"]);
+    let state: serde_json::Value = serde_json::from_str(&status).expect("state json");
+    assert_eq!(state["phase"], "ready_for_release");
+    assert_eq!(state["baseBranch"], "main");
 
     let _ = fs::remove_dir_all(&temp_root);
 }

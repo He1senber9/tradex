@@ -50,6 +50,14 @@ states:
     profile: feature
     on_failure: implementing
     max_attempts: 3
+    next: product_review
+
+  product_review:
+    owner: product-manager
+    required_artifacts:
+      - product-review.md
+    on_failure: implementing
+    max_attempts: 3
     next: review
 
   review:
