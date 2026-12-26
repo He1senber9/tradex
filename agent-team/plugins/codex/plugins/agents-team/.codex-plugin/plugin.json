@@ -16,7 +16,7 @@
   "interface": {
     "displayName": "Agents Team",
     "shortDescription": "用 teamctl 自动受理并编排多角色研发流程",
-    "longDescription": "通过 $team 技能把需求交给 Tradex Agents Team，自动创建独立分支与 worktree，并按状态机调度 Product、Architect、Implementer、QA、Reviewer、Release。",
+    "longDescription": "通过 $team 技能把需求交给 Tradex Agents Team，自动创建独立分支与 worktree，并按状态机调度 Product、Architect、Implementer、QA、Product Manager、Reviewer、Release。",
     "developerName": "Tradex",
     "category": "Productivity",
     "capabilities": [

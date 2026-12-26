@@ -46,6 +46,8 @@ pub(super) const CHART_CARD_BORDER: f32 = 1.0;
 pub(super) const CHART_CARD_GAP: f32 = 8.0;
 /// 主图区域最小可用高度；不足时布局返回 `None`，避免副图溢出。
 pub(super) const MIN_MAIN_CHART_HEIGHT: f32 = 40.0;
+/// 受限主体高度下各副图的最小可绘制高度（标题行 + 画布）。
+pub(super) const COMPACT_SECTION_MIN_HEIGHT: f32 = 36.0;
 /// 主流交易所 MACD 配色：DIF 使用黄色，DEA 使用紫色。
 pub(super) const MACD_DIF_COLOR: u32 = 0xF0B90B;
 pub(super) const MACD_DEA_COLOR: u32 = 0xB15DFF;
@@ -315,20 +317,52 @@ pub(super) fn chart_layout_with_indicators(
     if !body_height.is_finite() || body_height <= 0.0 {
         return None;
     }
-    let (macd_section_height, rsi_section_height) = if show_indicators {
-        (MACD_SECTION_HEIGHT, RSI_SECTION_HEIGHT)
-    } else {
-        (0.0, 0.0)
-    };
-    let fixed = TIME_AXIS_HEIGHT + VOLUME_SECTION_HEIGHT + macd_section_height + rsi_section_height;
-    let main_height = body_height - fixed;
-    if !main_height.is_finite() || main_height < MIN_MAIN_CHART_HEIGHT {
+    if !show_indicators {
+        let fixed = TIME_AXIS_HEIGHT + VOLUME_SECTION_HEIGHT;
+        let main_height = body_height - fixed;
+        if !main_height.is_finite() || main_height < MIN_MAIN_CHART_HEIGHT {
+            return None;
+        }
+        return Some(ChartLayout {
+            main_height,
+            time_axis_height: TIME_AXIS_HEIGHT,
+            volume_section_height: VOLUME_SECTION_HEIGHT,
+            macd_section_height: 0.0,
+            rsi_section_height: 0.0,
+        });
+    }
+
+    let fixed = TIME_AXIS_HEIGHT + VOLUME_SECTION_HEIGHT + MACD_SECTION_HEIGHT + RSI_SECTION_HEIGHT;
+    if body_height >= fixed + MIN_MAIN_CHART_HEIGHT {
+        return Some(ChartLayout {
+            main_height: body_height - fixed,
+            time_axis_height: TIME_AXIS_HEIGHT,
+            volume_section_height: VOLUME_SECTION_HEIGHT,
+            macd_section_height: MACD_SECTION_HEIGHT,
+            rsi_section_height: RSI_SECTION_HEIGHT,
+        });
+    }
+
+    // 受限主体高度：主图与时间轴保持最小值，剩余空间在三个副图之间线性分配，
+    // 每个副图不低于 COMPACT_SECTION_MIN_HEIGHT，且总和严格等于主体高度。
+    let remaining_sections = body_height - MIN_MAIN_CHART_HEIGHT - TIME_AXIS_HEIGHT;
+    let min_sections = COMPACT_SECTION_MIN_HEIGHT * 3.0;
+    if !remaining_sections.is_finite() || remaining_sections < min_sections {
         return None;
     }
+    let nominal_sections = VOLUME_SECTION_HEIGHT + MACD_SECTION_HEIGHT + RSI_SECTION_HEIGHT;
+    let progress =
+        ((remaining_sections - min_sections) / (nominal_sections - min_sections)).clamp(0.0, 1.0);
+    let volume_section_height = COMPACT_SECTION_MIN_HEIGHT
+        + (VOLUME_SECTION_HEIGHT - COMPACT_SECTION_MIN_HEIGHT) * progress;
+    let macd_section_height =
+        COMPACT_SECTION_MIN_HEIGHT + (MACD_SECTION_HEIGHT - COMPACT_SECTION_MIN_HEIGHT) * progress;
+    let rsi_section_height =
+        COMPACT_SECTION_MIN_HEIGHT + (RSI_SECTION_HEIGHT - COMPACT_SECTION_MIN_HEIGHT) * progress;
     Some(ChartLayout {
-        main_height,
+        main_height: MIN_MAIN_CHART_HEIGHT,
         time_axis_height: TIME_AXIS_HEIGHT,
-        volume_section_height: VOLUME_SECTION_HEIGHT,
+        volume_section_height,
         macd_section_height,
         rsi_section_height,
     })
@@ -2174,17 +2208,17 @@ mod tests {
     use super::super::market_chart_height;
     use super::{
         AXIS_LABEL_GAP, AxisGeometry, AxisTick, CANDLE_SLOT_WIDTH, CHART_CARD_BORDER,
-        CHART_CARD_GAP, CHART_CARD_PADDING, CandlePlot, ChartDataState, ChartDerivedData,
-        ChartHeaderModel, ChartMappingMode, EXTREME_TAG_HEIGHT, ExchangeKlineSeries, HEADER_HEIGHT,
-        HeaderTone, KLINE_RIGHT_GUTTER_RATIO, MACD_SECTION_HEIGHT, MIN_MAIN_CHART_HEIGHT,
-        RSI_SECTION_HEIGHT, TIME_AXIS_HEIGHT, VOLUME_SECTION_HEIGHT, build_intraday_points,
-        chart_body_height, chart_data_state, chart_layout, chart_layout_with_indicators,
-        chart_plot_width, chart_time_label, clamp_bar_left, extreme_label_text_x,
-        fit_extreme_label, format_change_percent, format_display_volume, format_extreme_label,
-        format_macd_value, format_price_decimal, format_price_f32, format_rsi_value,
-        format_volume_decimal, intraday_volume_bar_width, kline_price, kline_tick_margin,
-        kline_volume, layout_axis_labels, macd_histogram_bar_width, price_range, tag_positions_for,
-        visible_extreme_indices, visible_kline_count,
+        CHART_CARD_GAP, CHART_CARD_PADDING, COMPACT_SECTION_MIN_HEIGHT, CandlePlot, ChartDataState,
+        ChartDerivedData, ChartHeaderModel, ChartMappingMode, EXTREME_TAG_HEIGHT,
+        ExchangeKlineSeries, HEADER_HEIGHT, HeaderTone, KLINE_RIGHT_GUTTER_RATIO,
+        MACD_SECTION_HEIGHT, MIN_MAIN_CHART_HEIGHT, RSI_SECTION_HEIGHT, TIME_AXIS_HEIGHT,
+        VOLUME_SECTION_HEIGHT, build_intraday_points, chart_body_height, chart_data_state,
+        chart_layout, chart_layout_with_indicators, chart_plot_width, chart_time_label,
+        clamp_bar_left, extreme_label_text_x, fit_extreme_label, format_change_percent,
+        format_display_volume, format_extreme_label, format_macd_value, format_price_decimal,
+        format_price_f32, format_rsi_value, format_volume_decimal, intraday_volume_bar_width,
+        kline_price, kline_tick_margin, kline_volume, layout_axis_labels, macd_histogram_bar_width,
+        price_range, tag_positions_for, visible_extreme_indices, visible_kline_count,
     };
     use chrono::{DateTime, TimeZone as _, Utc};
     use gpui_kit::{Bounds, Pixels, point, px, size};
@@ -2369,15 +2403,96 @@ mod tests {
         assert!(layout.main_height >= MIN_MAIN_CHART_HEIGHT);
         assert_eq!(chart_layout(body), Some(layout));
 
+        // 低于标称下限但仍在紧凑区间时返回紧凑布局，主图保持最小高度且总和等于主体。
+        let compact = chart_layout(fixed + MIN_MAIN_CHART_HEIGHT - 0.1)
+            .expect("just below nominal body should use compact layout");
+        assert!(compact.main_height >= MIN_MAIN_CHART_HEIGHT);
+        assert_eq!(compact.time_axis_height, TIME_AXIS_HEIGHT);
+        assert!(compact.volume_section_height >= COMPACT_SECTION_MIN_HEIGHT);
+        assert!(compact.volume_section_height <= VOLUME_SECTION_HEIGHT);
+        assert!(compact.macd_section_height >= COMPACT_SECTION_MIN_HEIGHT);
+        assert!(compact.macd_section_height <= MACD_SECTION_HEIGHT);
+        assert!(compact.rsi_section_height >= COMPACT_SECTION_MIN_HEIGHT);
+        assert!(compact.rsi_section_height <= RSI_SECTION_HEIGHT);
+        let compact_total = compact.main_height
+            + compact.time_axis_height
+            + compact.volume_section_height
+            + compact.macd_section_height
+            + compact.rsi_section_height;
+        assert!((compact_total - (fixed + MIN_MAIN_CHART_HEIGHT - 0.1)).abs() < 1e-3);
+
+        // body=268 恰好回到固定标称副图高度。
+        let at_nominal = chart_layout(fixed + MIN_MAIN_CHART_HEIGHT)
+            .expect("nominal threshold layout should fit");
+        assert_eq!(at_nominal.volume_section_height, VOLUME_SECTION_HEIGHT);
+        assert_eq!(at_nominal.macd_section_height, MACD_SECTION_HEIGHT);
+        assert_eq!(at_nominal.rsi_section_height, RSI_SECTION_HEIGHT);
+        assert!((at_nominal.main_height - MIN_MAIN_CHART_HEIGHT).abs() < 1e-4);
+
         // 主体过矮或非法高度时降级为 None，避免副图溢出。
-        assert_eq!(chart_layout(fixed + MIN_MAIN_CHART_HEIGHT - 0.1), None);
-        assert_eq!(chart_layout(fixed), None);
         assert_eq!(chart_layout(0.0), None);
         assert_eq!(chart_layout(-10.0), None);
         assert_eq!(chart_layout(f32::NAN), None);
         assert_eq!(chart_body_height(60.0), None);
         assert_eq!(chart_body_height(0.0), None);
         assert_eq!(chart_body_height(f32::NAN), None);
+    }
+
+    #[test]
+    fn layout_uses_compact_indicator_sections_at_constrained_heights() {
+        let compact_min_body =
+            MIN_MAIN_CHART_HEIGHT + TIME_AXIS_HEIGHT + COMPACT_SECTION_MIN_HEIGHT * 3.0;
+        assert!((compact_min_body - 166.0).abs() < 1e-4);
+        let layout =
+            chart_layout_with_indicators(compact_min_body, true).expect("compact min layout");
+        assert_eq!(layout.time_axis_height, TIME_AXIS_HEIGHT);
+        assert!((layout.main_height - MIN_MAIN_CHART_HEIGHT).abs() < 1e-4);
+        assert!((layout.volume_section_height - COMPACT_SECTION_MIN_HEIGHT).abs() < 1e-4);
+        assert!((layout.macd_section_height - COMPACT_SECTION_MIN_HEIGHT).abs() < 1e-4);
+        assert!((layout.rsi_section_height - COMPACT_SECTION_MIN_HEIGHT).abs() < 1e-4);
+        assert_eq!(
+            chart_layout_with_indicators(compact_min_body - 0.1, true),
+            None
+        );
+
+        for body in [166.0_f32, 218.0, 262.0, 267.9] {
+            let layout = chart_layout_with_indicators(body, true).expect("compact layout");
+            assert!(layout.main_height >= MIN_MAIN_CHART_HEIGHT);
+            assert_eq!(layout.time_axis_height, TIME_AXIS_HEIGHT);
+            assert!(
+                layout.volume_section_height >= COMPACT_SECTION_MIN_HEIGHT - 1e-4
+                    && layout.volume_section_height <= VOLUME_SECTION_HEIGHT + 1e-4
+            );
+            assert!(
+                layout.macd_section_height >= COMPACT_SECTION_MIN_HEIGHT - 1e-4
+                    && layout.macd_section_height <= MACD_SECTION_HEIGHT + 1e-4
+            );
+            assert!(
+                layout.rsi_section_height >= COMPACT_SECTION_MIN_HEIGHT - 1e-4
+                    && layout.rsi_section_height <= RSI_SECTION_HEIGHT + 1e-4
+            );
+            let total = layout.main_height
+                + layout.time_axis_height
+                + layout.volume_section_height
+                + layout.macd_section_height
+                + layout.rsi_section_height;
+            assert!((total - body).abs() < 1e-3);
+        }
+
+        let nominal_min_body = TIME_AXIS_HEIGHT
+            + VOLUME_SECTION_HEIGHT
+            + MACD_SECTION_HEIGHT
+            + RSI_SECTION_HEIGHT
+            + MIN_MAIN_CHART_HEIGHT;
+        let nominal = chart_layout_with_indicators(nominal_min_body, true).expect("nominal layout");
+        assert!((nominal.main_height - MIN_MAIN_CHART_HEIGHT).abs() < 1e-4);
+        assert_eq!(nominal.volume_section_height, VOLUME_SECTION_HEIGHT);
+        assert_eq!(nominal.macd_section_height, MACD_SECTION_HEIGHT);
+        assert_eq!(nominal.rsi_section_height, RSI_SECTION_HEIGHT);
+        assert_eq!(chart_layout_with_indicators(112.0, true), None);
+        assert_eq!(chart_layout_with_indicators(0.0, true), None);
+        assert_eq!(chart_layout_with_indicators(-10.0, true), None);
+        assert_eq!(chart_layout_with_indicators(f32::NAN, true), None);
     }
 
     #[test]
@@ -2434,18 +2549,34 @@ mod tests {
             assert!((layout.main_height + fixed - body).abs() < 1e-4);
         }
 
-        // 刚好容纳最小主图的高度可用；再低 0.1px 即降级占位。
-        let min_workspace = CHART_CARD_PADDING * 2.0
-            + CHART_CARD_BORDER * 2.0
-            + CHART_CARD_GAP
-            + HEADER_HEIGHT
-            + fixed
-            + MIN_MAIN_CHART_HEIGHT;
-        let min_body = chart_body_height(min_workspace).expect("minimal body");
-        let min_layout = chart_layout(min_body).expect("minimal layout");
-        assert!((min_layout.main_height - MIN_MAIN_CHART_HEIGHT).abs() < 1e-4);
+        let chrome =
+            CHART_CARD_PADDING * 2.0 + CHART_CARD_BORDER * 2.0 + CHART_CARD_GAP + HEADER_HEIGHT;
+        // 标称布局下限：工作区 386px（body=268）仍使用固定副图高度。
+        let nominal_min_workspace = chrome + fixed + MIN_MAIN_CHART_HEIGHT;
+        assert!((nominal_min_workspace - 386.0).abs() < 1e-4);
+        let nominal_body = chart_body_height(nominal_min_workspace).expect("nominal min body");
+        let nominal_layout = chart_layout(nominal_body).expect("nominal min layout");
+        assert!((nominal_layout.main_height - MIN_MAIN_CHART_HEIGHT).abs() < 1e-4);
+        assert_eq!(nominal_layout.volume_section_height, VOLUME_SECTION_HEIGHT);
+        assert_eq!(nominal_layout.macd_section_height, MACD_SECTION_HEIGHT);
+        assert_eq!(nominal_layout.rsi_section_height, RSI_SECTION_HEIGHT);
+
+        // 紧凑布局下限：主图 40 + 时间轴 18 + 三个副图各 36 = 166 主体（工作区 284px）。
+        let compact_min_body =
+            MIN_MAIN_CHART_HEIGHT + TIME_AXIS_HEIGHT + COMPACT_SECTION_MIN_HEIGHT * 3.0;
+        let compact_min_workspace = chrome + compact_min_body;
+        assert!((compact_min_workspace - 284.0).abs() < 1e-4);
+        let compact_min_layout = chart_body_height(compact_min_workspace)
+            .and_then(chart_layout)
+            .expect("compact min layout");
+        assert!((compact_min_layout.main_height - MIN_MAIN_CHART_HEIGHT).abs() < 1e-4);
+        assert!(
+            (compact_min_layout.volume_section_height - COMPACT_SECTION_MIN_HEIGHT).abs() < 1e-4
+        );
+        assert!((compact_min_layout.macd_section_height - COMPACT_SECTION_MIN_HEIGHT).abs() < 1e-4);
+        assert!((compact_min_layout.rsi_section_height - COMPACT_SECTION_MIN_HEIGHT).abs() < 1e-4);
         assert_eq!(
-            chart_body_height(min_workspace - 0.1).and_then(chart_layout),
+            chart_body_height(compact_min_workspace - 0.1).and_then(chart_layout),
             None
         );
     }

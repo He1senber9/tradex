@@ -104,14 +104,14 @@ const ORDER_BOOK_CHROME_HEIGHT: f32 = ORDER_BOOK_TITLE_HEIGHT
     + ORDER_BOOK_GAP * 4.0;
 /// 订单簿卡片宽度。
 const ORDER_BOOK_WIDTH: f32 = 240.0;
-/// 买入/卖出面板固定高度（参数区 + 双大按钮 + 信息行）。
-const TRADE_PANEL_HEIGHT: f32 = 102.0;
+/// 买入/卖出面板固定高度（四行参数区 + 双大按钮 + 信息行）。
+const TRADE_PANEL_HEIGHT: f32 = 156.0;
 /// 图表工作区最小高度，保证最小窗口下主图、成交量与 MACD/RSI 副图均可用。
 ///
-/// 图表卡片 chrome 为 118px，开启指标时固定副图与最小主图共需 268px 主体，
-/// 因此工作区至少需要 386px；取 390px 留出取整余量，同时 760px 最小窗口下
-/// 底部面板仍有可用空间。
-const MARKET_CHART_MIN_HEIGHT: f32 = 390.0;
+/// 图表卡片 chrome 为 118px，受限主体高度（166..268px）下主图保持 40px、
+/// 三个副图在 36px 最小高度与标称高度之间线性分配；760px 视口工作区 336px
+/// （主体 218px）仍可绘制指标并给底部面板留出空间。
+const MARKET_CHART_MIN_HEIGHT: f32 = 336.0;
 /// 图表工作区约占窗口内容区高度的比例（约一半）。
 const MARKET_CHART_HEIGHT_RATIO: f32 = 0.5;
 /// 顶部/页面 chrome 估算（标题栏、页签、面板内边距、行情条、间距等）。
@@ -385,10 +385,9 @@ struct ChartLayoutProbe {
     trade_info_values: Vec<String>,
     trade_percent_buttons: Vec<Bounds<Pixels>>,
     trade_price_bounds: Option<Bounds<Pixels>>,
-    trade_panel_row1_children: Vec<Bounds<Pixels>>,
-    trade_panel_row2_children: Vec<Bounds<Pixels>>,
-    trade_panel_row3_children: Vec<Bounds<Pixels>>,
-    trade_panel_row_bounds: [Option<Bounds<Pixels>>; 3],
+    trade_quantity_bounds: Option<Bounds<Pixels>>,
+    trade_panel_row_children: [Vec<Bounds<Pixels>>; 6],
+    trade_panel_row_bounds: [Option<Bounds<Pixels>>; 6],
     bottom_panel_bounds: Option<Bounds<Pixels>>,
 }
 
@@ -2231,78 +2230,68 @@ impl MarketPanel {
             ];
         }
 
-        let order_type_select = div().flex_none().w(px(96.)).child(
+        let label_style = |text: String| {
+            div()
+                .flex_none()
+                .w(px(96.))
+                .text_xs()
+                .line_height(relative(1.0))
+                .text_color(muted)
+                .child(text)
+        };
+
+        let order_type_control = div().flex_1().min_w_0().child(
             Select::new(&self.trade_order_type_select)
                 .small()
                 .w_full()
                 .accessibility_label("订单类型"),
         );
         #[cfg(test)]
-        let order_type_select = {
+        let order_type_control = {
             let probe = self.chart_layout_probe.clone();
-            order_type_select.on_prepaint(move |bounds, _, _| {
+            order_type_control.on_prepaint(move |bounds, _, _| {
                 probe.borrow_mut().trade_order_type_trigger = Some(bounds);
             })
         };
-        let order_type_field = v_flex()
-            .flex_none()
-            .gap_0()
-            .child(
-                div()
-                    .text_xs()
-                    .line_height(relative(1.0))
-                    .text_color(muted)
-                    .child("类型"),
-            )
-            .child(order_type_select);
 
-        let price_input = div().flex_none().w(px(110.)).child(
+        let price_control = div().flex_1().min_w_0().child(
             Input::new(&self.trade_price)
                 .small()
+                .w_full()
                 .aria_label("价格 (USDT)")
                 .disabled(is_market),
         );
         #[cfg(test)]
-        let price_input = {
+        let price_control = {
             let probe = self.chart_layout_probe.clone();
-            price_input.on_prepaint(move |bounds, _, _| {
+            price_control.on_prepaint(move |bounds, _, _| {
                 probe.borrow_mut().trade_price_bounds = Some(bounds);
             })
         };
-        let price_field = v_flex()
-            .flex_none()
-            .gap_0()
-            .child(
-                div()
-                    .text_xs()
-                    .line_height(relative(1.0))
-                    .text_color(muted)
-                    .child("价格 (USDT)"),
-            )
-            .child(price_input);
-        let quantity_input = div().flex_none().w(px(100.)).child(
+
+        let quantity_control = div().flex_1().min_w_0().child(
             Input::new(&self.trade_quantity)
                 .small()
+                .w_full()
                 .aria_label(format!("数量 ({base_asset})")),
         );
-        let quantity_field = v_flex()
-            .flex_none()
-            .gap_0()
-            .child(
-                div()
-                    .text_xs()
-                    .line_height(relative(1.0))
-                    .text_color(muted)
-                    .child(format!("数量 ({base_asset})")),
-            )
-            .child(quantity_input);
+        #[cfg(test)]
+        let quantity_control = {
+            let probe = self.chart_layout_probe.clone();
+            quantity_control.on_prepaint(move |bounds, _, _| {
+                probe.borrow_mut().trade_quantity_bounds = Some(bounds);
+            })
+        };
 
-        let mut percent_controls = h_flex().flex_none().gap_1().items_center();
+        let mut percent_controls = h_flex().flex_1().min_w_0().gap_1().items_center();
         for (index, percent) in [0_u8, 25, 50, 75, 100].into_iter().enumerate() {
             let active = self.trade_percent == percent;
             let mut button = Button::new(("trade-percent", index))
                 .xsmall()
-                .label(format!("{percent}%"));
+                .label(format!("{percent}%"))
+                .flex_1()
+                .min_w_0()
+                .w_full();
             button = if active {
                 button.primary()
             } else {
@@ -2322,42 +2311,103 @@ impl MarketPanel {
                 probe.borrow_mut().trade_percent_buttons = bounds.to_vec();
             })
         };
-        let percent_field = v_flex()
-            .flex_none()
-            .gap_0()
-            .child(
-                div()
-                    .text_xs()
-                    .line_height(relative(1.0))
-                    .text_color(muted)
-                    .child("比例"),
-            )
-            .child(percent_controls);
 
-        let row1 = h_flex()
+        let param_row0 = h_flex()
             .w_full()
-            .items_end()
+            .items_center()
             .gap_2()
             .overflow_hidden()
-            .child(order_type_field)
-            .child(price_field)
-            .child(quantity_field)
-            .child(percent_field)
-            .child(div().flex_1().min_w_0());
+            .child(label_style("类型".to_owned()))
+            .child(order_type_control);
         #[cfg(test)]
-        let row1 = {
+        let param_row0 = {
             let children_probe = self.chart_layout_probe.clone();
             let bounds_probe = self.chart_layout_probe.clone();
-            let row1 = row1.on_children_prepainted(move |bounds, _, _| {
-                children_probe.borrow_mut().trade_panel_row1_children = bounds.to_vec();
+            let row = param_row0.on_children_prepainted(move |bounds, _, _| {
+                children_probe.borrow_mut().trade_panel_row_children[0] = bounds.to_vec();
             });
             div()
                 .w_full()
                 .on_prepaint(move |bounds, _, _| {
                     bounds_probe.borrow_mut().trade_panel_row_bounds[0] = Some(bounds);
                 })
-                .child(row1)
+                .child(row)
         };
+
+        let param_row1 = h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .overflow_hidden()
+            .child(label_style("价格 (USDT)".to_owned()))
+            .child(price_control);
+        #[cfg(test)]
+        let param_row1 = {
+            let children_probe = self.chart_layout_probe.clone();
+            let bounds_probe = self.chart_layout_probe.clone();
+            let row = param_row1.on_children_prepainted(move |bounds, _, _| {
+                children_probe.borrow_mut().trade_panel_row_children[1] = bounds.to_vec();
+            });
+            div()
+                .w_full()
+                .on_prepaint(move |bounds, _, _| {
+                    bounds_probe.borrow_mut().trade_panel_row_bounds[1] = Some(bounds);
+                })
+                .child(row)
+        };
+
+        let param_row2 = h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .overflow_hidden()
+            .child(label_style(format!("数量 ({base_asset})")))
+            .child(quantity_control);
+        #[cfg(test)]
+        let param_row2 = {
+            let children_probe = self.chart_layout_probe.clone();
+            let bounds_probe = self.chart_layout_probe.clone();
+            let row = param_row2.on_children_prepainted(move |bounds, _, _| {
+                children_probe.borrow_mut().trade_panel_row_children[2] = bounds.to_vec();
+            });
+            div()
+                .w_full()
+                .on_prepaint(move |bounds, _, _| {
+                    bounds_probe.borrow_mut().trade_panel_row_bounds[2] = Some(bounds);
+                })
+                .child(row)
+        };
+
+        let param_row3 = h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .overflow_hidden()
+            .child(label_style("比例".to_owned()))
+            .child(percent_controls);
+        #[cfg(test)]
+        let param_row3 = {
+            let children_probe = self.chart_layout_probe.clone();
+            let bounds_probe = self.chart_layout_probe.clone();
+            let row = param_row3.on_children_prepainted(move |bounds, _, _| {
+                children_probe.borrow_mut().trade_panel_row_children[3] = bounds.to_vec();
+            });
+            div()
+                .w_full()
+                .on_prepaint(move |bounds, _, _| {
+                    bounds_probe.borrow_mut().trade_panel_row_bounds[3] = Some(bounds);
+                })
+                .child(row)
+        };
+
+        let param_group = v_flex()
+            .w_full()
+            .flex_none()
+            .gap(px(2.))
+            .child(param_row0)
+            .child(param_row1)
+            .child(param_row2)
+            .child(param_row3);
 
         let buy_button = Button::new("trade-side-buy")
             .success()
@@ -2395,32 +2445,36 @@ impl MarketPanel {
                 probe.borrow_mut().trade_side_buttons[1] = Some(bounds);
             })
         };
-        let row2 = h_flex()
+        let row_buttons = h_flex()
             .w_full()
+            .flex_none()
             .items_center()
             .gap_2()
             .child(buy_slot)
             .child(sell_slot);
         #[cfg(test)]
-        let row2 = {
+        let row_buttons = {
             let children_probe = self.chart_layout_probe.clone();
             let bounds_probe = self.chart_layout_probe.clone();
-            let row2 = row2.on_children_prepainted(move |bounds, _, _| {
-                children_probe.borrow_mut().trade_panel_row2_children = bounds.to_vec();
+            let row = row_buttons.on_children_prepainted(move |bounds, _, _| {
+                children_probe.borrow_mut().trade_panel_row_children[4] = bounds.to_vec();
             });
             div()
                 .w_full()
                 .on_prepaint(move |bounds, _, _| {
-                    bounds_probe.borrow_mut().trade_panel_row_bounds[1] = Some(bounds);
+                    bounds_probe.borrow_mut().trade_panel_row_bounds[4] = Some(bounds);
                 })
-                .child(row2)
+                .child(row)
         };
 
-        let row3 = h_flex()
+        let row_info = h_flex()
             .w_full()
+            .flex_none()
             .items_center()
             .gap_2()
+            .h(px(14.))
             .text_xs()
+            .line_height(relative(1.0))
             .text_color(muted)
             .overflow_hidden()
             .child(trade_info_inline(
@@ -2463,18 +2517,18 @@ impl MarketPanel {
                     .child("仅界面展示，不提交委托"),
             );
         #[cfg(test)]
-        let row3 = {
+        let row_info = {
             let children_probe = self.chart_layout_probe.clone();
             let bounds_probe = self.chart_layout_probe.clone();
-            let row3 = row3.on_children_prepainted(move |bounds, _, _| {
-                children_probe.borrow_mut().trade_panel_row3_children = bounds.to_vec();
+            let row = row_info.on_children_prepainted(move |bounds, _, _| {
+                children_probe.borrow_mut().trade_panel_row_children[5] = bounds.to_vec();
             });
             div()
                 .w_full()
                 .on_prepaint(move |bounds, _, _| {
-                    bounds_probe.borrow_mut().trade_panel_row_bounds[2] = Some(bounds);
+                    bounds_probe.borrow_mut().trade_panel_row_bounds[5] = Some(bounds);
                 })
-                .child(row3)
+                .child(row)
         };
 
         let card = v_flex()
@@ -2484,15 +2538,15 @@ impl MarketPanel {
             .justify_center()
             .px_3()
             .py(px(0.))
-            .gap_1()
+            .gap(px(2.))
             .rounded_md()
             .border_1()
             .border_color(border)
             .bg(cx.theme().muted.opacity(0.45))
             .overflow_hidden()
-            .child(row1)
-            .child(row2)
-            .child(row3);
+            .child(param_group)
+            .child(row_buttons)
+            .child(row_info);
         #[cfg(test)]
         let card = {
             let probe = self.chart_layout_probe.clone();
@@ -4241,6 +4295,33 @@ mod tests {
         Ok(())
     }
 
+    fn require_bounds_contained(
+        container: Bounds<gpui_kit::Pixels>,
+        child: Bounds<gpui_kit::Pixels>,
+        label: &str,
+    ) -> Result<(), String> {
+        let container_left = container.origin.x.as_f32();
+        let container_top = container.origin.y.as_f32();
+        let container_right = container_left + container.size.width.as_f32();
+        let container_bottom = container_top + container.size.height.as_f32();
+        let left = child.origin.x.as_f32();
+        let top = child.origin.y.as_f32();
+        let right = left + child.size.width.as_f32();
+        let bottom = top + child.size.height.as_f32();
+        if child.size.width.as_f32() <= 0.0
+            || child.size.height.as_f32() <= 0.0
+            || left < container_left - 0.5
+            || right > container_right + 0.5
+            || top < container_top - 0.5
+            || bottom > container_bottom + 0.5
+        {
+            return Err(format!(
+                "{label} bounds {left:.1}..={right:.1} x {top:.1}..={bottom:.1} was outside container {container_left:.1}..={container_right:.1} x {container_top:.1}..={container_bottom:.1}"
+            ));
+        }
+        Ok(())
+    }
+
     fn require_trade_panel_controls(
         panel: &Entity<MarketPanel>,
         cx: &AsyncApp,
@@ -4248,14 +4329,13 @@ mod tests {
         label: &str,
     ) -> Result<(), String> {
         let (
-            row1,
-            row2,
-            row3,
+            row_children,
             row_bounds,
             order_type_trigger,
             side_buttons,
             percent_buttons,
             price_bounds,
+            quantity_bounds,
             field_labels,
             info_labels,
             info_values,
@@ -4263,14 +4343,13 @@ mod tests {
         ) = panel.read_with(cx, |panel, _| {
             let probe = panel.chart_layout_probe.borrow();
             (
-                probe.trade_panel_row1_children.clone(),
-                probe.trade_panel_row2_children.clone(),
-                probe.trade_panel_row3_children.clone(),
+                probe.trade_panel_row_children.clone(),
                 probe.trade_panel_row_bounds,
                 probe.trade_order_type_trigger,
                 probe.trade_side_buttons,
                 probe.trade_percent_buttons.clone(),
                 probe.trade_price_bounds,
+                probe.trade_quantity_bounds,
                 probe.trade_field_labels.clone(),
                 probe.trade_info_labels.clone(),
                 probe.trade_info_values.clone(),
@@ -4282,27 +4361,27 @@ mod tests {
             .next()
             .filter(|asset| !asset.is_empty())
             .unwrap_or(display_symbol);
-        if row1.is_empty() || row2.is_empty() || row3.is_empty() {
+        if row_children.iter().any(Vec::is_empty) {
+            let counts: Vec<usize> = row_children.iter().map(Vec::len).collect();
             return Err(format!(
-                "{label} did not expose all three trade panel rows (row1={}, row2={}, row3={})",
-                row1.len(),
-                row2.len(),
-                row3.len()
+                "{label} did not expose all six trade panel rows (children per row={counts:?})"
             ));
         }
-        require_horizontal_row_inside(&row1, panel_bounds, &format!("{label} row 1"))?;
-        require_horizontal_row_inside(&row2, panel_bounds, &format!("{label} row 2"))?;
-        require_horizontal_row_inside(&row3, panel_bounds, &format!("{label} row 3"))?;
+        for (index, children) in row_children.iter().enumerate() {
+            require_horizontal_row_inside(children, panel_bounds, &format!("{label} row {index}"))?;
+        }
 
         let panel_left = panel_bounds.origin.x.as_f32();
         let panel_top = panel_bounds.origin.y.as_f32();
         let panel_right = panel_left + panel_bounds.size.width.as_f32();
         let panel_bottom = panel_top + panel_bounds.size.height.as_f32();
-        let row_bounds = [
-            row_bounds[0].ok_or_else(|| format!("{label} did not measure parameter row"))?,
-            row_bounds[1].ok_or_else(|| format!("{label} did not measure side button row"))?,
-            row_bounds[2].ok_or_else(|| format!("{label} did not measure info row"))?,
-        ];
+        let row_bounds: Vec<Bounds<gpui_kit::Pixels>> = row_bounds
+            .iter()
+            .enumerate()
+            .map(|(index, bounds)| {
+                bounds.ok_or_else(|| format!("{label} did not measure trade panel row {index}"))
+            })
+            .collect::<Result<_, _>>()?;
         for (index, bounds) in row_bounds.iter().copied().enumerate() {
             let left = bounds.origin.x.as_f32();
             let top = bounds.origin.y.as_f32();
@@ -4320,7 +4399,7 @@ mod tests {
                 ));
             }
         }
-        for index in 0..2 {
+        for index in 0..row_bounds.len() - 1 {
             let upper_bottom =
                 row_bounds[index].origin.y.as_f32() + row_bounds[index].size.height.as_f32();
             let lower_top = row_bounds[index + 1].origin.y.as_f32();
@@ -4332,12 +4411,6 @@ mod tests {
             }
         }
 
-        if row3.len() != 8 {
-            return Err(format!(
-                "{label} rendered {} info row children instead of 8 (可用余额/可买数量/预估手续费/当前仓位/订单价值/只减仓/止盈止损/提示)",
-                row3.len()
-            ));
-        }
         let expected_field_labels = vec![
             "类型".to_owned(),
             "价格 (USDT)".to_owned(),
@@ -4366,23 +4439,102 @@ mod tests {
                 "{label} rendered unexpected trade info values {info_values:?} for {display_symbol}"
             ));
         }
+
         let order_type_trigger = order_type_trigger
             .ok_or_else(|| format!("{label} did not expose order type dropdown trigger"))?;
-        if order_type_trigger.size.width.as_f32() <= 0.0
-            || order_type_trigger.size.height.as_f32() <= 0.0
-        {
-            return Err(format!(
-                "{label} order type dropdown trigger had empty bounds"
-            ));
+        let price_bounds =
+            price_bounds.ok_or_else(|| format!("{label} did not expose editable price input"))?;
+        let quantity_bounds = quantity_bounds
+            .ok_or_else(|| format!("{label} did not expose editable quantity input"))?;
+
+        let mut param_control_bounds: Vec<Bounds<gpui_kit::Pixels>> = Vec::new();
+        for index in 0..4 {
+            let mut children: Vec<Bounds<gpui_kit::Pixels>> = row_children[index]
+                .iter()
+                .copied()
+                .filter(|bounds| {
+                    bounds.size.width.as_f32() > 0.0 && bounds.size.height.as_f32() > 0.0
+                })
+                .collect();
+            if children.len() != 2 {
+                return Err(format!(
+                    "{label} parameter row {index} rendered {} visible children instead of label + control",
+                    children.len()
+                ));
+            }
+            children.sort_by(|a, b| a.origin.x.as_f32().total_cmp(&b.origin.x.as_f32()));
+            let label_bounds = children[0];
+            let control_bounds = children[1];
+            let row = row_bounds[index];
+            require_bounds_contained(
+                row,
+                label_bounds,
+                &format!("{label} parameter row {index} label"),
+            )?;
+            require_bounds_contained(
+                row,
+                control_bounds,
+                &format!("{label} parameter row {index} control"),
+            )?;
+            let label_right = label_bounds.origin.x.as_f32() + label_bounds.size.width.as_f32();
+            let control_left = control_bounds.origin.x.as_f32();
+            if label_right > control_left + 0.5 {
+                return Err(format!(
+                    "{label} parameter row {index} label right {label_right:.1} overlapped control left {control_left:.1}"
+                ));
+            }
+            param_control_bounds.push(control_bounds);
         }
+        require_bounds_contained(
+            param_control_bounds[0],
+            order_type_trigger,
+            &format!("{label} order type dropdown trigger"),
+        )?;
+        require_bounds_contained(
+            param_control_bounds[1],
+            price_bounds,
+            &format!("{label} price input"),
+        )?;
+        require_bounds_contained(
+            param_control_bounds[2],
+            quantity_bounds,
+            &format!("{label} quantity input"),
+        )?;
+
         if percent_buttons.len() != 5 {
             return Err(format!(
                 "{label} rendered {} percent buttons instead of 5",
                 percent_buttons.len()
             ));
         }
-        let price_bounds =
-            price_bounds.ok_or_else(|| format!("{label} did not expose editable price input"))?;
+        let mut sorted_percent_buttons = percent_buttons.clone();
+        sorted_percent_buttons.sort_by(|a, b| a.origin.x.as_f32().total_cmp(&b.origin.x.as_f32()));
+        let mut previous_right = f32::NEG_INFINITY;
+        let mut min_button_width = f32::INFINITY;
+        let mut max_button_width = 0.0_f32;
+        for (index, bounds) in sorted_percent_buttons.iter().copied().enumerate() {
+            require_bounds_contained(
+                param_control_bounds[3],
+                bounds,
+                &format!("{label} percent button {index}"),
+            )?;
+            let left = bounds.origin.x.as_f32();
+            if left < previous_right - 0.5 {
+                return Err(format!(
+                    "{label} percent button {index} at {left:.1} overlapped previous button ending at {previous_right:.1}"
+                ));
+            }
+            let width = bounds.size.width.as_f32();
+            min_button_width = min_button_width.min(width);
+            max_button_width = max_button_width.max(width);
+            previous_right = left + width;
+        }
+        if max_button_width - min_button_width > 1.0 {
+            return Err(format!(
+                "{label} percent buttons were not equal width ({min_button_width:.1}px vs {max_button_width:.1}px)"
+            ));
+        }
+
         let price_left = price_bounds.origin.x.as_f32();
         let price_right = price_left + price_bounds.size.width.as_f32();
         if price_bounds.size.width.as_f32() <= 0.0
@@ -4412,6 +4564,13 @@ mod tests {
                     "{label} control {index} bounds {left:.1}..={right:.1} escaped trade panel {panel_left:.1}..={panel_right:.1}"
                 ));
             }
+        }
+
+        if row_children[5].len() != 8 {
+            return Err(format!(
+                "{label} rendered {} info row children instead of 8 (可用余额/可买数量/预估手续费/当前仓位/订单价值/只减仓/止盈止损/提示)",
+                row_children[5].len()
+            ));
         }
 
         let buy =
@@ -4465,15 +4624,8 @@ mod tests {
                 sell.size.width.as_f32()
             ));
         }
-        let button_row_top = row_bounds[1].origin.y.as_f32();
-        let button_row_bottom = button_row_top + row_bounds[1].size.height.as_f32();
-        if buy_top < button_row_top - 0.5
-            || buy_bottom > button_row_bottom + 0.5
-            || sell_top < button_row_top - 0.5
-            || sell_bottom > button_row_bottom + 0.5
-        {
-            return Err(format!("{label} side buttons escaped the side button row"));
-        }
+        require_bounds_contained(row_bounds[4], buy, &format!("{label} buy button"))?;
+        require_bounds_contained(row_bounds[4], sell, &format!("{label} sell button"))?;
         Ok(())
     }
 
@@ -6282,9 +6434,9 @@ mod tests {
         assert_eq!(market_chart_height(f32::INFINITY), MARKET_CHART_MIN_HEIGHT);
         assert_eq!(market_chart_height(0.0), MARKET_CHART_MIN_HEIGHT);
         assert_eq!(market_chart_height(-10.0), MARKET_CHART_MIN_HEIGHT);
-        // 760/900px 视口按比例低于最小高度，被保护到 390px 以容纳指标副图。
-        assert_eq!(market_chart_height(760.0), 390.0);
-        assert_eq!(market_chart_height(900.0), 390.0);
+        // 760px 视口按比例低于最小高度，被保护到 336px；900px 起按比例增长。
+        assert_eq!(market_chart_height(760.0), 336.0);
+        assert_eq!(market_chart_height(900.0), 380.0);
         assert_eq!(market_chart_height(1000.0), 430.0);
         assert_eq!(market_chart_height(1200.0), 530.0);
         let heights: Vec<f32> = [760.0, 900.0, 1000.0, 1200.0, 1600.0]
@@ -6305,8 +6457,19 @@ mod tests {
             let layout = chart_layout_with_indicators(body, true)
                 .expect("minimum viewport layout should fit MACD/RSI sections");
             assert!(layout.main_height >= 40.0);
-            assert_eq!(layout.macd_section_height, MACD_SECTION_HEIGHT);
-            assert_eq!(layout.rsi_section_height, RSI_SECTION_HEIGHT);
+            assert_eq!(layout.time_axis_height, 18.0);
+            assert!(layout.volume_section_height >= 36.0);
+            assert!(layout.volume_section_height <= 54.0);
+            assert!(layout.macd_section_height >= 36.0);
+            assert!(layout.macd_section_height <= MACD_SECTION_HEIGHT);
+            assert!(layout.rsi_section_height >= 36.0);
+            assert!(layout.rsi_section_height <= RSI_SECTION_HEIGHT);
+            let total = layout.main_height
+                + layout.time_axis_height
+                + layout.volume_section_height
+                + layout.macd_section_height
+                + layout.rsi_section_height;
+            assert!((total - body).abs() < 1e-3);
         }
     }
 
@@ -6316,13 +6479,14 @@ mod tests {
         assert_eq!(order_book_visible_levels(f32::INFINITY), 0);
         assert_eq!(order_book_visible_levels(0.0), 0);
         assert_eq!(order_book_visible_levels(-10.0), 0);
+        assert_eq!(order_book_visible_levels(336.0), 6);
         assert_eq!(order_book_visible_levels(390.0), 7);
         assert_eq!(order_book_visible_levels(430.0), 8);
         assert_eq!(
             order_book_visible_levels(760.0),
             ORDER_BOOK_MAX_VISIBLE_LEVELS
         );
-        let levels: Vec<usize> = [390.0, 430.0, 900.0]
+        let levels: Vec<usize> = [336.0, 390.0, 430.0, 900.0]
             .into_iter()
             .map(order_book_visible_levels)
             .collect();

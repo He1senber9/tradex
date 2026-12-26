@@ -50,6 +50,7 @@ pub fn build_prompt(
         "brief.md",
         "design.md",
         "test-plan.md",
+        "product-review.md",
         "review.md",
         "release.md",
     ] {
@@ -263,5 +264,45 @@ mod tests {
         assert!(prompt.contains("Product"));
         assert!(prompt.contains("feature-not-exist"));
         assert!(prompt.contains("输出要求"));
+    }
+
+    #[test]
+    fn build_prompt_injects_product_review_artifact() {
+        let repo_root = repo_root();
+        let config = ConfigBundle::load(repo_root).expect("load config");
+        let task_dir =
+            std::env::temp_dir().join(format!("teamctl-adapter-prompt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&task_dir).expect("create temp task dir");
+        std::fs::write(
+            task_dir.join("product-review.md"),
+            "# 产品审核报告\n\n- 结论：**通过**\n",
+        )
+        .expect("write product review");
+        let store = crate::state::TaskStore {
+            repo_root: repo_root.to_path_buf(),
+            task_dir: task_dir.clone(),
+            id: "feature-test".to_owned(),
+        };
+        let state = TaskState {
+            task_id: "feature-test".to_owned(),
+            task_type: "feature".to_owned(),
+            title: "Test".to_owned(),
+            phase: "review".to_owned(),
+            branch: "feat/test".to_owned(),
+            worktree: "/tmp/wt".to_owned(),
+            base_branch: "dev".to_owned(),
+            base_commit: "abc".to_owned(),
+            created_at: "now".to_owned(),
+            updated_at: "now".to_owned(),
+            attempts: BTreeMap::new(),
+            approvals: BTreeMap::new(),
+            gates: BTreeMap::new(),
+            github: Default::default(),
+            history: Vec::new(),
+        };
+        let prompt = build_prompt(&store, &config, &state, "reviewer").expect("prompt");
+        let _ = std::fs::remove_dir_all(&task_dir);
+        assert!(prompt.contains("### product-review.md"), "{prompt}");
+        assert!(prompt.contains("结论：**通过**"), "{prompt}");
     }
 }

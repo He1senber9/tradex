@@ -13,8 +13,8 @@ agent-team/
     agents.yaml          # 具名 Agent、负责路径与 Issue 路由/指派账号
     tools/opencode.yaml  # OpenCode CLI 适配配置
     tools/codex.yaml     # Codex CLI 适配配置
-  roles/                 # 7 个角色职责与边界
-  templates/             # brief/design/test-plan/review/release/handoff
+  roles/                 # 8 个角色职责与边界
+  templates/             # brief/design/test-plan/product-review/review/release/handoff
   schemas/               # 任务状态、门禁、工具、交接 JSON Schema
   src/                   # teamctl 控制平面实现
   tests/                 # 配置、状态机与临时 Git 仓库集成测试
@@ -116,7 +116,8 @@ Product Agent（**Nova**，ID: `product`）负责与用户多轮讨论并维护�
 ## PR 自动评审与 Issue 指派
 
 - `agents.yaml` 为角色配置具名 Agent（如 `Critic` 负责评审、`Forge`/`Mira` 负责
-  不同代码区域的实现），并记录可选 `github_login` 与负责路径 `areas`。
+  不同代码区域的实现、`Iris`/`product-manager` 负责 `product_review` 阶段 UI 审核且不参与
+  Issue 路径路由），并记录可选 `github_login` 与负责路径 `areas`。
 - `teamctl review pr <number> --tool <tool>` 会：
   1. 通过 `gh pr view/diff` 拉取 PR 元数据和 diff；
   2. 运行 Reviewer Agent，要求输出结构化 findings JSON；
@@ -203,11 +204,13 @@ cd E:\Work\Vann\tradex; teamctl pr auto --all --tool opencode
 
 ```text
 intake(product) -> planned(architect) -> approved(lead) -> implementing(implementer)
-  -> qa(qa) -> review(reviewer) -> ready_for_release(release) -> released(lead)
+  -> qa(qa) -> product_review(product-manager) -> review(reviewer)
+  -> ready_for_release(release) -> released(lead)
 ```
 
 - `planned` 离开前必须有 `design.md` 和 `design_review` 审批。
 - `qa` 必须有 `test-plan.md` 且 `feature` profile 门禁对当前工作区指纹通过。
+- `product_review` 必须有 `product-review.md`（Product Manager / Iris 只读审核本任务 UI 变更与受影响界面）；`task advance` 会校验报告结论为“通过”，结论缺失或含“需修改”时阻断进入 `review`；需修改时通过 `teamctl task retry` 退回 `implementing`（最多 3 次，计数记录在 `state.attempts.productReview`），存在未解决 P0/P1 不得进入 `review`。
 - `review` 必须有 `review.md`；失败可退回 `implementing`。
 - `ready_for_release` 必须有 `release.md`、`release_review` 审批，且门禁通过。
 - 退回次数上限 `max_attempts: 3`，超过后转人工处理。

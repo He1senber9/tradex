@@ -6,7 +6,7 @@
 
 ## 输入
 
-- `brief.md`、`design.md`、`test-plan.md`、`review.md`
+- `brief.md`、`design.md`、`test-plan.md`、`product-review.md`、`review.md`
 - 当前分支和门禁结果
 
 ## 职责

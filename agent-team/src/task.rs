@@ -317,6 +317,27 @@ pub fn advance_task(
             }
         }
     }
+    if current == "product_review" {
+        let report_path = store.artifact_path("product-review.md")?;
+        if report_path.is_file() {
+            let report = fs::read_to_string(&report_path)
+                .with_context(|| format!("读取产品审核报告失败: {}", report_path.display()))?;
+            match product_review_conclusion(&report) {
+                Some(conclusion)
+                    if conclusion.starts_with("通过") && !conclusion.contains("需修改") => {}
+                Some(conclusion) if conclusion.contains("需修改") => errors.push(format!(
+                    "product-review.md 结论为“需修改”，请执行 teamctl task retry {} 退回 implementing 修复",
+                    state.task_id
+                )),
+                Some(conclusion) => errors.push(format!(
+                    "product-review.md 结论必须为“通过”才能进入 review，当前结论: {conclusion}"
+                )),
+                None => errors.push(
+                    "product-review.md 缺少明确的“结论：通过 / 需修改”行".to_owned(),
+                ),
+            }
+        }
+    }
     let worktree = git::resolve_worktree(&store.repo_root, &state.worktree);
     errors.extend(gates::verify_state_gates(
         &state,
@@ -363,14 +384,15 @@ pub fn retry_task(
         format!("状态 {current} 不支持自动退回；请人工检查后通过 task advance 处理")
     })?;
     let max_attempts = state_config.max_attempts.unwrap_or(3);
-    let attempts = state.attempts.get(&current).copied().unwrap_or(0);
+    let attempt_key = attempt_key(&current);
+    let attempts = state.attempts.get(&attempt_key).copied().unwrap_or(0);
     if attempts >= max_attempts {
         bail!(
             "状态 {current} 已达到最大重试次数 {max_attempts}，需要人工介入（task advance 或人工修复）"
         );
     }
     let next_attempt = attempts + 1;
-    state.attempts.insert(current.clone(), next_attempt);
+    state.attempts.insert(attempt_key, next_attempt);
     let now = now_string();
     state.phase = target.clone();
     state.updated_at = now.clone();
@@ -456,9 +478,78 @@ pub fn slugify(title: &str) -> String {
     }
 }
 
+/// 解析 `product-review.md` 中 `结论：通过 / 需修改` 行的值。
+fn product_review_conclusion(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let stripped = trimmed.trim_start_matches(['-', '*', '+', '#', ' ']).trim();
+        let normalized = stripped.replace("**", "").replace('`', "");
+        let Some(rest) = normalized.trim().strip_prefix("结论") else {
+            continue;
+        };
+        let Some(value) = rest
+            .trim_start()
+            .strip_prefix('：')
+            .or_else(|| rest.trim_start().strip_prefix(':'))
+        else {
+            continue;
+        };
+        let value = value.trim();
+        if !value.is_empty() {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+/// 将 snake_case 状态名转换为 lowerCamelCase 尝试计数键；
+/// 单段状态名（如 `qa`、`review`）保持原样以兼容既有状态文件。
+fn attempt_key(state: &str) -> String {
+    let mut key = String::with_capacity(state.len());
+    let mut uppercase_next = false;
+    for ch in state.chars() {
+        if ch == '_' {
+            uppercase_next = true;
+            continue;
+        }
+        if uppercase_next {
+            key.extend(ch.to_uppercase());
+            uppercase_next = false;
+        } else {
+            key.push(ch);
+        }
+    }
+    key
+}
+
 #[cfg(test)]
 mod tests {
-    use super::slugify;
+    use super::{attempt_key, product_review_conclusion, slugify};
+
+    #[test]
+    fn attempt_keys_convert_snake_case_to_lower_camel_case() {
+        assert_eq!(attempt_key("qa"), "qa");
+        assert_eq!(attempt_key("review"), "review");
+        assert_eq!(attempt_key("product_review"), "productReview");
+        assert_eq!(attempt_key("ready_for_release"), "readyForRelease");
+    }
+
+    #[test]
+    fn parses_product_review_conclusion_line() {
+        assert_eq!(
+            product_review_conclusion("# 产品审核报告\n\n- 结论：**通过**\n").as_deref(),
+            Some("通过")
+        );
+        assert_eq!(
+            product_review_conclusion("结论: 需修改\n").as_deref(),
+            Some("需修改")
+        );
+        assert_eq!(
+            product_review_conclusion("- 结论：通过 / 需修改\n").as_deref(),
+            Some("通过 / 需修改")
+        );
+        assert_eq!(product_review_conclusion("# 产品审核报告\n"), None);
+    }
 
     #[test]
     fn slugifies_ascii_titles_and_falls_back_for_non_ascii() {

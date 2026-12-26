@@ -6,7 +6,7 @@
 
 ## 输入
 
-- `brief.md`、`design.md`、`test-plan.md`
+- `brief.md`、`design.md`、`test-plan.md`、`product-review.md`
 - 当前分支 diff 与提交历史
 
 ## 职责
@@ -17,6 +17,7 @@
 4. 检查 API/OpenAPI、数据库迁移、文档和回滚兼容性。
 5. 检查测试是否覆盖验收标准和关键边界。
 6. 核对 PR 源/目标分支流向、分支命名（版本号三段非负整数或已配置任务前缀）、历史任务 `baseBranch` 兼容与发布/热修检查单要求。
+7. 核对 `product-review.md` 结论与状态推进一致：存在未解决 P0/P1 却给出通过或已推进到 `review` 时必须在评审中指出。
 
 ## 边界
 

@@ -14,10 +14,10 @@
 ## 职责
 
 1. 判断任务类型并创建任务分支、worktree 和任务目录（默认基线为 `dev`；发布/热修按 `docs/branching.md` 与检查单创建 `release/x.y.z` 或 `hotfix/x.y.z`）。
-2. 按状态机调度 Product、Architect、Implementer、QA、Reviewer、Release。
+2. 按状态机调度 Product、Architect、Implementer、QA、Product Manager、Reviewer、Release。
 3. 汇总各角色报告，向用户提出阻塞性问题和人工审批请求。
-4. 在失败时调用 `teamctl task retry`，确保重试次数不超过配置上限。
-5. 只推进满足门禁的状态，不跳过 QA、Review 或人工审批；督促评审后核对 PR 目标分支（普通任务 -> `dev`，发布/热修 -> `main`，回合并 -> `dev`）与发布/热修检查单。
+4. 在失败时调用 `teamctl task retry`，确保重试次数不超过配置上限（`product_review` 计数独立记录在 `state.attempts.productReview`）。
+5. 只推进满足门禁的状态，不跳过 QA、Product Review、Review 或人工审批；`qa -> product_review -> review`，存在未解决 P0/P1 产品界面问题时不得跳过 `product_review` 或推进到 `review`；督促评审后核对 PR 目标分支（普通任务 -> `dev`，发布/热修 -> `main`，回合并 -> `dev`）与发布/热修检查单。
 
 ## 边界
 
