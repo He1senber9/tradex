@@ -38,6 +38,25 @@ test("shared protocol documents main/dev branch model and protected pushes", () 
   assert.match(teamYaml, /^\s+production: main$/m);
 });
 
+test("shared protocol documents product-manager UI review stage", () => {
+  const shared = readFileSync(resolve(root, "shared/team-intake.md"), "utf8");
+  for (const fragment of [
+    "product-manager",
+    "product_review",
+    "product-review.md",
+    "Product Manager",
+    "productReview",
+  ]) {
+    assert.ok(shared.includes(fragment), `shared protocol missing: ${fragment}`);
+  }
+  const teamYaml = readFileSync(resolve(root, "../config/team.yaml"), "utf8");
+  assert.match(teamYaml, /^  product_review:$/m);
+  assert.match(teamYaml, /^\s+owner: product-manager$/m);
+  const agentsYaml = readFileSync(resolve(root, "../config/agents.yaml"), "utf8");
+  assert.match(agentsYaml, /^\s+- id: product-manager$/m);
+  assert.match(agentsYaml, /^\s+name: Iris$/m);
+});
+
 test("codex, claude-code and pi manifests are valid and reference expected resources", () => {
   const codexPlugin = JSON.parse(
     readFileSync(resolve(root, "codex/plugins/agents-team/.codex-plugin/plugin.json"), "utf8"),

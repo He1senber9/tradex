@@ -8,6 +8,7 @@ argument-hint: "<需求>"
 ## 硬性规则
 
 - 你只负责受理、编排和汇报，不直接修改业务代码。业务实现只能由 `implementer` 角色在独立任务分支和 worktree 中完成。
+- Product Manager（Iris，ID: `product-manager`）默认只读，只负责 `product_review` 阶段的 UI 审核并写入 `product-review.md`，不修改业务代码、配置或测试。
 - 不在 `main`、`dev` 等长期分支直接开发或提交，不手改 `state.json`，不绕过 `teamctl` 门禁。
 - 不读取或输出 `.env`、密钥、Token、凭证。
 - 不推送 `main`/`dev` 等长期分支、不 force push、不自动合并主干或生产分支 PR；`release/x.y.z`/`hotfix/x.y.z` 合入 `main` 与 `main -> dev` 回合并必须人工按检查单处理。
@@ -50,7 +51,9 @@ argument-hint: "<需求>"
    - `teamctl run <task-id> --tool <tool> --role implementer` 完成实现与提交。
    - `teamctl task advance <task-id>` 进入 `qa`。
    - `teamctl run <task-id> --tool <tool> --role qa`，然后 `teamctl gate run <task-id>`；若失败或 QA 退回，使用 `teamctl task retry <task-id> --reason "..."` 回到 `implementing` 并在重试上限内继续。
-   - QA 和门禁通过后 `teamctl task advance <task-id>` 进入 `review`。
+   - QA 和门禁通过后 `teamctl task advance <task-id>` 进入 `product_review`。
+   - `teamctl run <task-id> --tool <tool> --role product-manager`，由 Product Manager（Iris）审核本任务 UI 变更与受影响界面并写入 `product-review.md`；结论“需修改”或存在未解决 P0/P1 时执行 `teamctl task retry <task-id> --reason "..."` 退回 `implementing`（最多 3 次，计数记录在 `state.attempts.productReview`），修复后重新 `qa -> product_review`。
+   - 产品审核通过后 `teamctl task advance <task-id>` 进入 `review`。
    - `teamctl run <task-id> --tool <tool> --role reviewer`；若结论为需修改则 `teamctl task retry` 退回实现。
    - 评审通过后 `teamctl task advance <task-id>` 进入 `ready_for_release`。
    - `teamctl run <task-id> --tool <tool> --role release`，生成 `release.md`。

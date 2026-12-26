@@ -8,7 +8,7 @@ const root = dirname(fileURLToPath(import.meta.url));
 const body = readFileSync(resolve(root, "shared/team-intake.md"), "utf8").trimEnd();
 
 const skillDescription =
-  "将用户需求交给 Tradex Agents Team 自动受理与编排：创建任务分支/worktree、通过 teamctl 调度 Product、Architect、Implementer、QA、Reviewer、Release，并保留人工审批与门禁。";
+  "将用户需求交给 Tradex Agents Team 自动受理与编排：创建任务分支/worktree、通过 teamctl 调度 Product、Architect、Implementer、QA、Product Manager、Reviewer、Release，并保留人工审批与门禁。";
 
 const skill = `---
 name: team

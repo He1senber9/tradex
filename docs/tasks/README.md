@@ -9,6 +9,7 @@ docs/tasks/<task-id>/
   brief.md       # Product Agent（Nova）与用户讨论确认后的标准需求文档
   design.md      # Architect 产物
   test-plan.md   # QA 产物
+  product-review.md # Product Manager（Iris）UI 审核报告
   review.md      # Reviewer 产物
   release.md     # Release 产物
   handoffs/      # 角色交接报告
