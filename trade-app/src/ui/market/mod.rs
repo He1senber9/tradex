@@ -120,9 +120,10 @@ const TICKER_LATEST_PRICE_WIDTH: f32 = 144.0;
 ///
 /// 设计估算 212px（允许区间 204–216px）；为在 960×760 最小窗口同时保留
 /// 336px 图表工作区、底部面板常规 ≥64px 与告警横幅下 ≥32px，页面根纵向
-/// 内边距取 8px、根间距取 3px，面板最终取区间下限 204px。参数组保持
-/// 分隔线 + 双侧 6px 间距，买卖按钮保持 36px，信息行保持 14px。
-const TRADE_PANEL_HEIGHT: f32 = 204.0;
+/// 内边距取 6px、根间距取 3px，面板取 208px，使内容在面板内保留跨平台
+/// 字体/控件度量差异所需的纵向余量。参数组保持分隔线 + 双侧 6px 间距，
+/// 买卖按钮保持 36px，信息行保持 14px。
+const TRADE_PANEL_HEIGHT: f32 = 208.0;
 /// 设计允许的交易面板最终高度区间（含边界）。
 #[cfg(test)]
 const TRADE_PANEL_MIN_HEIGHT: f32 = 204.0;
@@ -2237,6 +2238,7 @@ impl MarketPanel {
             .flex_1()
             .min_w_0()
             .truncate()
+            .line_height(relative(1.0))
             .text_size(px(ORDER_BOOK_PRICE_FONT_SIZE))
             .text_color(price_color)
             .child(price_text);
@@ -2259,6 +2261,7 @@ impl MarketPanel {
             .min_w_0()
             .max_w(px(88.))
             .truncate()
+            .line_height(relative(1.0))
             .text_size(px(ORDER_BOOK_SPREAD_FONT_SIZE))
             .text_color(muted)
             .child(spread);
@@ -2284,6 +2287,7 @@ impl MarketPanel {
             .gap_2()
             .items_center()
             .justify_between()
+            .overflow_hidden()
             .rounded_sm()
             .border_1()
             .border_color(price_color.opacity(0.2))
@@ -3931,9 +3935,9 @@ impl Render for MarketPanel {
                 .map(str::to_owned);
 
         // 纵向内边距与根间距为 960×760 下的整体布局预算服务：
-        // 在保留 336px 工作区、底部面板 ≥64px/告警 ≥32px 与 204px 交易面板
-        // （设计允许区间 204–216px）的前提下最大化主内容可用高度。
-        let mut root = v_flex().size_full().px_4().py(px(8.)).gap(px(3.));
+        // 在保留 336px 工作区、底部面板 ≥64px/告警 ≥32px 与 208px 交易面板
+        // （设计允许区间 204–216px）的前提下，将面板内纵向余量留给内容。
+        let mut root = v_flex().size_full().px_4().py(px(6.)).gap(px(3.));
         if has_exchange {
             // 实时行情与 K 线依赖服务端代理外部行情源；未登录时也可通过公开
             // 接口默认展示 BTC/USDT 行情图。
@@ -3994,14 +3998,15 @@ mod tests {
         ORDER_BOOK_MAX_VISIBLE_LEVELS, ORDER_BOOK_PRICE_FONT_SIZE, ORDER_BOOK_PRICE_ROW_HEIGHT,
         ORDER_BOOK_SPREAD_FONT_SIZE, OrderBookLiveState, TICKER_LATEST_PRICE_FONT_SIZE,
         TICKER_LATEST_PRICE_WIDTH, TICKER_OTHER_VALUE_FONT_SIZE, TRADE_PANEL_HEIGHT,
-        TRADE_PANEL_MAX_HEIGHT, TRADE_PANEL_MIN_HEIGHT, TRADE_PARAM_GROUP_GAP,
-        TRADE_PERCENT_BUTTON_WIDTH, TickerBanner, TickerBarStatus, TradeOrderType, TradeSide,
-        compact_number, compact_quantity, cumulative_depths, current_position_text,
-        default_trade_price, depth_ratio, exchange_alert_message, fetch_all_pending_orders,
-        fetch_all_positions, format_change_percent, market_chart_height, order_book_live_state,
-        order_book_visible_levels, order_side_label, order_status_label, position_direction,
-        should_apply_listing_response, ticker_banner, ticker_bar_status, trade_estimated_fee_text,
-        trade_max_buy_quantity, trade_order_price, trade_order_value_text, visible_exchange_alert,
+        TRADE_PANEL_MAX_HEIGHT, TRADE_PANEL_MIN_HEIGHT, TRADE_PANEL_PADDING_Y,
+        TRADE_PARAM_GROUP_GAP, TRADE_PERCENT_BUTTON_WIDTH, TickerBanner, TickerBarStatus,
+        TradeOrderType, TradeSide, compact_number, compact_quantity, cumulative_depths,
+        current_position_text, default_trade_price, depth_ratio, exchange_alert_message,
+        fetch_all_pending_orders, fetch_all_positions, format_change_percent, market_chart_height,
+        order_book_live_state, order_book_visible_levels, order_side_label, order_status_label,
+        position_direction, should_apply_listing_response, ticker_banner, ticker_bar_status,
+        trade_estimated_fee_text, trade_max_buy_quantity, trade_order_price,
+        trade_order_value_text, visible_exchange_alert,
     };
     use crate::app::{MarketTab, Page, TradeApp};
     use crate::gateway::{HttpGateway, OrderGateway, PositionGateway};
@@ -4841,6 +4846,19 @@ mod tests {
                 ));
             }
         }
+        // 固定高度卡片内为跨平台字形/控件度量差异保留最小纵向余量，避免贴边裁切。
+        let content_top = row_bounds[0].origin.y.as_f32();
+        let content_bottom = row_bounds[row_bounds.len() - 1].origin.y.as_f32()
+            + row_bounds[row_bounds.len() - 1].size.height.as_f32();
+        let content_height = content_bottom - content_top;
+        let available_content_height =
+            panel_bounds.size.height.as_f32() - TRADE_PANEL_PADDING_Y * 2.0;
+        let vertical_slack = available_content_height - content_height;
+        if vertical_slack < 4.0 {
+            return Err(format!(
+                "{label} trade panel content height {content_height:.1}px left only {vertical_slack:.1}px vertical slack inside {available_content_height:.1}px content area"
+            ));
+        }
 
         // 参数行按组分隔：相邻参数行之间应有足够间距并存在贯穿参数区宽度的分隔线。
         for index in 0..3 {
@@ -5451,9 +5469,21 @@ mod tests {
         let price_text_bounds =
             price_text_bounds.ok_or_else(|| format!("{label} did not expose price text bounds"))?;
         require_bounds_contained(price_row, price_text_bounds, &format!("{label} price text"))?;
+        if price_text_bounds.size.height.as_f32() > ORDER_BOOK_PRICE_FONT_SIZE + 2.0 {
+            return Err(format!(
+                "{label} order book price text line height {:.1}px exceeded font size {ORDER_BOOK_PRICE_FONT_SIZE:.1}px plus tolerance",
+                price_text_bounds.size.height.as_f32()
+            ));
+        }
         let spread_bounds =
             spread_bounds.ok_or_else(|| format!("{label} did not expose spread bounds"))?;
         require_bounds_contained(price_row, spread_bounds, &format!("{label} spread"))?;
+        if spread_bounds.size.height.as_f32() > ORDER_BOOK_SPREAD_FONT_SIZE + 2.0 {
+            return Err(format!(
+                "{label} order book spread text line height {:.1}px exceeded font size {ORDER_BOOK_SPREAD_FONT_SIZE:.1}px plus tolerance",
+                spread_bounds.size.height.as_f32()
+            ));
+        }
         let price_text = price_text.unwrap_or_default();
         let spread_text = spread_text.unwrap_or_default();
         if price_text.contains("NaN") || spread_text.contains("NaN") {
