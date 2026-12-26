@@ -233,6 +233,29 @@ if (args[0] === 'issue' && args[1] === 'create') {
     .expect("state");
     assert_eq!(missing_review_state["phase"], "product_review");
 
+    // 报告缺少结论或结论为“需修改”时同样禁止进入 review，阶段保持不变
+    fs::write(task_dir.join("product-review.md"), "# product review\n")
+        .expect("write product review without conclusion");
+    let missing_conclusion = run_teamctl(&worktree, &["task", "advance", "feature-test"]);
+    assert!(!missing_conclusion.status.success());
+    let stderr = String::from_utf8_lossy(&missing_conclusion.stderr);
+    assert!(stderr.contains("结论"), "{stderr}");
+    fs::write(
+        task_dir.join("product-review.md"),
+        "# product review\n\n- 结论：**需修改**\n",
+    )
+    .expect("write product review requesting changes");
+    let needs_changes = run_teamctl(&worktree, &["task", "advance", "feature-test"]);
+    assert!(!needs_changes.status.success());
+    let stderr = String::from_utf8_lossy(&needs_changes.stderr);
+    assert!(stderr.contains("需修改"), "{stderr}");
+    let blocked_review_state = serde_json::from_str::<serde_json::Value>(&run_teamctl_ok(
+        &worktree,
+        &["task", "status", "feature-test", "--json"],
+    ))
+    .expect("state");
+    assert_eq!(blocked_review_state["phase"], "product_review");
+
     // product_review 需修改退回 implementing，独立记录 attempts.productReview，最多 3 次
     for attempt in 1..=3 {
         run_teamctl_ok(

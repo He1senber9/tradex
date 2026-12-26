@@ -781,7 +781,13 @@ fn build_review_prompt(
     if let Some(task_id) = task_id {
         prompt.push_str(&format!("- 关联任务: `{task_id}`\n"));
         let task_dir = repo_root.join("docs/tasks").join(task_id);
-        for artifact in ["brief.md", "design.md", "test-plan.md", "release.md"] {
+        for artifact in [
+            "brief.md",
+            "design.md",
+            "test-plan.md",
+            "product-review.md",
+            "release.md",
+        ] {
             let path = task_dir.join(artifact);
             if path.is_file() {
                 prompt.push_str(&format!("- 任务上下文: `{}`\n", relative(&path)));
@@ -874,9 +880,11 @@ fn format_task_line(state: &TaskState) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ReviewDocument, build_review_body, github_review_event, is_self_review_rejection,
-        normalize_and_validate,
+        ReviewDocument, ReviewScope, build_review_body, build_review_prompt, github_review_event,
+        is_self_review_rejection, normalize_and_validate,
     };
+    use crate::config::ConfigBundle;
+    use std::{fs, path::Path};
 
     #[test]
     fn detects_git_hub_self_review_rejections() {
@@ -927,5 +935,50 @@ mod tests {
         assert!(body.contains("Critic"));
         document.findings[0].severity = "BAD".to_owned();
         assert!(normalize_and_validate(&mut document).is_err());
+    }
+
+    #[test]
+    fn review_prompt_lists_product_review_artifact_context() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let config = ConfigBundle::load(repo_root).expect("load config");
+        let root =
+            std::env::temp_dir().join(format!("teamctl-review-prompt-{}", uuid::Uuid::new_v4()));
+        let task_dir = root.join("docs/tasks/feature-test");
+        fs::create_dir_all(root.join("agent-team/roles")).expect("create role dir");
+        fs::create_dir_all(&task_dir).expect("create task dir");
+        fs::write(root.join("agent-team/roles/reviewer.md"), "# Reviewer\n")
+            .expect("write reviewer role");
+        fs::write(
+            task_dir.join("product-review.md"),
+            "# 产品审核报告\n\n- 结论：**通过**\n",
+        )
+        .expect("write product review");
+        let meta = serde_json::json!({
+            "title": "Test PR",
+            "url": "https://example.com/pull/1",
+            "headRefName": "feat/test",
+            "headRefOid": "abc123"
+        });
+        let prompt = build_review_prompt(
+            &root,
+            &config,
+            Some("feature-test"),
+            1,
+            "Critic",
+            "reviewer",
+            &meta,
+            &root.join("meta.json"),
+            &root.join("diff.patch"),
+            &root.join("findings.json"),
+            &ReviewScope::Full,
+        )
+        .expect("review prompt");
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            prompt.contains("docs/tasks/feature-test/product-review.md"),
+            "{prompt}"
+        );
     }
 }

@@ -210,7 +210,7 @@ intake(product) -> planned(architect) -> approved(lead) -> implementing(implemen
 
 - `planned` 离开前必须有 `design.md` 和 `design_review` 审批。
 - `qa` 必须有 `test-plan.md` 且 `feature` profile 门禁对当前工作区指纹通过。
-- `product_review` 必须有 `product-review.md`（Product Manager / Iris 只读审核本任务 UI 变更与受影响界面）；需修改时通过 `teamctl task retry` 退回 `implementing`（最多 3 次，计数记录在 `state.attempts.productReview`），存在未解决 P0/P1 不得进入 `review`。
+- `product_review` 必须有 `product-review.md`（Product Manager / Iris 只读审核本任务 UI 变更与受影响界面）；`task advance` 会校验报告结论为“通过”，结论缺失或含“需修改”时阻断进入 `review`；需修改时通过 `teamctl task retry` 退回 `implementing`（最多 3 次，计数记录在 `state.attempts.productReview`），存在未解决 P0/P1 不得进入 `review`。
 - `review` 必须有 `review.md`；失败可退回 `implementing`。
 - `ready_for_release` 必须有 `release.md`、`release_review` 审批，且门禁通过。
 - 退回次数上限 `max_attempts: 3`，超过后转人工处理。
