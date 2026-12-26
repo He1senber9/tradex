@@ -118,9 +118,16 @@ const TICKER_OTHER_VALUE_FONT_SIZE: f32 = 14.0;
 const TICKER_LATEST_PRICE_WIDTH: f32 = 144.0;
 /// 买入/卖出面板固定高度（四行参数区 + 双大按钮 + 信息行）。
 ///
-/// 受 960×760 最小窗口下图表工作区 336px 与底部面板 ≥64px 预算约束，
-/// 在保留参数组分隔线 + 双侧 6px 间距的前提下压缩卡片内边距与行间距。
-const TRADE_PANEL_HEIGHT: f32 = 185.0;
+/// 设计估算 212px（允许区间 204–216px）；为在 960×760 最小窗口同时保留
+/// 336px 图表工作区、底部面板常规 ≥64px 与告警横幅下 ≥32px，页面根纵向
+/// 内边距取 8px、根间距取 3px，面板最终取区间下限 204px。参数组保持
+/// 分隔线 + 双侧 6px 间距，买卖按钮保持 36px，信息行保持 14px。
+const TRADE_PANEL_HEIGHT: f32 = 204.0;
+/// 设计允许的交易面板最终高度区间（含边界）。
+#[cfg(test)]
+const TRADE_PANEL_MIN_HEIGHT: f32 = 204.0;
+#[cfg(test)]
+const TRADE_PANEL_MAX_HEIGHT: f32 = 216.0;
 /// 交易面板参数标签列宽。
 const TRADE_PARAM_LABEL_WIDTH: f32 = 96.0;
 /// 交易面板相邻参数组之间的垂直间距（与分隔线共同形成分组）。
@@ -132,8 +139,8 @@ const TRADE_PERCENT_BUTTON_WIDTH: f32 = 56.0;
 /// 交易面板比例按钮间距。
 const TRADE_PERCENT_GAP: f32 = 4.0;
 /// 交易面板卡片内主区块间距与上下内边距。
-const TRADE_PANEL_GAP: f32 = 3.0;
-const TRADE_PANEL_PADDING_Y: f32 = 1.0;
+const TRADE_PANEL_GAP: f32 = 6.0;
+const TRADE_PANEL_PADDING_Y: f32 = 4.0;
 /// 图表工作区最小高度，保证最小窗口下主图、成交量与 MACD/RSI 副图均可用。
 ///
 /// 图表卡片 chrome 为 118px，受限主体高度（166..268px）下主图保持 40px、
@@ -411,7 +418,7 @@ struct ChartLayoutProbe {
     order_book_price_text_bounds: Option<Bounds<Pixels>>,
     order_book_spread_bounds: Option<Bounds<Pixels>>,
     order_book_price_font_size: f32,
-    order_book_level_font_size: f32,
+    order_book_level_font_sizes: Vec<f32>,
     order_book_spread_font_size: f32,
     order_book_price_text: Option<String>,
     order_book_spread_text: Option<String>,
@@ -1232,6 +1239,42 @@ impl MarketPanel {
             probe.ticker_latest_price_bounds = None;
             probe.ticker_latest_price_text = None;
         }
+        #[cfg(test)]
+        let stat = {
+            let probe = self.chart_layout_probe.clone();
+            move |label: &'static str,
+                  value: String,
+                  value_color: Hsla,
+                  label_color: Hsla,
+                  value_font_size: f32,
+                  slot_width: Option<f32>| {
+                market_stat_probed(
+                    label,
+                    value,
+                    value_color,
+                    label_color,
+                    value_font_size,
+                    slot_width,
+                    probe.clone(),
+                )
+            }
+        };
+        #[cfg(not(test))]
+        let stat = |label: &'static str,
+                    value: String,
+                    value_color: Hsla,
+                    label_color: Hsla,
+                    value_font_size: f32,
+                    slot_width: Option<f32>| {
+            market_stat(
+                label,
+                value,
+                value_color,
+                label_color,
+                value_font_size,
+                slot_width,
+            )
+        };
         let label = format!("{} · {}", self.venue_label, self.display_symbol);
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
@@ -1282,7 +1325,7 @@ impl MarketPanel {
                     ChangeTone::Neutral => muted,
                 };
                 let latest_price_value = ticker.price.to_string();
-                let latest_price = market_stat(
+                let latest_price = stat(
                     "最新价",
                     latest_price_value.clone(),
                     foreground,
@@ -1293,20 +1336,14 @@ impl MarketPanel {
                 #[cfg(test)]
                 let latest_price = {
                     let probe = self.chart_layout_probe.clone();
-                    {
-                        let mut probe = probe.borrow_mut();
-                        probe
-                            .ticker_stat_font_sizes
-                            .push(("最新价".to_owned(), TICKER_LATEST_PRICE_FONT_SIZE));
-                        probe.ticker_latest_price_text = Some(latest_price_value.clone());
-                    }
+                    probe.borrow_mut().ticker_latest_price_text = Some(latest_price_value.clone());
                     latest_price.on_prepaint(move |bounds, _, _| {
                         probe.borrow_mut().ticker_latest_price_bounds = Some(bounds);
                     })
                 };
                 bar = bar
                     .child(latest_price)
-                    .child(market_stat(
+                    .child(stat(
                         "24h 涨跌",
                         change,
                         change_color,
@@ -1314,7 +1351,7 @@ impl MarketPanel {
                         TICKER_OTHER_VALUE_FONT_SIZE,
                         None,
                     ))
-                    .child(market_stat(
+                    .child(stat(
                         "更新于",
                         format!("{} UTC", ticker.updated_at.format("%H:%M:%S")),
                         muted,
@@ -1322,19 +1359,9 @@ impl MarketPanel {
                         TICKER_OTHER_VALUE_FONT_SIZE,
                         None,
                     ));
-                #[cfg(test)]
-                {
-                    let mut probe = self.chart_layout_probe.borrow_mut();
-                    probe
-                        .ticker_stat_font_sizes
-                        .push(("24h 涨跌".to_owned(), TICKER_OTHER_VALUE_FONT_SIZE));
-                    probe
-                        .ticker_stat_font_sizes
-                        .push(("更新于".to_owned(), TICKER_OTHER_VALUE_FONT_SIZE));
-                }
             }
             TickerBanner::Failed => {
-                let latest_price = market_stat(
+                let latest_price = stat(
                     "最新价",
                     "--".to_owned(),
                     muted,
@@ -1345,18 +1372,12 @@ impl MarketPanel {
                 #[cfg(test)]
                 let latest_price = {
                     let probe = self.chart_layout_probe.clone();
-                    {
-                        let mut probe = probe.borrow_mut();
-                        probe
-                            .ticker_stat_font_sizes
-                            .push(("最新价".to_owned(), TICKER_LATEST_PRICE_FONT_SIZE));
-                        probe.ticker_latest_price_text = Some("--".to_owned());
-                    }
+                    probe.borrow_mut().ticker_latest_price_text = Some("--".to_owned());
                     latest_price.on_prepaint(move |bounds, _, _| {
                         probe.borrow_mut().ticker_latest_price_bounds = Some(bounds);
                     })
                 };
-                bar = bar.child(latest_price).child(market_stat(
+                bar = bar.child(latest_price).child(stat(
                     "24h 涨跌",
                     "--".to_owned(),
                     muted,
@@ -1364,16 +1385,9 @@ impl MarketPanel {
                     TICKER_OTHER_VALUE_FONT_SIZE,
                     None,
                 ));
-                #[cfg(test)]
-                {
-                    self.chart_layout_probe
-                        .borrow_mut()
-                        .ticker_stat_font_sizes
-                        .push(("24h 涨跌".to_owned(), TICKER_OTHER_VALUE_FONT_SIZE));
-                }
             }
             TickerBanner::Loading => {
-                bar = bar.child(market_stat(
+                bar = bar.child(stat(
                     "状态",
                     "正在获取实时行情...".to_owned(),
                     muted,
@@ -1381,13 +1395,6 @@ impl MarketPanel {
                     TICKER_OTHER_VALUE_FONT_SIZE,
                     None,
                 ));
-                #[cfg(test)]
-                {
-                    self.chart_layout_probe
-                        .borrow_mut()
-                        .ticker_stat_font_sizes
-                        .push(("状态".to_owned(), TICKER_OTHER_VALUE_FONT_SIZE));
-                }
             }
         }
 
@@ -2038,9 +2045,9 @@ impl MarketPanel {
             probe.order_book_price_row_bounds = None;
             probe.order_book_price_text_bounds = None;
             probe.order_book_spread_bounds = None;
-            probe.order_book_price_font_size = ORDER_BOOK_PRICE_FONT_SIZE;
-            probe.order_book_level_font_size = ORDER_BOOK_LEVEL_FONT_SIZE;
-            probe.order_book_spread_font_size = ORDER_BOOK_SPREAD_FONT_SIZE;
+            probe.order_book_price_font_size = 0.0;
+            probe.order_book_level_font_sizes.clear();
+            probe.order_book_spread_font_size = 0.0;
             probe.order_book_price_text = None;
             probe.order_book_spread_text = None;
         }
@@ -2129,14 +2136,31 @@ impl MarketPanel {
         let mut asks = v_flex().w_full().flex_none().gap_0();
         for index in (0..ask_count).rev() {
             let ratio = depth_ratio(ask_depths[index], max_depth);
-            let row = order_book_row(
-                &book.asks[index],
-                ask_color,
-                muted,
-                ask_color,
-                ratio,
-                ask_depths[index],
-            );
+            let row = {
+                #[cfg(test)]
+                {
+                    order_book_row_probed(
+                        &book.asks[index],
+                        ask_color,
+                        muted,
+                        ask_color,
+                        ratio,
+                        ask_depths[index],
+                        self.chart_layout_probe.clone(),
+                    )
+                }
+                #[cfg(not(test))]
+                {
+                    order_book_row(
+                        &book.asks[index],
+                        ask_color,
+                        muted,
+                        ask_color,
+                        ratio,
+                        ask_depths[index],
+                    )
+                }
+            };
             #[cfg(test)]
             let row = {
                 let probe = self.chart_layout_probe.clone();
@@ -2149,14 +2173,31 @@ impl MarketPanel {
         let mut bids = v_flex().w_full().flex_none().gap_0();
         for index in 0..bid_count {
             let ratio = depth_ratio(bid_depths[index], max_depth);
-            let row = order_book_row(
-                &book.bids[index],
-                bid_color,
-                muted,
-                bid_color,
-                ratio,
-                bid_depths[index],
-            );
+            let row = {
+                #[cfg(test)]
+                {
+                    order_book_row_probed(
+                        &book.bids[index],
+                        bid_color,
+                        muted,
+                        bid_color,
+                        ratio,
+                        bid_depths[index],
+                        self.chart_layout_probe.clone(),
+                    )
+                }
+                #[cfg(not(test))]
+                {
+                    order_book_row(
+                        &book.bids[index],
+                        bid_color,
+                        muted,
+                        bid_color,
+                        ratio,
+                        bid_depths[index],
+                    )
+                }
+            };
             #[cfg(test)]
             let row = {
                 let probe = self.chart_layout_probe.clone();
@@ -2201,8 +2242,15 @@ impl MarketPanel {
         #[cfg(test)]
         let price_text = {
             let probe = self.chart_layout_probe.clone();
-            price_text.on_prepaint(move |bounds, _, _| {
-                probe.borrow_mut().order_book_price_text_bounds = Some(bounds);
+            price_text.on_prepaint(move |bounds, window, _| {
+                let font_size = window
+                    .text_style()
+                    .font_size
+                    .to_pixels(window.rem_size())
+                    .as_f32();
+                let mut probe = probe.borrow_mut();
+                probe.order_book_price_text_bounds = Some(bounds);
+                probe.order_book_price_font_size = font_size;
             })
         };
         let spread = div()
@@ -2216,8 +2264,15 @@ impl MarketPanel {
         #[cfg(test)]
         let spread = {
             let probe = self.chart_layout_probe.clone();
-            spread.on_prepaint(move |bounds, _, _| {
-                probe.borrow_mut().order_book_spread_bounds = Some(bounds);
+            spread.on_prepaint(move |bounds, window, _| {
+                let font_size = window
+                    .text_style()
+                    .font_size
+                    .to_pixels(window.rem_size())
+                    .as_f32();
+                let mut probe = probe.borrow_mut();
+                probe.order_book_spread_bounds = Some(bounds);
+                probe.order_book_spread_font_size = font_size;
             })
         };
         let price_row = h_flex()
@@ -2628,7 +2683,7 @@ impl MarketPanel {
         let buy_button = Button::new("trade-side-buy")
             .success()
             .label("买入")
-            .h(px(32.))
+            .h(px(36.))
             .w_full()
             .on_click(
                 cx.listener(|panel, _: &ClickEvent, window: &mut Window, cx| {
@@ -2638,7 +2693,7 @@ impl MarketPanel {
         let sell_button = Button::new("trade-side-sell")
             .danger()
             .label("卖出")
-            .h(px(32.))
+            .h(px(36.))
             .w_full()
             .on_click(
                 cx.listener(|panel, _: &ClickEvent, window: &mut Window, cx| {
@@ -2688,7 +2743,7 @@ impl MarketPanel {
             .flex_none()
             .items_center()
             .gap_2()
-            .h(px(12.))
+            .h(px(14.))
             .text_xs()
             .line_height(relative(1.0))
             .text_color(muted)
@@ -3471,6 +3526,7 @@ fn position_direction(quantity: i64) -> &'static str {
     }
 }
 
+#[cfg(not(test))]
 fn order_book_row(
     level: &ExchangeOrderBookLevel,
     price_color: Hsla,
@@ -3478,6 +3534,62 @@ fn order_book_row(
     depth_color: Hsla,
     depth_ratio: f32,
     cumulative: Decimal,
+) -> gpui_kit::Div {
+    order_book_row_with_text_decorator(
+        level,
+        price_color,
+        quantity_color,
+        depth_color,
+        depth_ratio,
+        cumulative,
+        |text| text,
+    )
+}
+
+/// 测试构建：与 [`order_book_row`] 使用同一渲染实现，并在实际档位文本 prepaint 时
+/// 从窗口解析后的文本样式读取字号。
+#[cfg(test)]
+fn order_book_row_probed(
+    level: &ExchangeOrderBookLevel,
+    price_color: Hsla,
+    quantity_color: Hsla,
+    depth_color: Hsla,
+    depth_ratio: f32,
+    cumulative: Decimal,
+    probe: Rc<RefCell<ChartLayoutProbe>>,
+) -> gpui_kit::Div {
+    order_book_row_with_text_decorator(
+        level,
+        price_color,
+        quantity_color,
+        depth_color,
+        depth_ratio,
+        cumulative,
+        move |text| {
+            let probe = probe.clone();
+            text.on_prepaint(move |_, window, _| {
+                let font_size = window
+                    .text_style()
+                    .font_size
+                    .to_pixels(window.rem_size())
+                    .as_f32();
+                probe
+                    .borrow_mut()
+                    .order_book_level_font_sizes
+                    .push(font_size);
+            })
+        },
+    )
+}
+
+fn order_book_row_with_text_decorator(
+    level: &ExchangeOrderBookLevel,
+    price_color: Hsla,
+    quantity_color: Hsla,
+    depth_color: Hsla,
+    depth_ratio: f32,
+    cumulative: Decimal,
+    decorate_text: impl Fn(gpui_kit::Div) -> gpui_kit::Div,
 ) -> gpui_kit::Div {
     h_flex()
         .relative()
@@ -3499,7 +3611,7 @@ fn order_book_row(
                 .rounded_sm()
                 .bg(depth_color.opacity(0.18)),
         )
-        .child(
+        .child(decorate_text(
             div()
                 .flex_1()
                 .min_w_0()
@@ -3507,8 +3619,8 @@ fn order_book_row(
                 .text_size(px(ORDER_BOOK_LEVEL_FONT_SIZE))
                 .text_color(price_color)
                 .child(compact_number(level.price)),
-        )
-        .child(
+        ))
+        .child(decorate_text(
             div()
                 .flex_1()
                 .min_w_0()
@@ -3517,8 +3629,8 @@ fn order_book_row(
                 .text_size(px(ORDER_BOOK_LEVEL_FONT_SIZE))
                 .text_color(quantity_color)
                 .child(compact_quantity(level.quantity)),
-        )
-        .child(
+        ))
+        .child(decorate_text(
             div()
                 .flex_1()
                 .min_w_0()
@@ -3527,7 +3639,7 @@ fn order_book_row(
                 .text_size(px(ORDER_BOOK_LEVEL_FONT_SIZE))
                 .text_color(quantity_color)
                 .child(compact_quantity(cumulative)),
-        )
+        ))
 }
 
 fn cumulative_depths(levels: &[ExchangeOrderBookLevel]) -> Vec<Decimal> {
@@ -3691,6 +3803,7 @@ fn compact_decimal(value: Decimal, scale: usize) -> String {
     }
 }
 
+#[cfg(not(test))]
 fn market_stat(
     label: &'static str,
     value: String,
@@ -3699,10 +3812,73 @@ fn market_stat(
     value_font_size: f32,
     slot_width: Option<f32>,
 ) -> gpui_kit::Div {
+    market_stat_with_value_decorator(
+        label,
+        value,
+        value_color,
+        label_color,
+        value_font_size,
+        slot_width,
+        |value| value,
+    )
+}
+
+/// 测试构建：与 [`market_stat`] 使用同一渲染实现，并在实际数值文本 prepaint 时
+/// 从窗口解析后的文本样式读取字号，避免 probe 直接镜像被测常量。
+#[cfg(test)]
+fn market_stat_probed(
+    label: &'static str,
+    value: String,
+    value_color: Hsla,
+    label_color: Hsla,
+    value_font_size: f32,
+    slot_width: Option<f32>,
+    probe: Rc<RefCell<ChartLayoutProbe>>,
+) -> gpui_kit::Div {
+    market_stat_with_value_decorator(
+        label,
+        value,
+        value_color,
+        label_color,
+        value_font_size,
+        slot_width,
+        move |value| {
+            value.on_prepaint(move |_, window, _| {
+                let font_size = window
+                    .text_style()
+                    .font_size
+                    .to_pixels(window.rem_size())
+                    .as_f32();
+                probe
+                    .borrow_mut()
+                    .ticker_stat_font_sizes
+                    .push((label.to_owned(), font_size));
+            })
+        },
+    )
+}
+
+fn market_stat_with_value_decorator(
+    label: &'static str,
+    value: String,
+    value_color: Hsla,
+    label_color: Hsla,
+    value_font_size: f32,
+    slot_width: Option<f32>,
+    decorate_value: impl FnOnce(gpui_kit::Div) -> gpui_kit::Div,
+) -> gpui_kit::Div {
     let mut stat = v_flex().flex_none().gap_0().min_w_0();
     if let Some(width) = slot_width {
         stat = stat.w(px(width));
     }
+    let value = div()
+        .min_w_0()
+        .truncate()
+        .line_height(relative(1.0))
+        .text_size(px(value_font_size))
+        .font_bold()
+        .text_color(value_color)
+        .child(value);
     stat.child(
         div()
             .text_xs()
@@ -3710,16 +3886,7 @@ fn market_stat(
             .text_color(label_color)
             .child(label),
     )
-    .child(
-        div()
-            .min_w_0()
-            .truncate()
-            .line_height(relative(1.0))
-            .text_size(px(value_font_size))
-            .font_bold()
-            .text_color(value_color)
-            .child(value),
-    )
+    .child(decorate_value(value))
 }
 
 fn placeholder_text(message: String, color: Hsla) -> AnyElement {
@@ -3744,7 +3911,10 @@ impl Render for MarketPanel {
             visible_exchange_alert(alert_message.as_deref(), self.dismissed_alert.as_deref())
                 .map(str::to_owned);
 
-        let mut root = v_flex().size_full().p_4().gap(px(4.));
+        // 纵向内边距与根间距为 960×760 下的整体布局预算服务：
+        // 在保留 336px 工作区、底部面板 ≥64px/告警 ≥32px 与 204px 交易面板
+        // （设计允许区间 204–216px）的前提下最大化主内容可用高度。
+        let mut root = v_flex().size_full().px_4().py(px(8.)).gap(px(3.));
         if has_exchange {
             // 实时行情与 K 线依赖服务端代理外部行情源；未登录时也可通过公开
             // 接口默认展示 BTC/USDT 行情图。
@@ -3804,7 +3974,8 @@ mod tests {
         BottomTab, ChangeTone, MARKET_CHART_MIN_HEIGHT, MarketPanel, ORDER_BOOK_LEVEL_FONT_SIZE,
         ORDER_BOOK_MAX_VISIBLE_LEVELS, ORDER_BOOK_PRICE_FONT_SIZE, ORDER_BOOK_PRICE_ROW_HEIGHT,
         ORDER_BOOK_SPREAD_FONT_SIZE, OrderBookLiveState, TICKER_LATEST_PRICE_FONT_SIZE,
-        TICKER_LATEST_PRICE_WIDTH, TICKER_OTHER_VALUE_FONT_SIZE, TRADE_PARAM_GROUP_GAP,
+        TICKER_LATEST_PRICE_WIDTH, TICKER_OTHER_VALUE_FONT_SIZE, TRADE_PANEL_HEIGHT,
+        TRADE_PANEL_MAX_HEIGHT, TRADE_PANEL_MIN_HEIGHT, TRADE_PARAM_GROUP_GAP,
         TRADE_PERCENT_BUTTON_WIDTH, TickerBanner, TickerBarStatus, TradeOrderType, TradeSide,
         compact_number, compact_quantity, cumulative_depths, current_position_text,
         default_trade_price, depth_ratio, exchange_alert_message, fetch_all_pending_orders,
@@ -4607,6 +4778,13 @@ mod tests {
         let panel_top = panel_bounds.origin.y.as_f32();
         let panel_right = panel_left + panel_bounds.size.width.as_f32();
         let panel_bottom = panel_top + panel_bounds.size.height.as_f32();
+        // on_prepaint 位于卡片 1px 边框内侧，补回上下边框得到最终渲染高度。
+        let rendered_panel_height = panel_bounds.size.height.as_f32() + 2.0;
+        if !(TRADE_PANEL_MIN_HEIGHT..=TRADE_PANEL_MAX_HEIGHT).contains(&rendered_panel_height) {
+            return Err(format!(
+                "{label} rendered trade panel height {rendered_panel_height:.1}px was outside design range {TRADE_PANEL_MIN_HEIGHT:.1}..={TRADE_PANEL_MAX_HEIGHT:.1}px"
+            ));
+        }
         let row_bounds: Vec<Bounds<gpui_kit::Pixels>> = row_bounds
             .iter()
             .enumerate()
@@ -4997,9 +5175,15 @@ mod tests {
             ));
         }
         let button_height = buy.size.height.as_f32().min(sell.size.height.as_f32());
-        if button_height < 32.0 {
+        if button_height < 36.0 - 0.5 {
             return Err(format!(
-                "{label} side buttons height {button_height:.1}px was not prominent enough"
+                "{label} side buttons height {button_height:.1}px was below the restored 36px compactness target"
+            ));
+        }
+        if row_bounds[5].size.height.as_f32() < 14.0 - 0.5 {
+            return Err(format!(
+                "{label} info row height {:.1}px was below the restored 14px compactness target",
+                row_bounds[5].size.height.as_f32()
             ));
         }
         let button_width = buy.size.width.as_f32().min(sell.size.width.as_f32());
@@ -5067,7 +5251,7 @@ mod tests {
             price_text_bounds,
             spread_bounds,
             price_font_size,
-            level_font_size,
+            level_font_sizes,
             spread_font_size,
             price_text,
             spread_text,
@@ -5080,7 +5264,7 @@ mod tests {
                 probe.order_book_price_text_bounds,
                 probe.order_book_spread_bounds,
                 probe.order_book_price_font_size,
-                probe.order_book_level_font_size,
+                probe.order_book_level_font_sizes.clone(),
                 probe.order_book_spread_font_size,
                 probe.order_book_price_text.clone(),
                 probe.order_book_spread_text.clone(),
@@ -5151,21 +5335,36 @@ mod tests {
             }
         }
 
+        let expected_level_texts = expected_rows * 3;
+        if level_font_sizes.len() != expected_level_texts {
+            return Err(format!(
+                "{label} order book recorded {} rendered level font sizes instead of {expected_level_texts}",
+                level_font_sizes.len()
+            ));
+        }
+        let min_level_font = level_font_sizes
+            .iter()
+            .copied()
+            .fold(f32::INFINITY, f32::min);
+        let max_level_font = level_font_sizes.iter().copied().fold(0.0_f32, f32::max);
         if price_font_size < 20.0
             || price_font_size <= 18.0
-            || price_font_size <= level_font_size
+            || price_font_size <= min_level_font
+            || price_font_size <= max_level_font
             || price_font_size <= spread_font_size
         {
             return Err(format!(
-                "{label} order book price font {price_font_size:.1}px was not clearly larger than legacy text_lg 18px, levels {level_font_size:.1}px and spread {spread_font_size:.1}px"
+                "{label} order book price font {price_font_size:.1}px was not clearly larger than legacy text_lg 18px, levels {min_level_font:.1}..={max_level_font:.1}px and spread {spread_font_size:.1}px"
             ));
         }
         if (price_font_size - ORDER_BOOK_PRICE_FONT_SIZE).abs() > 0.01
-            || (level_font_size - ORDER_BOOK_LEVEL_FONT_SIZE).abs() > 0.01
+            || level_font_sizes
+                .iter()
+                .any(|size| (*size - ORDER_BOOK_LEVEL_FONT_SIZE).abs() > 0.01)
             || (spread_font_size - ORDER_BOOK_SPREAD_FONT_SIZE).abs() > 0.01
         {
             return Err(format!(
-                "{label} order book font probes ({price_font_size:.1}/{level_font_size:.1}/{spread_font_size:.1}) did not match theme constants"
+                "{label} order book rendered font probes ({price_font_size:.1}/{min_level_font:.1}..={max_level_font:.1}/{spread_font_size:.1}) did not match theme constants"
             ));
         }
         let price_text_bounds =
@@ -5202,6 +5401,9 @@ mod tests {
         cx: &AsyncApp,
         label: &str,
         expected_children: usize,
+        expect_latest: bool,
+        viewport_width: f32,
+        viewport_height: f32,
     ) -> Result<(), String> {
         let (bar, children, stat_sizes, latest_bounds, latest_text) =
             panel.read_with(cx, |panel, _| {
@@ -5214,8 +5416,11 @@ mod tests {
                     probe.ticker_latest_price_text.clone(),
                 )
             });
-        let bar =
-            bar.ok_or_else(|| format!("{label} ticker bar did not paint bounds at 960x760"))?;
+        let bar = bar.ok_or_else(|| {
+            format!(
+                "{label} ticker bar did not paint bounds at {viewport_width:.0}x{viewport_height:.0}"
+            )
+        })?;
         if children.len() != expected_children {
             return Err(format!(
                 "{label} ticker bar rendered {} children instead of {expected_children}",
@@ -5229,7 +5434,10 @@ mod tests {
             .iter()
             .find(|(name, _)| name == "最新价")
             .map(|(_, size)| *size);
-        if let Some(latest_size) = latest_size {
+        if expect_latest {
+            let latest_size = latest_size.ok_or_else(|| {
+                format!("{label} ticker bar did not record rendered latest price font size")
+            })?;
             if latest_size < 20.0 {
                 return Err(format!(
                     "{label} ticker latest price font {latest_size:.1}px was smaller than 20px"
@@ -5245,13 +5453,19 @@ mod tests {
                     "{label} ticker latest price font {latest_size:.1}px was less than 1.5x other value font {max_other:.1}px"
                 ));
             }
+            let other_sizes: Vec<(String, f32)> = stat_sizes
+                .iter()
+                .filter(|(name, _)| name != "最新价")
+                .cloned()
+                .collect();
             if (latest_size - TICKER_LATEST_PRICE_FONT_SIZE).abs() > 0.01
-                || stat_sizes.iter().any(|(name, size)| {
-                    name != "最新价" && (*size - TICKER_OTHER_VALUE_FONT_SIZE).abs() > 0.01
+                || other_sizes.iter().any(|(name, size)| {
+                    !matches!(name.as_str(), "24h 涨跌" | "更新于")
+                        || (*size - TICKER_OTHER_VALUE_FONT_SIZE).abs() > 0.01
                 })
             {
                 return Err(format!(
-                    "{label} ticker font probes did not match constants: {stat_sizes:?}"
+                    "{label} ticker rendered font probes did not match constants: {stat_sizes:?}"
                 ));
             }
             let latest_bounds = latest_bounds
@@ -5272,6 +5486,21 @@ mod tests {
             if latest_text.as_deref().is_none_or(str::is_empty) {
                 return Err(format!("{label} ticker latest price text was empty"));
             }
+        } else {
+            if latest_size.is_some() || latest_bounds.is_some() || latest_text.is_some() {
+                return Err(format!(
+                    "{label} ticker loading state unexpectedly exposed latest price probe: size={latest_size:?} bounds={latest_bounds:?} text={latest_text:?}"
+                ));
+            }
+            if stat_sizes.len() != 1
+                || stat_sizes.iter().any(|(name, size)| {
+                    name != "状态" || (*size - TICKER_OTHER_VALUE_FONT_SIZE).abs() > 0.01
+                })
+            {
+                return Err(format!(
+                    "{label} ticker loading state recorded unexpected rendered stat fonts: {stat_sizes:?}"
+                ));
+            }
         }
         let left = bar.origin.x.as_f32();
         let top = bar.origin.y.as_f32();
@@ -5280,12 +5509,12 @@ mod tests {
         if bar.size.width.as_f32() <= 0.0
             || bar.size.height.as_f32() <= 0.0
             || left < 15.5
-            || right > 944.5
+            || right > viewport_width - 15.5
             || top < 0.0
-            || bottom > 760.5
+            || bottom > viewport_height + 0.5
         {
             return Err(format!(
-                "{label} ticker bar {left:.1}..={right:.1} x {top:.1}..={bottom:.1} escaped 960x760 panel bounds"
+                "{label} ticker bar {left:.1}..={right:.1} x {top:.1}..={bottom:.1} escaped {viewport_width:.0}x{viewport_height:.0} panel bounds"
             ));
         }
         let mut previous_right = f32::NEG_INFINITY;
@@ -5302,7 +5531,7 @@ mod tests {
                 || child_bottom > bottom + 0.5
             {
                 return Err(format!(
-                    "{label} ticker bar child {index} {child_left:.1}..={child_right:.1} x {child_top:.1}..={child_bottom:.1} overlapped or escaped ticker bar {left:.1}..={right:.1} x {top:.1}..={bottom:.1} at 960x760"
+                    "{label} ticker bar child {index} {child_left:.1}..={child_right:.1} x {child_top:.1}..={child_bottom:.1} overlapped or escaped ticker bar {left:.1}..={right:.1} x {top:.1}..={bottom:.1} at {viewport_width:.0}x{viewport_height:.0}"
                 ));
             }
             previous_right = child_right;
@@ -5385,7 +5614,7 @@ mod tests {
         }
 
         let market = app.read_with(cx, |app, _| app.market.clone());
-        require_ticker_bar_layout(&market, cx, "ready", 6)?;
+        require_ticker_bar_layout(&market, cx, "ready", 6, true, 960.0, 760.0)?;
         let (header, period_tabs, symbol_tabs) = market.read_with(cx, |panel, _| {
             let probe = panel.chart_layout_probe.borrow();
             (
@@ -5722,7 +5951,7 @@ mod tests {
             app.update(cx, |_, cx| cx.notify());
             draw_window_frame(window, cx)?;
         }
-        require_ticker_bar_layout(&market, cx, "loading", 4)?;
+        require_ticker_bar_layout(&market, cx, "loading", 4, false, 960.0, 760.0)?;
         {
             let (order_book_bounds, rows, price_row) = market.read_with(cx, |panel, _| {
                 let probe = panel.chart_layout_probe.borrow();
@@ -5770,7 +5999,7 @@ mod tests {
             app.update(cx, |_, cx| cx.notify());
             draw_window_frame(window, cx)?;
         }
-        require_ticker_bar_layout(&market, cx, "ready 4-decimals", 6)?;
+        require_ticker_bar_layout(&market, cx, "ready 4-decimals", 6, true, 960.0, 760.0)?;
         let (latest_text, price_text, spread_text, price_row, rows, order_book_bounds) = market
             .read_with(cx, |panel, _| {
                 let probe = panel.chart_layout_probe.borrow();
@@ -5882,7 +6111,7 @@ mod tests {
             app.update(cx, |_, cx| cx.notify());
             draw_window_frame(window, cx)?;
         }
-        require_ticker_bar_layout(&market, cx, "oversized price", 6)?;
+        require_ticker_bar_layout(&market, cx, "oversized price", 6, true, 960.0, 760.0)?;
         require_order_book_rows_fit(
             &market,
             cx,
@@ -5919,7 +6148,7 @@ mod tests {
             app.update(cx, |_, cx| cx.notify());
             draw_window_frame(window, cx)?;
         }
-        require_ticker_bar_layout(&market, cx, "failed", 5)?;
+        require_ticker_bar_layout(&market, cx, "failed", 5, true, 960.0, 760.0)?;
         {
             let (order_book_bounds, rows, price_row) = market.read_with(cx, |panel, _| {
                 let probe = panel.chart_layout_probe.borrow();
@@ -6357,6 +6586,7 @@ mod tests {
             draw_window_frame(wide_window, cx)?;
         }
         let wide_market = wide_app.read_with(cx, |app, _| app.market.clone());
+        require_ticker_bar_layout(&wide_market, cx, "wide ready", 6, true, 1400.0, 900.0)?;
         let (trade_bounds, workspace_bounds, order_book_bounds, bottom_bounds, children) =
             wide_market.read_with(cx, |panel, _| {
                 let probe = panel.chart_layout_probe.borrow();
@@ -7299,6 +7529,10 @@ mod tests {
             ORDER_BOOK_PRICE_ROW_HEIGHT,
             TRADE_PERCENT_BUTTON_WIDTH,
             TRADE_PARAM_GROUP_GAP,
+        );
+        assert!(
+            (TRADE_PANEL_MIN_HEIGHT..=TRADE_PANEL_MAX_HEIGHT).contains(&TRADE_PANEL_HEIGHT),
+            "trade panel height {TRADE_PANEL_HEIGHT}px must stay within design range {TRADE_PANEL_MIN_HEIGHT}..={TRADE_PANEL_MAX_HEIGHT}px"
         );
         assert_eq!(order_book_visible_levels(336.0), 6);
         assert!(order_book_visible_levels(336.0) >= 5);
