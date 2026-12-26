@@ -430,6 +430,7 @@ struct ChartLayoutProbe {
     trade_info_labels: Vec<String>,
     trade_info_values: Vec<String>,
     trade_percent_buttons: Vec<Bounds<Pixels>>,
+    trade_percent_labels: Vec<(String, Bounds<Pixels>)>,
     trade_percent_group_bounds: Option<Bounds<Pixels>>,
     trade_param_dividers: Vec<Bounds<Pixels>>,
     trade_price_bounds: Option<Bounds<Pixels>>,
@@ -2393,6 +2394,7 @@ impl MarketPanel {
         {
             let mut probe = self.chart_layout_probe.borrow_mut();
             probe.trade_param_dividers.clear();
+            probe.trade_percent_labels.clear();
             probe.trade_percent_group_bounds = None;
         }
         let border = cx.theme().border;
@@ -2531,11 +2533,28 @@ impl MarketPanel {
             .gap(px(TRADE_PERCENT_GAP));
         for (index, percent) in [0_u8, 25, 50, 75, 100].into_iter().enumerate() {
             let active = self.trade_percent == percent;
+            let percent_label = format!("{percent}%");
             let mut button = Button::new(("trade-percent", index))
                 .xsmall()
-                .label(format!("{percent}%"))
+                .accessibility_label(percent_label.clone())
                 .flex_none()
                 .w(px(TRADE_PERCENT_BUTTON_WIDTH));
+            let label = div()
+                .min_w_0()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .child(percent_label.clone());
+            #[cfg(test)]
+            let label = {
+                let probe = self.chart_layout_probe.clone();
+                label.on_prepaint(move |bounds, _, _| {
+                    probe
+                        .borrow_mut()
+                        .trade_percent_labels
+                        .push((percent_label.clone(), bounds));
+                })
+            };
+            button = button.child(label);
             button = if active {
                 button.primary()
             } else {
@@ -4733,6 +4752,7 @@ mod tests {
             order_type_trigger,
             side_buttons,
             percent_buttons,
+            percent_labels,
             percent_group_bounds,
             param_dividers,
             price_bounds,
@@ -4749,6 +4769,7 @@ mod tests {
                 probe.trade_order_type_trigger,
                 probe.trade_side_buttons,
                 probe.trade_percent_buttons.clone(),
+                probe.trade_percent_labels.clone(),
                 probe.trade_percent_group_bounds,
                 probe.trade_param_dividers.clone(),
                 probe.trade_price_bounds,
@@ -5069,6 +5090,66 @@ mod tests {
             return Err(format!(
                 "{label} percent button width {min_button_width:.1}px did not match {TRADE_PERCENT_BUTTON_WIDTH:.1}px"
             ));
+        }
+        let expected_percent_labels = ["0%", "25%", "50%", "75%", "100%"];
+        if percent_labels.len() != expected_percent_labels.len() {
+            return Err(format!(
+                "{label} rendered {} percent button labels instead of 5",
+                percent_labels.len()
+            ));
+        }
+        let mut sorted_percent_labels = percent_labels.clone();
+        sorted_percent_labels
+            .sort_by(|a, b| a.1.origin.x.as_f32().total_cmp(&b.1.origin.x.as_f32()));
+        // Button xsmall 左右内边距均为 px_1 (4px)，文字必须完整落在该内容区内。
+        let percent_button_padding_x = 4.0_f32;
+        for (index, (button, (text, text_bounds))) in sorted_percent_buttons
+            .iter()
+            .copied()
+            .zip(sorted_percent_labels.iter())
+            .enumerate()
+        {
+            let expected_text = expected_percent_labels[index];
+            if text != expected_text {
+                return Err(format!(
+                    "{label} percent button {index} label was {text:?} instead of {expected_text:?}"
+                ));
+            }
+            let button_left = button.origin.x.as_f32();
+            let button_top = button.origin.y.as_f32();
+            let button_right = button_left + button.size.width.as_f32();
+            let button_bottom = button_top + button.size.height.as_f32();
+            let content_left = button_left + percent_button_padding_x;
+            let content_right = button_right - percent_button_padding_x;
+            let content_width = content_right - content_left;
+            let label_left = text_bounds.origin.x.as_f32();
+            let label_top = text_bounds.origin.y.as_f32();
+            let label_right = label_left + text_bounds.size.width.as_f32();
+            let label_bottom = label_top + text_bounds.size.height.as_f32();
+            let label_width = text_bounds.size.width.as_f32();
+            let label_height = text_bounds.size.height.as_f32();
+            if label_width <= 0.0
+                || label_height <= 0.0
+                || label_left < content_left - 0.5
+                || label_right > content_right + 0.5
+                || label_top < button_top - 0.5
+                || label_bottom > button_bottom + 0.5
+            {
+                return Err(format!(
+                    "{label} percent button {index} label {text:?} bounds {label_left:.1}..={label_right:.1} x {label_top:.1}..={label_bottom:.1} escaped content area {content_left:.1}..={content_right:.1} x {button_top:.1}..={button_bottom:.1}"
+                ));
+            }
+            if label_width >= content_width - 0.5 {
+                return Err(format!(
+                    "{label} percent button {index} label {text:?} width {label_width:.1}px filled or exceeded content width {content_width:.1}px and could not be proven unclipped"
+                ));
+            }
+            if label_height >= button.size.height.as_f32() - 0.5 {
+                return Err(format!(
+                    "{label} percent button {index} label {text:?} height {label_height:.1}px filled button height {:.1}px and could not be proven single-line",
+                    button.size.height.as_f32()
+                ));
+            }
         }
         let percent_group_bounds = percent_group_bounds
             .ok_or_else(|| format!("{label} did not expose percent button group bounds"))?;
