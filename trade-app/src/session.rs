@@ -88,7 +88,10 @@ impl AccountSession {
                 "使用共享 API Token 连接".to_owned(),
             )
         } else {
-            ("未登录".to_owned(), "点击进入账户管理".to_owned())
+            (
+                "未登录".to_owned(),
+                "登录后可管理子账户与连接状态".to_owned(),
+            )
         }
     }
 
@@ -426,7 +429,10 @@ mod tests {
         let session = AccountSession::new();
         assert_eq!(
             session.summary(),
-            ("未登录".to_owned(), "点击进入账户管理".to_owned())
+            (
+                "未登录".to_owned(),
+                "登录后可管理子账户与连接状态".to_owned()
+            )
         );
         assert_eq!(session.mode_label(), "未连接");
         assert!(session.avatar_name().is_none());

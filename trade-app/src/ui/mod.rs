@@ -15,6 +15,9 @@ pub mod strategy_template;
 pub(crate) mod table;
 pub(crate) mod theme;
 
+/// 面板空态的「前往账户管理」回调：由根视图注入，避免面板直接依赖 [`crate::app::TradeApp`]。
+pub(crate) type OpenAccountAction = std::rc::Rc<dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)>;
+
 /// 面板共享的连接或操作状态。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PanelStatus {

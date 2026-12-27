@@ -272,6 +272,26 @@ impl TradeApp {
             },
         };
         app.set_network_gateway(public_gateway.clone(), cx);
+        // 策略/模板面板空态的「前往账户管理」动作：切换页面并在未连接时打开登录对话框。
+        let weak_app = cx.weak_entity();
+        let open_account: crate::ui::OpenAccountAction =
+            Rc::new(move |_window: &mut Window, cx: &mut App| {
+                if let Some(app) = weak_app.upgrade() {
+                    app.update(cx, |app, cx| {
+                        app.page = Page::Account;
+                        app.account_tab = AccountTab::Management;
+                        if !app.session.is_connected() {
+                            app.session.open_login_dialog();
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+        app.strategies.update(cx, |panel, _| {
+            panel.set_open_account_action(open_account.clone());
+        });
+        app.strategy_templates
+            .update(cx, |panel, _| panel.set_open_account_action(open_account));
         if enable_remote && let Some(gateway) = public_gateway {
             app.refresh_egress_ip(gateway, cx);
         }

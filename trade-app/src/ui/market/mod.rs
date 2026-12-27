@@ -124,6 +124,8 @@ const TICKER_LATEST_PRICE_WIDTH: f32 = 144.0;
 /// 字体/控件度量差异所需的纵向余量。参数组保持分隔线 + 双侧 6px 间距，
 /// 买卖按钮保持 36px，信息行保持 14px。
 const TRADE_PANEL_HEIGHT: f32 = 208.0;
+/// 下单面板最大内容宽度：宽屏下避免输入框与买卖按钮被无限拉宽（960 不受影响）。
+const TRADE_PANEL_MAX_WIDTH: f32 = 760.0;
 /// 设计允许的交易面板最终高度区间（含边界）。
 #[cfg(test)]
 const TRADE_PANEL_MIN_HEIGHT: f32 = 204.0;
@@ -2875,6 +2877,8 @@ impl MarketPanel {
 
         let card = v_flex()
             .w_full()
+            // 宽屏下限制下单表单最大内容宽度，避免输入框与买卖按钮被无限拉宽。
+            .max_w(px(TRADE_PANEL_MAX_WIDTH))
             .flex_none()
             .h(px(TRADE_PANEL_HEIGHT))
             .justify_center()
@@ -4165,15 +4169,15 @@ mod tests {
         ORDER_BOOK_LEVEL_FONT_SIZE, ORDER_BOOK_MAX_VISIBLE_LEVELS, ORDER_BOOK_PRICE_FONT_SIZE,
         ORDER_BOOK_PRICE_ROW_HEIGHT, ORDER_BOOK_SPREAD_FONT_SIZE, OrderBookLiveState,
         TICKER_LATEST_PRICE_FONT_SIZE, TICKER_LATEST_PRICE_WIDTH, TICKER_OTHER_VALUE_FONT_SIZE,
-        TRADE_PANEL_HEIGHT, TRADE_PANEL_MAX_HEIGHT, TRADE_PANEL_MIN_HEIGHT, TRADE_PANEL_PADDING_Y,
-        TRADE_PARAM_GROUP_GAP, TRADE_PERCENT_BUTTON_WIDTH, TickerBanner, TickerBarStatus,
-        TradeOrderType, TradeSide, compact_number, compact_quantity, cumulative_depths,
-        current_position_text, default_trade_price, depth_ratio, exchange_alert_message,
-        fetch_all_pending_orders, fetch_all_positions, format_change_percent, market_chart_height,
-        market_workspace_height, order_book_live_state, order_book_visible_levels,
-        order_side_label, order_status_label, position_direction, should_apply_listing_response,
-        ticker_banner, ticker_bar_status, trade_estimated_fee_text, trade_max_buy_quantity,
-        trade_order_price, trade_order_value_text, visible_exchange_alert,
+        TRADE_PANEL_HEIGHT, TRADE_PANEL_MAX_HEIGHT, TRADE_PANEL_MAX_WIDTH, TRADE_PANEL_MIN_HEIGHT,
+        TRADE_PANEL_PADDING_Y, TRADE_PARAM_GROUP_GAP, TRADE_PERCENT_BUTTON_WIDTH, TickerBanner,
+        TickerBarStatus, TradeOrderType, TradeSide, compact_number, compact_quantity,
+        cumulative_depths, current_position_text, default_trade_price, depth_ratio,
+        exchange_alert_message, fetch_all_pending_orders, fetch_all_positions,
+        format_change_percent, market_chart_height, market_workspace_height, order_book_live_state,
+        order_book_visible_levels, order_side_label, order_status_label, position_direction,
+        should_apply_listing_response, ticker_banner, ticker_bar_status, trade_estimated_fee_text,
+        trade_max_buy_quantity, trade_order_price, trade_order_value_text, visible_exchange_alert,
     };
     use crate::app::{MarketTab, Page, TradeApp};
     use crate::gateway::{HttpGateway, OrderGateway, PositionGateway};
@@ -5501,10 +5505,13 @@ mod tests {
         let workspace_right = workspace_left + workspace.size.width.as_f32();
         let trade_left = trade_panel.origin.x.as_f32();
         let trade_right = trade_left + trade_panel.size.width.as_f32();
-        if (trade_left - workspace_left).abs() > 2.5 || (trade_right - workspace_right).abs() > 2.5
+        // 宽屏下单区限制最大内容宽度（TRADE_PANEL_MAX_WIDTH），窄屏仍与工作区等宽对齐。
+        let expected_trade_right = (workspace_left + TRADE_PANEL_MAX_WIDTH).min(workspace_right);
+        if (trade_left - workspace_left).abs() > 2.5
+            || (trade_right - expected_trade_right).abs() > 2.5
         {
             return Err(format!(
-                "{label} trade panel x span {trade_left:.1}..={trade_right:.1} did not match workspace {workspace_left:.1}..={workspace_right:.1}"
+                "{label} trade panel x span {trade_left:.1}..={trade_right:.1} did not match expected {workspace_left:.1}..={expected_trade_right:.1} (workspace right {workspace_right:.1})"
             ));
         }
         Ok(())

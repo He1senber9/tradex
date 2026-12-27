@@ -712,28 +712,40 @@ impl TradeApp {
         } else {
             format_amount(total_assets)
         };
+        let empty_hint = total_accounts == 0;
+        // 概览卡在 960×760 首屏内为一屏布局服务：横向排布资产与今日收益，压缩纵向占用。
         let mut card = v_flex()
             .w_full()
-            .gap_2()
-            .p_4()
+            .gap_1()
+            .p_3()
             .border_1()
             .rounded_md()
             .border_color(border)
-            .child(div().text_xs().text_color(muted).child("总资产估值"))
             .child(
                 h_flex()
-                    .gap_2()
+                    .w_full()
                     .items_end()
-                    .child(div().text_2xl().child(total_assets_text))
-                    .child(div().text_sm().text_color(muted).child("USD")),
-            )
-            .child(div().text_sm().text_color(today_color).child(today_text));
-
-        if total_accounts == 0 {
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted).child("总资产估值"))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_end()
+                                    .child(div().text_xl().child(total_assets_text))
+                                    .child(div().text_sm().text_color(muted).child("USD")),
+                            ),
+                    )
+                    .child(div().text_sm().text_color(today_color).child(today_text)),
+            );
+        if empty_hint {
             return card
                 .child(
                     div()
-                        .text_sm()
+                        .text_xs()
                         .text_color(muted)
                         .child("暂无交易所子账户，请先登录币安 / OKX 子账户。"),
                 )
