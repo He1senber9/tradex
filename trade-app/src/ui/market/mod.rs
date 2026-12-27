@@ -157,6 +157,19 @@ const COMPACT_TOOLBAR_MAX_VIEWPORT_WIDTH: f32 = 1200.0;
 /// 底部仓位/委托列表每页条数。
 const BOTTOM_LIST_PAGE_SIZE: u32 = 20;
 
+/// 底部信息区最小高度：标签行 24 + 内容区 ≥ 52（表头 28 + 可见一行）+ 内边距余量 8。
+///
+/// 960×760 最小窗口下底部「仓位 / 当前委托 / 行情报价」面板必须保留该高度，
+/// 否则列表只剩表头甚至被压成细条（见 Issue #55）。
+const MARKET_BOTTOM_PANEL_MIN_HEIGHT: f32 = 84.0;
+/// 交易所错误横幅占用高度（含与相邻区块的间距）。
+const EXCHANGE_ALERT_RESERVE_HEIGHT: f32 = 36.0;
+/// 最小窗口下「图表工作区 + 底部信息区」之外不参与分配的固定纵向占用：
+/// 标题栏 34 + 页面标签区 48 + 面板内边距/间距/行情条 63 + 交易面板 208 = 353。
+const MARKET_FIXED_VERTICAL_CHROME: f32 = 353.0;
+/// 布局预算下的图表工作区绝对下限（仍保证主图 40 + 成交量 + 时间轴可绘制）。
+const MARKET_WORKSPACE_MIN_HEIGHT: f32 = 240.0;
+
 /// 按窗口视口高度计算图表工作区高度：约占内容区一半，并保证最小可用高度。
 pub(super) fn market_chart_height(viewport_height: f32) -> f32 {
     if !viewport_height.is_finite() || viewport_height <= 0.0 {
@@ -164,6 +177,28 @@ pub(super) fn market_chart_height(viewport_height: f32) -> f32 {
     }
     ((viewport_height - MARKET_CHART_CHROME_HEIGHT) * MARKET_CHART_HEIGHT_RATIO)
         .max(MARKET_CHART_MIN_HEIGHT)
+}
+
+/// 计算实际渲染使用的图表工作区高度。
+///
+/// 在按视口比例取值（[`market_chart_height`]）的基础上，为底部信息区保留
+/// [`MARKET_BOTTOM_PANEL_MIN_HEIGHT`]，并在交易所错误横幅出现时预留
+/// [`EXCHANGE_ALERT_RESERVE_HEIGHT`]：最小窗口下由图表工作区让出空间，
+/// 而不是把底部列表挤成细条。≥ 900px 视口不受影响。
+pub(super) fn market_workspace_height(viewport_height: f32, alert_visible: bool) -> f32 {
+    if !viewport_height.is_finite() || viewport_height <= 0.0 {
+        return MARKET_CHART_MIN_HEIGHT;
+    }
+    let reserve = if alert_visible {
+        EXCHANGE_ALERT_RESERVE_HEIGHT
+    } else {
+        0.0
+    };
+    let available_for_workspace =
+        viewport_height - MARKET_FIXED_VERTICAL_CHROME - MARKET_BOTTOM_PANEL_MIN_HEIGHT - reserve;
+    market_chart_height(viewport_height)
+        .min(available_for_workspace)
+        .max(MARKET_WORKSPACE_MIN_HEIGHT)
 }
 
 /// 按订单簿面板可用高度计算每侧可见档位数，避免半高工作区下盘口被裁剪。
@@ -2020,8 +2055,13 @@ impl MarketPanel {
     }
 
     /// 行情工作区：左侧 K 线大图与右侧订单簿等高并排，占总内容区约一半高度。
-    fn market_workspace(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let height = market_chart_height(window.viewport_size().height.as_f32());
+    fn market_workspace(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        height: f32,
+    ) -> impl IntoElement {
+        let _ = window;
         let row = h_flex()
             .w_full()
             .h(px(height))
@@ -3943,9 +3983,14 @@ impl Render for MarketPanel {
                 .map(str::to_owned);
 
         // 纵向内边距与根间距为 960×760 下的整体布局预算服务：
-        // 在保留 336px 工作区、底部面板 ≥64px/告警 ≥32px 与 208px 交易面板
-        // （设计允许区间 204–216px）的前提下，将面板内纵向余量留给内容。
+        // 图表工作区由 market_workspace_height 统一分配，保证底部信息区
+        // （≥ MARKET_BOTTOM_PANEL_MIN_HEIGHT）与错误横幅（EXCHANGE_ALERT_RESERVE_HEIGHT）
+        // 始终有可用高度，交易面板固定 208px（设计允许区间 204–216px）。
         let mut root = v_flex().size_full().px_4().py(px(6.)).gap(px(3.));
+        let workspace_height = market_workspace_height(
+            window.viewport_size().height.as_f32(),
+            alert_visible.is_some(),
+        );
         if has_exchange {
             // 实时行情与 K 线依赖服务端代理外部行情源；未登录时也可通过公开
             // 接口默认展示 BTC/USDT 行情图。
@@ -3954,7 +3999,7 @@ impl Render for MarketPanel {
             }
             root = root
                 .child(self.ticker_bar(cx))
-                .child(self.market_workspace(window, cx))
+                .child(self.market_workspace(window, cx, workspace_height))
                 .child(self.trade_panel(cx))
                 .child(self.market_bottom_panel(cx));
         } else if self.show_quote_management {
@@ -4115,19 +4160,20 @@ mod tests {
         chart_layout_with_indicators, chart_plot_width, paint_probe,
     };
     use super::{
-        BottomTab, ChangeTone, MARKET_CHART_MIN_HEIGHT, MarketPanel, ORDER_BOOK_LEVEL_FONT_SIZE,
-        ORDER_BOOK_MAX_VISIBLE_LEVELS, ORDER_BOOK_PRICE_FONT_SIZE, ORDER_BOOK_PRICE_ROW_HEIGHT,
-        ORDER_BOOK_SPREAD_FONT_SIZE, OrderBookLiveState, TICKER_LATEST_PRICE_FONT_SIZE,
-        TICKER_LATEST_PRICE_WIDTH, TICKER_OTHER_VALUE_FONT_SIZE, TRADE_PANEL_HEIGHT,
-        TRADE_PANEL_MAX_HEIGHT, TRADE_PANEL_MIN_HEIGHT, TRADE_PANEL_PADDING_Y,
+        BottomTab, ChangeTone, MARKET_BOTTOM_PANEL_MIN_HEIGHT, MARKET_CHART_MIN_HEIGHT,
+        MARKET_FIXED_VERTICAL_CHROME, MARKET_WORKSPACE_MIN_HEIGHT, MarketPanel,
+        ORDER_BOOK_LEVEL_FONT_SIZE, ORDER_BOOK_MAX_VISIBLE_LEVELS, ORDER_BOOK_PRICE_FONT_SIZE,
+        ORDER_BOOK_PRICE_ROW_HEIGHT, ORDER_BOOK_SPREAD_FONT_SIZE, OrderBookLiveState,
+        TICKER_LATEST_PRICE_FONT_SIZE, TICKER_LATEST_PRICE_WIDTH, TICKER_OTHER_VALUE_FONT_SIZE,
+        TRADE_PANEL_HEIGHT, TRADE_PANEL_MAX_HEIGHT, TRADE_PANEL_MIN_HEIGHT, TRADE_PANEL_PADDING_Y,
         TRADE_PARAM_GROUP_GAP, TRADE_PERCENT_BUTTON_WIDTH, TickerBanner, TickerBarStatus,
         TradeOrderType, TradeSide, compact_number, compact_quantity, cumulative_depths,
         current_position_text, default_trade_price, depth_ratio, exchange_alert_message,
         fetch_all_pending_orders, fetch_all_positions, format_change_percent, market_chart_height,
-        order_book_live_state, order_book_visible_levels, order_side_label, order_status_label,
-        position_direction, should_apply_listing_response, ticker_banner, ticker_bar_status,
-        trade_estimated_fee_text, trade_max_buy_quantity, trade_order_price,
-        trade_order_value_text, visible_exchange_alert,
+        market_workspace_height, order_book_live_state, order_book_visible_levels,
+        order_side_label, order_status_label, position_direction, should_apply_listing_response,
+        ticker_banner, ticker_bar_status, trade_estimated_fee_text, trade_max_buy_quantity,
+        trade_order_price, trade_order_value_text, visible_exchange_alert,
     };
     use crate::app::{MarketTab, Page, TradeApp};
     use crate::gateway::{HttpGateway, OrderGateway, PositionGateway};
@@ -4709,6 +4755,12 @@ mod tests {
     fn expected_body_for_viewport(viewport_height: f32) -> f32 {
         chart_body_height(market_chart_height(viewport_height))
             .expect("viewport height produced invalid chart body height")
+    }
+
+    /// 按布局预算计算指定视口与告警状态下的图表主体高度。
+    fn expected_body_for(viewport_height: f32, alert_visible: bool) -> f32 {
+        chart_body_height(market_workspace_height(viewport_height, alert_visible))
+            .expect("layout budget produced invalid chart body height")
     }
 
     fn expected_standard_body() -> f32 {
@@ -5914,7 +5966,7 @@ mod tests {
                 workspace_bounds.size.height.as_f32()
             ));
         }
-        let expected_narrow_workspace = market_chart_height(760.0);
+        let expected_narrow_workspace = market_workspace_height(760.0, false);
         if (workspace_bounds.size.height.as_f32() - expected_narrow_workspace).abs() > 0.5 {
             return Err(format!(
                 "workspace height {:.1}px did not match expected {expected_narrow_workspace:.1}px at 960x760",
@@ -6029,7 +6081,7 @@ mod tests {
         let bottom_panel_bounds =
             bottom_panel_bounds.ok_or("trade app did not expose bottom panel bounds at 960px")?;
         require_bounds_inside_window(bottom_panel_bounds, 960.0, 760.0, "narrow bottom panel")?;
-        if bottom_panel_bounds.size.height.as_f32() < 64.0 {
+        if bottom_panel_bounds.size.height.as_f32() < MARKET_BOTTOM_PANEL_MIN_HEIGHT - 0.5 {
             return Err(format!(
                 "narrow bottom panel height {:.1}px left too little room for tabs and list rows at 960x760",
                 bottom_panel_bounds.size.height.as_f32()
@@ -6079,7 +6131,7 @@ mod tests {
         }
         let narrow_indicators_body =
             require_chart_body(narrow_indicators_body, "960x760 indicators enabled")?;
-        let expected_narrow_body = expected_body_for_viewport(760.0);
+        let expected_narrow_body = expected_body_for(760.0, false);
         if (narrow_indicators_body - expected_narrow_body).abs() > 0.5 {
             return Err(format!(
                 "960x760 indicators-on chart body {narrow_indicators_body:.1}px did not match expected {expected_narrow_body:.1}px"
@@ -6457,7 +6509,7 @@ mod tests {
                 "exchange alert at 960x760 pushed chart body to {app_body_height:.1}px and triggered insufficient-height placeholder"
             ));
         }
-        let expected_alert_body = expected_body_for_viewport(760.0);
+        let expected_alert_body = expected_body_for(760.0, true);
         if (app_body_height - expected_alert_body).abs() > 0.5 {
             return Err(format!(
                 "exchange alert at 960x760 measured chart body {app_body_height:.1}px instead of {expected_alert_body:.1}px"
@@ -6500,9 +6552,9 @@ mod tests {
             .last()
             .map(|bounds| bounds.size.height.as_f32())
             .unwrap_or_default();
-        if alert_bottom_panel_height < 32.0 {
+        if alert_bottom_panel_height < MARKET_BOTTOM_PANEL_MIN_HEIGHT - 0.5 {
             return Err(format!(
-                "exchange alert at 960x760 shrank bottom panel to {alert_bottom_panel_height:.1}px, collapsing its tab bar"
+                "exchange alert at 960x760 shrank bottom panel to {alert_bottom_panel_height:.1}px, below the {MARKET_BOTTOM_PANEL_MIN_HEIGHT:.0}px budget (tab bar + one content row)"
             ));
         }
 
@@ -7564,7 +7616,7 @@ mod tests {
         });
         draw_frames(window, &panel, cx).await?;
         let alert_body = require_chart_body(chart_body(&panel, cx), "alert banner")?;
-        let expected_alert_body = expected_body_for_viewport(760.0);
+        let expected_alert_body = expected_body_for(760.0, true);
         if (alert_body - expected_alert_body).abs() > 0.5 {
             return Err(format!(
                 "alert banner at 960x760 changed chart body to {alert_body:.1}px instead of {expected_alert_body:.1}px"
@@ -7675,6 +7727,44 @@ mod tests {
             state_count
         );
         Ok(())
+    }
+
+    #[test]
+    fn market_workspace_height_reserves_bottom_panel_and_alert_budget() {
+        // 960×760：无告警时 760-353-84 = 323；告警时再让出 36px 横幅 → 287。
+        assert_eq!(market_workspace_height(760.0, false), 323.0);
+        assert_eq!(market_workspace_height(760.0, true), 287.0);
+        // 960×760 两种状态下底部信息区都保留最小高度 92px。
+        for alert in [false, true] {
+            let workspace = market_workspace_height(760.0, alert);
+            let reserve = if alert { 36.0 } else { 0.0 };
+            let bottom = 760.0 - MARKET_FIXED_VERTICAL_CHROME - workspace - reserve + 0.0;
+            assert!(
+                (bottom - MARKET_BOTTOM_PANEL_MIN_HEIGHT).abs() < 0.5,
+                "bottom panel should keep {MARKET_BOTTOM_PANEL_MIN_HEIGHT}px (alert={alert}, got {bottom})"
+            );
+        }
+        // 图表主体在最小窗口两种状态下仍可绘制（含开启 MACD/RSI 副图的紧凑布局）。
+        for alert in [false, true] {
+            let body = expected_body_for(760.0, alert);
+            for show_indicators in [false, true] {
+                assert!(
+                    chart_layout_with_indicators(body, show_indicators).is_some(),
+                    "chart body {body} must stay drawable (alert={alert}, indicators={show_indicators})"
+                );
+            }
+        }
+        // ≥ 900px 视口不受预算影响，保持既有按比例取值。
+        for (viewport, expected) in [(900.0, 380.0), (1000.0, 430.0), (1200.0, 530.0)] {
+            assert_eq!(market_workspace_height(viewport, false), expected);
+            assert_eq!(market_workspace_height(viewport, true), expected);
+        }
+        // 异常视口退化为最小工作区，且工作区不低于设计下限。
+        assert_eq!(
+            market_workspace_height(f32::NAN, false),
+            MARKET_CHART_MIN_HEIGHT
+        );
+        assert!(market_workspace_height(500.0, true) >= MARKET_WORKSPACE_MIN_HEIGHT);
     }
 
     #[test]
