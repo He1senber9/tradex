@@ -287,8 +287,8 @@ impl TradeApp {
     fn theme_toggle_button(&self, cx: &mut Context<Self>) -> Button {
         let next = crate::theme_store::toggle(self.theme);
         let label = match next {
-            ThemeMode::Light => "浅色主题",
-            _ => "深色主题",
+            ThemeMode::Light => "切换到浅色主题",
+            _ => "切换到深色主题",
         };
         Button::new("theme-toggle")
             .ghost()
@@ -528,6 +528,7 @@ impl Render for TradeApp {
                             h_flex()
                                 .gap_1()
                                 .items_center()
+                                .child(self.network_button(cx))
                                 .child(self.theme_toggle_button(cx))
                                 .child(
                                     Button::new("window-minimize")
@@ -648,7 +649,6 @@ impl Render for TradeApp {
         if let Some(popup) = self.network_popup(cx) {
             root = root.child(popup);
         }
-        root = root.child(self.network_button(cx));
         if show_login_dialog && self.exchange_dialog.is_none() {
             root = root.child(self.login_dialog(cx));
         }

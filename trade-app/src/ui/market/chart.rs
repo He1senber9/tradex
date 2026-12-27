@@ -48,13 +48,6 @@ pub(super) const CHART_CARD_GAP: f32 = 8.0;
 pub(super) const MIN_MAIN_CHART_HEIGHT: f32 = 40.0;
 /// 受限主体高度下各副图的最小可绘制高度（标题行 + 画布）。
 pub(super) const COMPACT_SECTION_MIN_HEIGHT: f32 = 36.0;
-/// 主流交易所 MACD 配色：DIF 使用黄色，DEA 使用紫色。
-pub(super) const MACD_DIF_COLOR: u32 = 0xF0B90B;
-pub(super) const MACD_DEA_COLOR: u32 = 0xB15DFF;
-/// RSI 曲线颜色。
-pub(super) const RSI_COLOR: u32 = 0x4FA8FF;
-/// 分时均价线颜色。
-pub(super) const INTRADAY_AVERAGE_COLOR: u32 = 0xF0B90B;
 /// RSI 超买 / 超卖参考线。
 pub(super) const RSI_OVERBOUGHT: f32 = 70.0;
 pub(super) const RSI_OVERSOLD: f32 = 30.0;
@@ -1413,7 +1406,7 @@ pub(super) fn paint_intraday(
     } else {
         palette.bearish
     };
-    let average_color: Hsla = rgb(INTRADAY_AVERAGE_COLOR).into();
+    let average_color: Hsla = rgb(crate::ui::theme::current_palette().intraday_average).into();
 
     paint_polyline(
         points.iter().map(|point| point.average),

@@ -111,11 +111,8 @@ impl TradeApp {
 
         div()
             .id("network-status-button")
-            .absolute()
-            .right(px(20.))
-            .bottom(px(16.))
-            .w(px(40.))
-            .h(px(40.))
+            .w(px(24.))
+            .h(px(24.))
             .rounded_full()
             .flex()
             .items_center()
@@ -129,7 +126,7 @@ impl TradeApp {
             }))
             .child(
                 Icon::new(gpui_kit::assets::IconName::Globe)
-                    .size(px(18.))
+                    .size(px(14.))
                     .text_color(status_color),
             )
     }
@@ -143,7 +140,7 @@ impl TradeApp {
         let mut card = v_flex()
             .absolute()
             .right(px(20.))
-            .bottom(px(64.))
+            .top(px(44.))
             .w(px(300.))
             .p_3()
             .gap_2()

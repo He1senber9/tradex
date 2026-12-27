@@ -49,10 +49,10 @@ use crate::ui::table::{PaginationState, paginated_table, pagination_controls};
 use chart::{
     CHART_CARD_BORDER, CHART_CARD_GAP, CHART_CARD_PADDING, CandlePalette, CandlePlot,
     ChartDataState, ChartDerivedData, ChartHeaderModel, ChartMappingMode, DATA_ROW_HEIGHT,
-    HEADER_HEIGHT, HEADER_TOP_ROW_HEIGHT, HeaderField, HeaderTone, MACD_DEA_COLOR, MACD_DIF_COLOR,
-    RSI_COLOR, SECTION_TITLE_HEIGHT, STATUS_SLOT_HEIGHT, chart_data_state,
-    chart_layout_with_indicators, format_display_volume, kline_price, paint_candles,
-    paint_intraday, paint_intraday_volume, paint_macd, paint_rsi, paint_time_axis, paint_volume,
+    HEADER_HEIGHT, HEADER_TOP_ROW_HEIGHT, HeaderField, HeaderTone, SECTION_TITLE_HEIGHT,
+    STATUS_SLOT_HEIGHT, chart_data_state, chart_layout_with_indicators, format_display_volume,
+    kline_price, paint_candles, paint_intraday, paint_intraday_volume, paint_macd, paint_rsi,
+    paint_time_axis, paint_volume,
 };
 use table::MarketRows;
 
@@ -1673,14 +1673,15 @@ impl MarketPanel {
                 crosshair.a = 0.45;
                 let axis_color = cx.theme().muted_foreground;
                 let border = cx.theme().border;
+                let tokens = crate::ui::theme::current_palette();
                 let palette = CandlePalette {
                     bullish: cx.theme().chart_bullish,
                     bearish: cx.theme().chart_bearish,
                     grid,
                     crosshair,
-                    dif: rgb(MACD_DIF_COLOR).into(),
-                    dea: rgb(MACD_DEA_COLOR).into(),
-                    rsi: rgb(RSI_COLOR).into(),
+                    dif: rgb(tokens.macd_dif).into(),
+                    dea: rgb(tokens.macd_dea).into(),
+                    rsi: rgb(tokens.rsi).into(),
                 };
                 let histogram_color = if indicator.histogram >= 0.0 {
                     palette.bullish
@@ -2040,7 +2041,16 @@ impl MarketPanel {
 
     /// 渲染盘口卡片：卖盘在上、最新价居中、买盘在下；档位数随工作区高度自适应。
     fn order_book_panel(&self, cx: &mut Context<Self>, workspace_height: f32) -> impl IntoElement {
-        let visible_levels = order_book_visible_levels(workspace_height);
+        let capacity_levels = order_book_visible_levels(workspace_height);
+        let visible_levels = capacity_levels;
+        // 标题档位数必须与买卖两侧实际渲染行数一致，避免文案与实际列表矛盾。
+        let rendered_levels = match &self.order_book {
+            Some(book) => (
+                capacity_levels.min(book.bids.len()),
+                capacity_levels.min(book.asks.len()),
+            ),
+            None => (0, 0),
+        };
         #[cfg(test)]
         {
             let mut probe = self.chart_layout_probe.borrow_mut();
@@ -2088,7 +2098,11 @@ impl MarketPanel {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("买/卖 {visible_levels} 档")),
+                            .child(if self.order_book.is_some() {
+                                format!("买 {} / 卖 {} 档", rendered_levels.0, rendered_levels.1)
+                            } else {
+                                "买/卖 — 档".to_owned()
+                            }),
                     ),
             )
             .child(
@@ -2803,14 +2817,7 @@ impl MarketPanel {
                 foreground,
             ))
             .child(trade_check_row("只减仓", border))
-            .child(trade_check_row("止盈/止损", border))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child("仅界面展示，不提交委托"),
-            );
+            .child(trade_check_row("止盈/止损", border));
         #[cfg(test)]
         let row_info = {
             let children_probe = self.chart_layout_probe.clone();
@@ -3972,6 +3979,7 @@ impl Render for MarketPanel {
 impl MarketPanel {
     /// 注入“数据就绪”界面夹具。
     pub(crate) fn apply_ui_fixture(&mut self) {
+        self.reset_ui_fixture();
         self.install_ui_exchange_gateway();
         self.status = PanelStatus::Ready;
         self.ticker = Some(
@@ -4012,14 +4020,33 @@ impl MarketPanel {
         }
     }
 
-    /// 注入“行情拉取失败”界面夹具（错误态）。
+    /// 重置行情夹具到“无数据”初始态，避免场景之间互相污染。
+    pub(crate) fn reset_ui_fixture(&mut self) {
+        self.status = PanelStatus::Disconnected;
+        self.ticker = None;
+        self.ticker_error = None;
+        self.order_book = None;
+        self.order_book_error = None;
+        self.positions.clear();
+        self.orders.clear();
+        self.positions_status = PanelStatus::Disconnected;
+        self.orders_status = PanelStatus::Disconnected;
+        for kline in &mut self.klines {
+            kline.series = None;
+            kline.error = None;
+        }
+    }
+
+    /// 注入“行情拉取失败”界面夹具（错误态）：清空行情与图表数据，仅保留错误反馈。
     pub(crate) fn apply_ui_error_fixture(&mut self) {
+        self.reset_ui_fixture();
         self.install_ui_exchange_gateway();
         self.status = PanelStatus::Error("行情服务暂时不可用".to_owned());
         self.ticker_error = Some("行情拉取失败：连接超时".to_owned());
         self.order_book_error = Some("盘口拉取失败：连接超时".to_owned());
-        self.order_book = None;
-        self.ticker = None;
+        for kline in &mut self.klines {
+            kline.error = Some("K 线拉取失败：连接超时".to_owned());
+        }
     }
 }
 
@@ -5329,9 +5356,9 @@ mod tests {
             }
         }
 
-        if row_children[5].len() != 8 {
+        if row_children[5].len() != 7 {
             return Err(format!(
-                "{label} rendered {} info row children instead of 8 (可用余额/可买数量/预估手续费/当前仓位/订单价值/只减仓/止盈止损/提示)",
+                "{label} rendered {} info row children instead of 7 (可用余额/可买数量/预估手续费/当前仓位/订单价值/只减仓/止盈止损)",
                 row_children[5].len()
             ));
         }

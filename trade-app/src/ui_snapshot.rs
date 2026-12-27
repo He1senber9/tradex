@@ -164,8 +164,9 @@ impl Render for Shell {
     }
 }
 
-fn apply_scenario(app: &Entity<TradeApp>, cx: &mut gpui_kit::App, scenario: &str) {
+fn apply_scenario(app: &Entity<TradeApp>, cx: &mut gpui_kit::App, scenario: &str, mode: ThemeMode) {
     app.update(cx, |app, cx| {
+        app.theme = mode;
         app.page = match scenario {
             "account" | "account-dialog" => Page::Account,
             "strategy" => Page::Strategy,
@@ -180,7 +181,7 @@ fn apply_scenario(app: &Entity<TradeApp>, cx: &mut gpui_kit::App, scenario: &str
         app.market.update(cx, |panel, _| match scenario {
             "market" => panel.apply_ui_fixture(),
             "market-error" => panel.apply_ui_error_fixture(),
-            _ => {}
+            _ => panel.reset_ui_fixture(),
         });
         cx.notify();
     });
@@ -201,41 +202,39 @@ fn capture() -> Value {
     let mut failures: Vec<String> = Vec::new();
     let mut shots: Vec<Value> = Vec::new();
 
-    let mut cx = context();
-    cx.update(|cx| theme::apply_theme(ThemeMode::Dark, cx));
-    let (first_width, first_height) = sizes[0];
-    let app_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<TradeApp>>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(None));
-    let app_slot_for_build = app_slot.clone();
-    let window = cx
-        .open_window(
-            size(px(first_width), px(first_height)),
-            move |window, cx| {
+    for (width, height) in &sizes {
+        // 每个窗口尺寸使用独立上下文与新窗口：离屏渲染目标尺寸在窗口创建时确定，
+        // 运行时 resize 不会扩展渲染区域（会产生未渲染的黑边）。
+        let mut cx = context();
+        cx.update(|cx| theme::apply_theme(ThemeMode::Dark, cx));
+        let app_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<TradeApp>>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+        let app_slot_for_build = app_slot.clone();
+        let window = cx
+            .open_window(size(px(*width), px(*height)), move |window, cx| {
                 let app = cx.new(|cx| TradeApp::new_for_test(window, cx));
                 *app_slot_for_build.borrow_mut() = Some(app.clone());
                 cx.new(|_| Shell { app })
-            },
-        )
-        .unwrap_or_else(|error| {
-            panic!("无头离屏渲染不可用（renderer_unavailable）：{error:#}");
-        });
-    let handle: AnyWindowHandle = window.into();
-    let app = app_slot.borrow_mut().take().expect("app entity");
-    cx.simulate_window_scale_factor_change(handle, 1.0);
+            })
+            .unwrap_or_else(|error| {
+                panic!("无头离屏渲染不可用（renderer_unavailable）：{error:#}");
+            });
+        let handle: AnyWindowHandle = window.into();
+        let app = app_slot.borrow_mut().take().expect("app entity");
+        cx.simulate_window_scale_factor_change(handle, 1.0);
 
-    for scenario in &scenarios {
-        for mode in THEMES {
-            let palette = theme::palette(*mode);
-            for (width, height) in &sizes {
+        for scenario in &scenarios {
+            for mode in THEMES {
+                let palette = theme::palette(*mode);
                 // 切换主题与场景：只更新状态与主题 token，不重建视图。
                 cx.update(|cx| theme::apply_theme(*mode, cx));
-                cx.update(|cx| apply_scenario(&app, cx, scenario));
+                cx.update(|cx| apply_scenario(&app, cx, scenario, *mode));
                 cx.update_window(handle, |_, window, cx| {
-                    window.resize(size(px(*width), px(*height)));
                     window.refresh();
                     window.render_frame(cx);
+                    window.render_frame(cx);
                 })
-                .expect("apply scenario and resize window");
+                .expect("apply scenario and render window");
 
                 let elements: Vec<ElementBox> = cx
                     .update_window(handle, |_, window, cx| {
@@ -280,16 +279,18 @@ fn capture() -> Value {
                         value: 0.0,
                     });
                 }
-                let colors = {
-                    let mut seen = std::collections::HashSet::new();
-                    for pixel in image.pixels() {
-                        seen.insert(pixel.0);
-                        if seen.len() > 64 {
-                            break;
-                        }
+                let mut seen = std::collections::HashSet::new();
+                let mut black = 0usize;
+                let total = (image.width() * image.height()).max(1) as usize;
+                for pixel in image.pixels() {
+                    if pixel.0[0] == 0 && pixel.0[1] == 0 && pixel.0[2] == 0 {
+                        black += 1;
                     }
-                    seen.len()
-                };
+                    if seen.len() <= 64 {
+                        seen.insert(pixel.0);
+                    }
+                }
+                let colors = seen.len();
                 if colors < 8 {
                     violations.push(Violation {
                         kind: "render".to_owned(),
@@ -297,6 +298,20 @@ fn capture() -> Value {
                         element: file_name.clone(),
                         message: format!("截图疑似空白（仅有 {colors} 种颜色）"),
                         value: colors as f32,
+                    });
+                }
+                // 主题配色不含纯黑，出现纯黑像素即说明渲染区域未覆盖窗口（黑边）。
+                let black_ratio = black as f32 / total as f32;
+                if black_ratio > 0.005 {
+                    violations.push(Violation {
+                        kind: "render".to_owned(),
+                        severity: "P1".to_owned(),
+                        element: file_name.clone(),
+                        message: format!(
+                            "渲染区域未覆盖窗口：纯黑像素 {black} / {total}（{:.1}%）",
+                            black_ratio * 100.0
+                        ),
+                        value: black_ratio * 100.0,
                     });
                 }
                 violations.extend(metrics::check_contrast(palette));
@@ -353,6 +368,7 @@ fn capture() -> Value {
                         "violations": violations,
                         "blocking": blocking,
                         "uniqueColors": colors,
+                        "pureBlackRatio": (black_ratio * 10000.0).round() / 10000.0,
                     },
                 }));
             }

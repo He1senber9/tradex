@@ -645,10 +645,11 @@ impl TradeApp {
         } else {
             cx.theme().chart_bullish
         };
-        let today_color = if today_profit.is_some_and(|value| value.is_sign_negative()) {
-            cx.theme().chart_bearish
-        } else {
-            cx.theme().chart_bullish
+        // 无今日收益数据时使用中性次要文字色，避免空值被误读为盈利。
+        let today_color = match today_profit {
+            Some(value) if value.is_sign_negative() => cx.theme().chart_bearish,
+            Some(_) => cx.theme().chart_bullish,
+            None => cx.theme().muted_foreground,
         };
         let today_text = match today_profit {
             Some(value) => {

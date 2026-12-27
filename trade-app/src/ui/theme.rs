@@ -65,6 +65,14 @@ pub(crate) struct ThemePalette {
     pub(crate) chart_5: u32,
     /// K 线极值标签上的文字颜色（叠在涨跌色块之上）。
     pub(crate) chart_tag_foreground: u32,
+    /// MACD DIF 曲线颜色。
+    pub(crate) macd_dif: u32,
+    /// MACD DEA 曲线颜色。
+    pub(crate) macd_dea: u32,
+    /// RSI 曲线颜色。
+    pub(crate) rsi: u32,
+    /// 分时均价线颜色。
+    pub(crate) intraday_average: u32,
     pub(crate) input: u32,
     pub(crate) table: u32,
     pub(crate) table_even: u32,
@@ -114,6 +122,10 @@ pub(crate) const DARK: ThemePalette = ThemePalette {
     chart_4: 0xF0B90B,
     chart_5: 0xB15DFF,
     chart_tag_foreground: 0xFFFFFF,
+    macd_dif: 0xF0B90B,
+    macd_dea: 0xB15DFF,
+    rsi: 0x4FA8FF,
+    intraday_average: 0xF0B90B,
     input: 0x1F3538,
     table: 0x0C1719,
     table_even: 0x0F1C1E,
@@ -130,7 +142,7 @@ pub(crate) const LIGHT: ThemePalette = ThemePalette {
     background: 0xF4F7F8,
     panel: 0xFFFFFF,
     chrome: 0xE9EFF0,
-    border: 0xD2DCDD,
+    border: 0xA9BABC,
     foreground: 0x0E1A1C,
     muted_foreground: 0x54666A,
     primary: 0x0A6F5E,
@@ -163,7 +175,11 @@ pub(crate) const LIGHT: ThemePalette = ThemePalette {
     chart_4: 0x9A6E00,
     chart_5: 0x5E3A94,
     chart_tag_foreground: 0xFFFFFF,
-    input: 0xFFFFFF,
+    macd_dif: 0x8A6100,
+    macd_dea: 0x5E3A94,
+    rsi: 0x1F5FA8,
+    intraday_average: 0x8A6100,
+    input: 0x7F9194,
     table: 0xFFFFFF,
     table_even: 0xF7FAFA,
     table_head: 0xEDF3F4,
