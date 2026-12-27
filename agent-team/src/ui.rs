@@ -6,7 +6,10 @@
 //! `product_review` 阶段推进前会校验 `product-review.md` 是否引用了本次
 //! 证据（截图文件名与窗口尺寸）。
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -46,6 +49,64 @@ pub struct UiCaptureSummary {
 /// 门禁记录名。
 pub const UI_GATE_NAME: &str = "ui-aesthetic";
 
+fn ui_dir(store: &TaskStore) -> PathBuf {
+    store.task_dir.join("ui")
+}
+
+/// 解析并校验 UI 产物目录：默认且仅支持任务证据目录 `docs/tasks/<id>/ui`。
+fn resolve_ui_out_dir(store: &TaskStore, requested: Option<&Path>) -> Result<PathBuf> {
+    let default_dir = ui_dir(store);
+    fs::create_dir_all(&default_dir)
+        .with_context(|| format!("创建 UI 产物目录失败: {}", default_dir.display()))?;
+    let default_dir = default_dir
+        .canonicalize()
+        .with_context(|| format!("解析 UI 产物目录失败: {}", default_dir.display()))?;
+    let Some(requested) = requested else {
+        return Ok(default_dir);
+    };
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        store.repo_root.join(requested)
+    };
+    fs::create_dir_all(&candidate)
+        .with_context(|| format!("创建 UI 产物目录失败: {}", candidate.display()))?;
+    let candidate = candidate
+        .canonicalize()
+        .with_context(|| format!("解析 UI 产物目录失败: {}", candidate.display()))?;
+    if candidate != default_dir {
+        bail!(
+            "ui capture --out 必须指向任务 UI 证据目录 {}（当前: {}）；product_review 证据校验只读取该目录",
+            default_dir.display(),
+            candidate.display()
+        );
+    }
+    Ok(default_dir)
+}
+
+/// 清空 UI 产物目录中的旧截图、manifest、日志与隔离配置。
+fn clear_ui_artifacts(dir: &Path) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in
+        fs::read_dir(dir).with_context(|| format!("读取旧 UI 产物目录失败: {}", dir.display()))?
+    {
+        let entry = entry.context("读取旧 UI 产物目录项失败")?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)
+            .with_context(|| format!("读取旧 UI 产物元数据失败: {}", path.display()))?;
+        if metadata.is_dir() {
+            fs::remove_dir_all(&path)
+                .with_context(|| format!("清理旧 UI 产物目录失败: {}", path.display()))?;
+        } else {
+            fs::remove_file(&path)
+                .with_context(|| format!("清理旧 UI 产物文件失败: {}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// 执行无头 UI 捕获并记录 `ui-aesthetic` 门禁。
 pub fn capture(
     store: &TaskStore,
@@ -57,15 +118,9 @@ pub fn capture(
     if !worktree.is_dir() {
         bail!("任务 worktree 不存在: {}", worktree.display());
     }
-    let out_dir = options
-        .out
-        .clone()
-        .unwrap_or_else(|| store.task_dir.join("ui"));
-    fs::create_dir_all(&out_dir)
-        .with_context(|| format!("创建 UI 产物目录失败: {}", out_dir.display()))?;
-    let out_dir = out_dir
-        .canonicalize()
-        .with_context(|| format!("解析 UI 产物目录失败: {}", out_dir.display()))?;
+    let out_dir = resolve_ui_out_dir(store, options.out.as_deref())?;
+    // 捕获前清理旧产物，避免缩小 --pages/--sizes 矩阵后旧截图被 product-review 误引用。
+    clear_ui_artifacts(&out_dir)?;
     let log_path = out_dir.join("run.log");
 
     let args = vec![
@@ -91,7 +146,6 @@ pub fn capture(
         env.insert("TRADE_APP_UI_PAGES".to_owned(), pages.clone());
     }
 
-    let (git_head, fingerprint) = git::workspace_fingerprint(&worktree)?;
     let result = run_logged_process("cargo", &args, &worktree, &env, Some(1800), &log_path)
         .context("执行 trade-app 无头 UI 快照测试失败")?;
 
@@ -105,6 +159,8 @@ pub fn capture(
     } else {
         "failed"
     };
+    // 产物写入并忽略后，基于最终工作区重新计算指纹，确保门禁记录与当前证据一致。
+    let (git_head, fingerprint) = git::workspace_fingerprint(&worktree)?;
 
     let relative_log = log_path
         .strip_prefix(&store.task_dir)
@@ -229,9 +285,39 @@ pub fn summarize_manifest(
     (pass && result.success && shots > 0, shots, failures)
 }
 
-/// 列出 `ui/` 目录下的截图文件名（稳定排序）。
-pub fn ui_screenshots(store: &TaskStore) -> Result<Vec<String>> {
-    let dir = store.task_dir.join("ui");
+/// 读取当前 `ui/manifest.json`；缺失返回 `None`。
+fn read_manifest(store: &TaskStore) -> Result<Option<Value>> {
+    let path = ui_dir(store).join("manifest.json");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(&path)
+        .with_context(|| format!("读取 UI manifest 失败: {}", path.display()))?;
+    let manifest = serde_json::from_str::<Value>(&text)
+        .with_context(|| format!("解析 UI manifest 失败: {}", path.display()))?;
+    Ok(Some(manifest))
+}
+
+fn manifest_screenshot_names(manifest: &Value) -> Vec<String> {
+    let mut names: Vec<String> = manifest
+        .get("shots")
+        .and_then(Value::as_array)
+        .map(|shots| {
+            shots
+                .iter()
+                .filter_map(|shot| shot.get("screenshot").and_then(Value::as_str))
+                .filter(|name| name.ends_with(".png") && !name.contains(['/', '\\']))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn scan_ui_pngs(store: &TaskStore) -> Result<Vec<String>> {
+    let dir = ui_dir(store);
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
@@ -251,12 +337,25 @@ pub fn ui_screenshots(store: &TaskStore) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// 列出当前 UI 证据截图文件名（优先当前 `manifest.json` 清单，稳定排序）。
+pub fn ui_screenshots(store: &TaskStore) -> Result<Vec<String>> {
+    if let Some(manifest) = read_manifest(store)? {
+        let names = manifest_screenshot_names(&manifest);
+        if !names.is_empty() {
+            return Ok(names);
+        }
+    }
+    scan_ui_pngs(store)
+}
+
 /// 校验 `product_review` 阶段的产品审核报告是否引用了可复核的无头 UI 证据。
 ///
 /// 要求：
-/// 1. `state.gates["ui-aesthetic"]` 已执行且通过；
-/// 2. `ui/` 下存在 PNG 截图，且报告中至少引用了一个真实截图文件名；
-/// 3. 报告包含窗口尺寸标记（如 `960×760` 或 `960x760`）。
+/// 1. `state.gates["ui-aesthetic"]` 已执行、通过且 `git_head`/`fingerprint`
+///    与当前任务 worktree 一致（代码或工作区变化后旧证据失效）；
+/// 2. 存在当前 `ui/manifest.json` 且 `pass == true`，截图清单与文件来自该 manifest；
+/// 3. 报告引用当前 manifest 中至少一个存在的截图文件名；
+/// 4. 报告包含 960×760 与至少一个更大窗口尺寸（1280×800 / 1440×900）。
 pub fn verify_product_review_evidence(
     store: &TaskStore,
     state: &TaskState,
@@ -264,7 +363,24 @@ pub fn verify_product_review_evidence(
 ) -> Result<Vec<String>> {
     let mut errors = Vec::new();
     match state.gates.get(UI_GATE_NAME) {
-        Some(record) if record.status == "passed" => {}
+        Some(record) if record.status == "passed" => {
+            let worktree = git::resolve_worktree(&store.repo_root, &state.worktree);
+            match git::workspace_fingerprint(&worktree) {
+                Ok((current_head, current_fingerprint)) => {
+                    if record.git_head != current_head || record.fingerprint != current_fingerprint
+                    {
+                        errors.push(format!(
+                            "UI 证据门禁 {UI_GATE_NAME} 已过期（记录 HEAD {}，当前 HEAD {}），代码或工作区在通过后发生变化，请重新执行 teamctl ui capture {}",
+                            record.git_head, current_head, state.task_id
+                        ));
+                    }
+                }
+                Err(error) => errors.push(format!(
+                    "无法读取任务 worktree（{}）当前指纹以校验 {UI_GATE_NAME} 门禁: {error:#}",
+                    worktree.display()
+                )),
+            }
+        }
         Some(record) => errors.push(format!(
             "UI 证据门禁 {UI_GATE_NAME} 未通过（status={}），修复后执行 teamctl ui capture {}",
             record.status, state.task_id
@@ -274,39 +390,78 @@ pub fn verify_product_review_evidence(
             state.task_id
         )),
     }
-    let screenshots = ui_screenshots(store)?;
-    if screenshots.is_empty() {
-        errors.push(format!(
-            "docs/tasks/{}/ui/ 下没有截图，请执行 teamctl ui capture {}",
+
+    let ui_dir = ui_dir(store);
+    let mut screenshot_names = Vec::new();
+    match read_manifest(store) {
+        Ok(Some(manifest)) => {
+            if manifest.get("pass").and_then(Value::as_bool) != Some(true) {
+                errors.push(format!(
+                    "当前 ui/manifest.json 未标记通过（pass != true），请重新执行 teamctl ui capture {}",
+                    state.task_id
+                ));
+            }
+            screenshot_names = manifest_screenshot_names(&manifest);
+            if screenshot_names.is_empty() {
+                errors.push(format!(
+                    "当前 ui/manifest.json 未列出任何截图，请重新执行 teamctl ui capture {}",
+                    state.task_id
+                ));
+            } else {
+                let missing: Vec<&str> = screenshot_names
+                    .iter()
+                    .filter(|name| !ui_dir.join(name.as_str()).is_file())
+                    .map(String::as_str)
+                    .collect();
+                if !missing.is_empty() {
+                    errors.push(format!(
+                        "当前 ui/manifest.json 列出的截图文件缺失: {}，请重新执行 teamctl ui capture {}",
+                        missing.join(", "),
+                        state.task_id
+                    ));
+                }
+                let present: Vec<&str> = screenshot_names
+                    .iter()
+                    .filter(|name| ui_dir.join(name.as_str()).is_file())
+                    .map(String::as_str)
+                    .collect();
+                if !present.is_empty() && !present.iter().any(|name| report.contains(name)) {
+                    errors.push(format!(
+                        "product-review.md 未引用当前 manifest 中的真实截图文件名（可用：{}）",
+                        present
+                            .iter()
+                            .take(3)
+                            .copied()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+            }
+        }
+        Ok(None) => errors.push(format!(
+            "缺少当前 UI 证据清单 docs/tasks/{}/ui/manifest.json，请执行 teamctl ui capture {}",
             state.task_id, state.task_id
-        ));
-    } else if !screenshots
-        .iter()
-        .any(|name| report.contains(name.as_str()))
-    {
-        errors.push(format!(
-            "product-review.md 未引用任何真实截图文件名（可用：{}）",
-            screenshots
-                .iter()
-                .take(3)
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+        )),
+        Err(error) => errors.push(format!("无法读取当前 UI 证据清单: {error:#}")),
     }
+
     // 窗口尺寸必须由报告正文明确记录，不能仅隐含在截图文件名里。
     let mut report_body = report.to_owned();
-    for name in &screenshots {
+    let mut names_for_stripping = scan_ui_pngs(store)?;
+    names_for_stripping.extend(screenshot_names);
+    for name in &names_for_stripping {
         report_body = report_body.replace(name.as_str(), "");
     }
-    let has_window_size = ["×", "x", "X"].iter().any(|separator| {
-        report_body.contains(&format!("960{separator}760"))
-            || report_body.contains(&format!("1280{separator}800"))
-            || report_body.contains(&format!("1440{separator}900"))
-    });
-    if !has_window_size {
+    let has_size = |width: &str, height: &str| {
+        ["×", "x", "X"]
+            .iter()
+            .any(|separator| report_body.contains(&format!("{width}{separator}{height}")))
+    };
+    let has_minimum = has_size("960", "760");
+    let has_larger = has_size("1280", "800") || has_size("1440", "900");
+    if !has_minimum || !has_larger {
         errors.push(
-            "product-review.md 未记录验证窗口尺寸（至少 960×760 与一个更大窗口，如 1280x800 / 1440x900）"
+            "product-review.md 未记录验证窗口尺寸（必须包含 960×760 以及至少一个更大窗口 1280x800 / 1440x900）"
                 .to_owned(),
         );
     }
@@ -317,7 +472,7 @@ pub fn verify_product_review_evidence(
 pub fn evidence_section(store: &TaskStore, config: &ConfigBundle, task_id: &str) -> String {
     let mut section = String::new();
     section.push_str("\n## UI 证据（无头捕获）\n\n");
-    let ui_dir = store.task_dir.join("ui");
+    let ui_dir = ui_dir(store);
     let screenshots = ui_screenshots(store).unwrap_or_default();
     if screenshots.is_empty() {
         section.push_str(&format!(
@@ -388,7 +543,7 @@ mod tests {
         }
     }
 
-    fn passed_record() -> GateRecord {
+    fn passed_record(git_head: &str, fingerprint: &str) -> GateRecord {
         GateRecord {
             gate: UI_GATE_NAME.to_owned(),
             status: "passed".to_owned(),
@@ -397,10 +552,67 @@ mod tests {
             duration_ms: 5,
             command: "cargo test -p trade-app ui_aesthetic_gate".to_owned(),
             log: "ui/run.log".to_owned(),
-            git_head: "abc".to_owned(),
-            fingerprint: "def".to_owned(),
+            git_head: git_head.to_owned(),
+            fingerprint: fingerprint.to_owned(),
             executed_at: "now".to_owned(),
         }
+    }
+
+    fn init_git_fixture(store: &TaskStore) -> (String, String) {
+        let root = &store.repo_root;
+        fs::write(root.join(".gitignore"), "docs/tasks/*/ui/\n").expect("write gitignore");
+        crate::git::run_git(root, &["init", "-q"]).expect("git init");
+        crate::git::run_git(root, &["config", "user.email", "teamctl@example.com"])
+            .expect("git config email");
+        crate::git::run_git(root, &["config", "user.name", "teamctl test"])
+            .expect("git config name");
+        crate::git::run_git(root, &["add", ".gitignore"]).expect("git add");
+        crate::git::run_git(root, &["commit", "-q", "-m", "init"]).expect("git commit");
+        crate::git::workspace_fingerprint(root).expect("fingerprint")
+    }
+
+    fn write_manifest(store: &TaskStore, screenshots: &[&str]) {
+        let shots: Vec<Value> = screenshots
+            .iter()
+            .map(|name| json!({ "screenshot": name }))
+            .collect();
+        let manifest = json!({
+            "taskId": store.id,
+            "pass": true,
+            "shots": shots,
+            "failures": [],
+        });
+        fs::write(
+            store.task_dir.join("ui/manifest.json"),
+            serde_json::to_string_pretty(&manifest).expect("serialize manifest"),
+        )
+        .expect("write manifest");
+    }
+
+    fn evidence_fixture(name: &str) -> (TaskStore, TaskState) {
+        let store = temp_store(name);
+        let (git_head, fingerprint) = init_git_fixture(&store);
+        fs::write(store.task_dir.join("ui/market-dark-960x760.png"), b"png")
+            .expect("write screenshot");
+        write_manifest(&store, &["market-dark-960x760.png"]);
+        let mut state: TaskState = serde_json::from_value(json!({
+            "taskId": "feature-ui",
+            "type": "feature",
+            "title": "t",
+            "phase": "product_review",
+            "branch": "feat/ui",
+            "worktree": store.repo_root.to_string_lossy(),
+            "baseBranch": "dev",
+            "baseCommit": "abc",
+            "createdAt": "now",
+            "updatedAt": "now"
+        }))
+        .expect("state");
+        state.gates.insert(
+            UI_GATE_NAME.to_owned(),
+            passed_record(&git_head, &fingerprint),
+        );
+        (store, state)
     }
 
     #[test]
@@ -452,41 +664,86 @@ mod tests {
     }
 
     #[test]
-    fn product_review_requires_gate_screenshot_reference_and_window_size() {
-        let store = temp_store("evidence");
-        fs::write(store.task_dir.join("ui/market-dark-960x760.png"), b"png")
-            .expect("write screenshot");
-        let mut state: TaskState = serde_json::from_value(json!({
-            "taskId": "feature-ui",
-            "type": "feature",
-            "title": "t",
-            "phase": "product_review",
-            "branch": "feat/ui",
-            "worktree": "/tmp/wt",
-            "baseBranch": "dev",
-            "baseCommit": "abc",
-            "createdAt": "now",
-            "updatedAt": "now"
-        }))
-        .expect("state");
+    fn product_review_requires_fresh_gate_manifest_and_screenshot_reference() {
+        let (store, mut state) = evidence_fixture("evidence");
+        let report = "结论：通过\n- 证据：ui/market-dark-960x760.png（960x760、1280x800）\n";
 
-        let report = "结论：通过\n- 证据：ui/market-dark-960x760.png（960x760）\n";
         // 缺 gate 记录
+        let record = state
+            .gates
+            .remove(UI_GATE_NAME)
+            .expect("fixture gate record");
         let errors = verify_product_review_evidence(&store, &state, report).expect("verify");
-        assert_eq!(errors.len(), 1);
+        assert_eq!(errors.len(), 1, "{errors:#?}");
         assert!(errors[0].contains("teamctl ui capture"));
 
-        state.gates.insert(UI_GATE_NAME.to_owned(), passed_record());
+        state.gates.insert(UI_GATE_NAME.to_owned(), record.clone());
         assert!(
             verify_product_review_evidence(&store, &state, report)
                 .expect("verify")
                 .is_empty()
         );
 
+        // 门禁记录 HEAD 过期
+        let mut stale_head = state.clone();
+        stale_head
+            .gates
+            .get_mut(UI_GATE_NAME)
+            .expect("record")
+            .git_head = "old-head".to_owned();
+        let errors = verify_product_review_evidence(&store, &stale_head, report).expect("verify");
+        assert!(
+            errors.iter().any(|error| error.contains("已过期")),
+            "{errors:#?}"
+        );
+
+        // 门禁记录工作区指纹过期
+        let mut stale_fingerprint = state.clone();
+        stale_fingerprint
+            .gates
+            .get_mut(UI_GATE_NAME)
+            .expect("record")
+            .fingerprint = "old-fingerprint".to_owned();
+        let errors =
+            verify_product_review_evidence(&store, &stale_fingerprint, report).expect("verify");
+        assert!(
+            errors.iter().any(|error| error.contains("已过期")),
+            "{errors:#?}"
+        );
+
+        // 当前 worktree 代码变化后，即使 gate 记录格式完整也必须失效
+        let original_gitignore =
+            fs::read_to_string(store.repo_root.join(".gitignore")).expect("read gitignore");
+        fs::write(
+            store.repo_root.join(".gitignore"),
+            "docs/tasks/*/ui/\n# changed\n",
+        )
+        .expect("modify tracked file");
+        let errors = verify_product_review_evidence(&store, &state, report).expect("verify");
+        assert!(
+            errors.iter().any(|error| error.contains("已过期")),
+            "{errors:#?}"
+        );
+        fs::write(store.repo_root.join(".gitignore"), original_gitignore)
+            .expect("restore gitignore");
+
         // 缺截图引用
         let errors = verify_product_review_evidence(&store, &state, "结论：通过\n960x760\n")
             .expect("verify");
         assert!(errors.iter().any(|error| error.contains("截图文件名")));
+
+        // 旧 PNG 不在当前 manifest 清单中，不能作为引用证据
+        fs::write(store.task_dir.join("ui/stale-dark-960x760.png"), b"png")
+            .expect("write stale screenshot");
+        let errors = verify_product_review_evidence(
+            &store,
+            &state,
+            "结论：通过\nui/stale-dark-960x760.png（960x760、1280x800）\n",
+        )
+        .expect("verify");
+        assert!(errors.iter().any(|error| error.contains("截图文件名")));
+        fs::remove_file(store.task_dir.join("ui/stale-dark-960x760.png"))
+            .expect("remove stale screenshot");
 
         // 缺窗口尺寸
         let errors = verify_product_review_evidence(
@@ -497,14 +754,74 @@ mod tests {
         .expect("verify");
         assert!(errors.iter().any(|error| error.contains("窗口尺寸")));
 
+        // 缺少当前 manifest
+        fs::remove_file(store.task_dir.join("ui/manifest.json")).expect("remove manifest");
+        let errors = verify_product_review_evidence(&store, &state, report).expect("verify");
+        assert!(errors.iter().any(|error| error.contains("manifest.json")));
+        write_manifest(&store, &["market-dark-960x760.png"]);
+
         // 门禁未通过
         let mut failed_state = state.clone();
-        let mut record = passed_record();
-        record.status = "failed".to_owned();
-        failed_state.gates.insert(UI_GATE_NAME.to_owned(), record);
+        failed_state
+            .gates
+            .get_mut(UI_GATE_NAME)
+            .expect("record")
+            .status = "failed".to_owned();
         let errors = verify_product_review_evidence(&store, &failed_state, report).expect("verify");
         assert!(errors.iter().any(|error| error.contains("未通过")));
 
+        let _ = fs::remove_dir_all(&store.repo_root);
+    }
+
+    #[test]
+    fn window_size_requires_minimum_and_larger_viewport() {
+        let (store, state) = evidence_fixture("window-sizes");
+        let base = "结论：通过\n证据：ui/market-dark-960x760.png\n";
+
+        for single in ["960×760", "960x760", "1280x800", "1440x900"] {
+            let report = format!("{base}{single}\n");
+            let errors = verify_product_review_evidence(&store, &state, &report).expect("verify");
+            assert!(
+                errors.iter().any(|error| error.contains("窗口尺寸")),
+                "单一尺寸 {single} 应被拒绝: {errors:#?}"
+            );
+        }
+        for pair in [
+            "960×760 / 1280×800",
+            "960x760 / 1440x900",
+            "960X760 / 1280X800",
+        ] {
+            let report = format!("{base}{pair}\n");
+            let errors = verify_product_review_evidence(&store, &state, &report).expect("verify");
+            assert!(
+                !errors.iter().any(|error| error.contains("窗口尺寸")),
+                "合法尺寸组合 {pair} 不应报窗口尺寸错误: {errors:#?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&store.repo_root);
+    }
+
+    #[test]
+    fn capture_out_must_match_task_ui_dir_and_cleanup_removes_old_artifacts() {
+        let store = temp_store("out");
+        let default_dir = resolve_ui_out_dir(&store, None).expect("default out dir");
+        let relative = resolve_ui_out_dir(&store, Some(Path::new("docs/tasks/feature-ui/ui")))
+            .expect("task ui out dir");
+        assert_eq!(default_dir, relative);
+
+        let elsewhere = store.repo_root.join("elsewhere");
+        let error = resolve_ui_out_dir(&store, Some(&elsewhere))
+            .expect_err("custom out dir outside task ui must be rejected");
+        assert!(error.to_string().contains("必须指向"), "{error:#}");
+
+        fs::write(default_dir.join("old.png"), b"png").expect("write old png");
+        fs::write(default_dir.join("manifest.json"), b"{}").expect("write old manifest");
+        fs::write(default_dir.join("run.log"), b"log").expect("write old log");
+        fs::create_dir_all(default_dir.join(".config")).expect("create config dir");
+        fs::write(default_dir.join(".config/theme.json"), b"{}").expect("write old config");
+        clear_ui_artifacts(&default_dir).expect("clear artifacts");
+        assert!(default_dir.is_dir());
+        assert_eq!(fs::read_dir(&default_dir).expect("read ui dir").count(), 0);
         let _ = fs::remove_dir_all(&store.repo_root);
     }
 

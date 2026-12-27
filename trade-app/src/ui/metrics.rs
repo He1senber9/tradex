@@ -48,6 +48,18 @@ pub(crate) struct ElementBox {
     pub(crate) visible: bool,
     /// 元素是否禁用。
     pub(crate) disabled: bool,
+    /// 元素实际渲染前景色（字形颜色，`#RRGGBB`）。
+    #[serde(default)]
+    pub(crate) foreground: Option<String>,
+    /// 元素实际渲染背景色（`#RRGGBB`）。
+    #[serde(default)]
+    pub(crate) background: Option<String>,
+    /// 逐元素实际对比度（前景色/背景色）。
+    #[serde(default)]
+    pub(crate) contrast: Option<f32>,
+    /// 逐元素对比度是否达到 WCAG AA 正文阈值。
+    #[serde(default, rename = "pass")]
+    pub(crate) contrast_pass: Option<bool>,
 }
 
 impl ElementBox {
@@ -120,8 +132,22 @@ pub(crate) fn contrast_ratio(foreground: u32, background: u32) -> f32 {
     (lighter + 0.05) / (darker + 0.05)
 }
 
-/// 检查主题配色表中所有文本/背景对是否满足对比度阈值。
-pub(crate) fn check_contrast(palette: &ThemePalette) -> Vec<Violation> {
+/// 解析 `#RRGGBB` 或 `RRGGBB` 形式的颜色。
+pub(crate) fn parse_hex_color(value: &str) -> Option<u32> {
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    if hex.len() != 6 {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
+/// 对比度是否达到正文 WCAG AA 阈值。
+pub(crate) fn contrast_passes(ratio: f32) -> bool {
+    ratio + f32::EPSILON >= CONTRAST_THRESHOLD
+}
+
+/// 检查主题配色表中所有文本/背景 token 对是否满足对比度阈值。
+pub(crate) fn check_token_contrast(palette: &ThemePalette) -> Vec<Violation> {
     palette
         .contrast_pairs()
         .into_iter()
@@ -138,6 +164,65 @@ pub(crate) fn check_contrast(palette: &ThemePalette) -> Vec<Violation> {
             })
         })
         .collect()
+}
+
+/// 基于 manifest 元素实际渲染色检查逐元素文本对比度。
+///
+/// 每个可见元素必须带有实际采集到的前景/背景色；缺失视为不可验证的 P1 违规，
+/// 而不是静默跳过。比值按元素实际颜色重新计算，不信任静态 token 表。
+pub(crate) fn check_contrast(elements: &[ElementBox]) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    // 模态弹窗打开时，仅校验弹窗层（遮罩及其子树）；被遮罩覆盖的背景元素不可交互，
+    // 不纳入正文对比度要求。禁用控件按 WCAG 1.4.3 豁免。
+    let modal_path = elements
+        .iter()
+        .find(|element| element.visible && element.role.as_deref() == Some("dialog"))
+        .map(|element| element.path.as_str());
+    let in_active_layer = |element: &ElementBox| {
+        let Some(modal) = modal_path else {
+            return true;
+        };
+        element.path == modal
+            || element
+                .path
+                .strip_prefix(modal)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    for element in elements
+        .iter()
+        .filter(|element| element.visible && !element.disabled && in_active_layer(element))
+    {
+        let (Some(foreground), Some(background)) = (
+            element.foreground.as_deref().and_then(parse_hex_color),
+            element.background.as_deref().and_then(parse_hex_color),
+        ) else {
+            violations.push(Violation {
+                kind: "contrast".to_owned(),
+                severity: "P1".to_owned(),
+                element: element.describe(),
+                message: format!(
+                    "元素缺少实际渲染前景/背景色，无法验证对比度：{}",
+                    element.describe()
+                ),
+                value: 0.0,
+            });
+            continue;
+        };
+        let ratio = contrast_ratio(foreground, background);
+        if !contrast_passes(ratio) {
+            violations.push(Violation {
+                kind: "contrast".to_owned(),
+                severity: "P1".to_owned(),
+                element: element.describe(),
+                message: format!(
+                    "{} 实际对比度 {ratio:.2}:1 低于 WCAG AA 阈值 {CONTRAST_THRESHOLD:.1}:1（#{foreground:06X} on #{background:06X}）",
+                    element.describe()
+                ),
+                value: ratio,
+            });
+        }
+    }
+    violations
 }
 
 /// 检查元素是否越出窗口边界（右侧/底部溢出）或落在窗口外。
@@ -350,6 +435,10 @@ mod tests {
             height,
             visible: true,
             disabled: false,
+            foreground: None,
+            background: None,
+            contrast: None,
+            contrast_pass: None,
         }
     }
 
@@ -363,7 +452,7 @@ mod tests {
     #[test]
     fn both_themes_pass_wcag_aa_on_every_token_pair() {
         for palette in [&DARK, &LIGHT] {
-            let violations = check_contrast(palette);
+            let violations = check_token_contrast(palette);
             assert!(
                 violations.is_empty(),
                 "theme {} contrast violations: {violations:#?}",
@@ -393,6 +482,9 @@ mod tests {
         }
         assert_ne!(DARK.background, LIGHT.background);
         assert_ne!(DARK.foreground, LIGHT.foreground);
+        assert_ne!(DARK.overlay, LIGHT.overlay);
+        assert_eq!(DARK.overlay & 0xFF, 0x66);
+        assert_eq!(LIGHT.overlay & 0xFF, 0x66);
     }
 
     #[test]
@@ -413,6 +505,10 @@ mod tests {
                 height: 24.0,
                 visible: true,
                 disabled: false,
+                foreground: None,
+                background: None,
+                contrast: None,
+                contrast_pass: None,
             },
         ];
         let violations = check_overflow(&elements, 960.0, 760.0);
@@ -521,6 +617,97 @@ mod tests {
             offenders.is_empty(),
             "发现小于 {MIN_FONT_SIZE}px 的字号声明：{offenders:#?}"
         );
+    }
+
+    #[test]
+    fn check_contrast_uses_actual_element_colors() {
+        let mut low = element("label", 10.0, 10.0, 80.0, 20.0);
+        low.foreground = Some("#777777".to_owned());
+        low.background = Some("#FFFFFF".to_owned());
+        low.contrast = Some(contrast_ratio(0x777777, 0xFFFFFF));
+        low.contrast_pass = Some(false);
+        let violations = check_contrast(&[low]);
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].message.contains("实际对比度"));
+
+        let mut high = element("label", 10.0, 10.0, 80.0, 20.0);
+        high.foreground = Some("#000000".to_owned());
+        high.background = Some("#FFFFFF".to_owned());
+        assert!(check_contrast(&[high]).is_empty());
+
+        // 静态主题 token 全部通过也不能掩盖元素实际颜色缺失。
+        let missing = element("label", 10.0, 10.0, 80.0, 20.0);
+        let violations = check_contrast(&[missing]);
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].message.contains("缺少实际渲染前景/背景色"));
+    }
+
+    #[test]
+    fn no_hardcoded_color_literals_in_app_sources() {
+        let needles = [
+            concat!("rg", "b(0x"),
+            concat!("rgb", "a(0x"),
+            concat!("hs", "la(0x"),
+            concat!("hs", "b(0x"),
+        ];
+        fn walk(dir: &std::path::Path, needles: &[&str], offenders: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, needles, offenders);
+                    continue;
+                }
+                if path.extension().and_then(|value| value.to_str()) != Some("rs") {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                for (index, line) in text.lines().enumerate() {
+                    if needles.iter().any(|needle| line.contains(needle)) {
+                        offenders.push(format!("{}:{} {}", path.display(), index + 1, line.trim()));
+                    }
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        walk(&root, &needles, &mut offenders);
+        assert!(
+            offenders.is_empty(),
+            "发现硬编码颜色字面量（应改用 ui/theme.rs 语义 token）：{offenders:#?}"
+        );
+    }
+
+    #[test]
+    fn check_contrast_exempts_disabled_and_modal_background_layers() {
+        let mut disabled = element("button", 10.0, 10.0, 80.0, 24.0);
+        disabled.disabled = true;
+        disabled.foreground = Some("#777777".to_owned());
+        disabled.background = Some("#FFFFFF".to_owned());
+        assert!(check_contrast(&[disabled]).is_empty());
+
+        let mut modal = element("dialog", 0.0, 0.0, 960.0, 760.0);
+        modal.path = "root/dialog".to_owned();
+        modal.foreground = Some("#000000".to_owned());
+        modal.background = Some("#FFFFFF".to_owned());
+
+        let mut behind = element("button", 10.0, 10.0, 80.0, 24.0);
+        behind.path = "root/sidebar/button".to_owned();
+        behind.foreground = Some("#777777".to_owned());
+        behind.background = Some("#FFFFFF".to_owned());
+
+        let mut inside = element("button", 10.0, 10.0, 80.0, 24.0);
+        inside.path = "root/dialog/button".to_owned();
+        inside.foreground = Some("#777777".to_owned());
+        inside.background = Some("#FFFFFF".to_owned());
+
+        let violations = check_contrast(&[modal, behind, inside]);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert!(violations[0].message.contains("#777777"));
     }
 
     #[test]

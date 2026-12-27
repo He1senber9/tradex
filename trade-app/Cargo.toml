@@ -26,3 +26,5 @@ uuid.workspace = true
 [dev-dependencies]
 # 无头 UI 快照测试需要 GPUI 的 test-support（元素观察 + 离屏渲染）与 driver 协议。
 gpui-kit = { version = "1", features = ["test-support", "driver"] }
+# 启用 GPUI 场景快照（rendered_scene），用于采集元素实际渲染的前景/背景色。
+gpui = { version = "0.3.0", features = ["bench-support"] }

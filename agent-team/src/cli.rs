@@ -589,7 +589,7 @@ fn cmd_ui_capture(parsed: &Parsed) -> Result<()> {
     parsed.reject_unknown(&["sizes", "pages", "out"], &[])?;
     if parsed.positionals.len() != 3 {
         bail!(
-            "用法: teamctl ui capture <task-id> [--sizes 960x760,1280x800,1440x900] [--pages market,account,strategy] [--out <dir>]"
+            "用法: teamctl ui capture <task-id> [--sizes 960x760,1280x800,1440x900] [--pages market,account,strategy] [--out docs/tasks/<task-id>/ui]"
         );
     }
     let id = require_id(parsed, 2)?;
@@ -697,7 +697,7 @@ fn cmd_github_sync(parsed: &Parsed) -> Result<()> {
 fn print_help() {
     println!(
         "teamctl - 工具中立的 Agent Team 控制平面\n\n\
-用法:\n  teamctl validate\n  teamctl task new --type <type> --title <title> [--id <id>] [--branch <branch>] [--base <branch>] [--worktree <path>]\n  teamctl task status <id> [--json]\n  teamctl task next <id> [--json]\n  teamctl task advance <id> [--to <state>]\n  teamctl task retry <id> [--reason <text>]\n  teamctl task approve <id> --gate <name> --by <name> [--note <text>]\n  teamctl gate run <id> [--gate <name>] [--profile <name>]\n  teamctl run <id> --tool <opencode|codex> --role <role>\n  teamctl github sync <id> [--pr]\n  teamctl review pr <number> --tool <opencode|codex> [--agent <id|name>] [--task <id>]\n  teamctl pr auto --tool <opencode|codex> (--pr <number> | --all) [--agent <id|name>] [--rounds <n>] [--no-merge]\n  teamctl ui capture <task-id> [--sizes <list>] [--pages <list>] [--out <dir>]\n  teamctl requirement check <task-id>\n  teamctl agents list [--json]\n  teamctl agents assign <issue-number> --agent <id|name>\n\n任务状态保存在 docs/tasks/<id>/state.json，配置位于 agent-team/config/。"
+用法:\n  teamctl validate\n  teamctl task new --type <type> --title <title> [--id <id>] [--branch <branch>] [--base <branch>] [--worktree <path>]\n  teamctl task status <id> [--json]\n  teamctl task next <id> [--json]\n  teamctl task advance <id> [--to <state>]\n  teamctl task retry <id> [--reason <text>]\n  teamctl task approve <id> --gate <name> --by <name> [--note <text>]\n  teamctl gate run <id> [--gate <name>] [--profile <name>]\n  teamctl run <id> --tool <opencode|codex> --role <role>\n  teamctl github sync <id> [--pr]\n  teamctl review pr <number> --tool <opencode|codex> [--agent <id|name>] [--task <id>]\n  teamctl pr auto --tool <opencode|codex> (--pr <number> | --all) [--agent <id|name>] [--rounds <n>] [--no-merge]\n  teamctl ui capture <task-id> [--sizes <list>] [--pages <list>] [--out docs/tasks/<task-id>/ui]\n  teamctl requirement check <task-id>\n  teamctl agents list [--json]\n  teamctl agents assign <issue-number> --agent <id|name>\n\n任务状态保存在 docs/tasks/<id>/state.json，配置位于 agent-team/config/。"
     );
 }
 

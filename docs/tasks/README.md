@@ -24,10 +24,11 @@ teamctl ui capture <task-id>                     # 默认三档窗口 × 深浅�
 teamctl ui capture <task-id> --sizes 960x760,1440x900 --pages market,account
 ```
 
-命令会执行 `trade-app` 的无头 UI 快照 harness，把 PNG 截图、`manifest.json`（元素几何、
-对比度与违规指标）和 `run.log` 写入 `docs/tasks/<task-id>/ui/`，并把 `ui-aesthetic`
-门禁结果记录到 `state.gates`。`product_review -> review` 推进前会校验该记录、
-报告对真实截图文件名的引用以及窗口尺寸记录。
+命令会执行 `trade-app` 的无头 UI 快照 harness，先清理旧产物，再把 PNG 截图、`manifest.json`（元素几何、
+对比度与违规指标）和 `run.log` 写入仓库 `.gitignore` 已忽略的 `docs/tasks/<task-id>/ui/`（`--out`
+仅允许指向该目录），并把 `ui-aesthetic` 门禁结果记录到 `state.gates`。
+`product_review -> review` 推进前会校验该门禁记录的 HEAD/工作区指纹与当前 worktree 一致、当前
+`ui/manifest.json` 通过且截图存在、报告引用当前 manifest 中的真实截图文件名并记录窗口尺寸。
 
 `brief.md` 需遵循 `agent-team/templates/brief.md`，并通过：
 

@@ -23,7 +23,10 @@ use std::{
 
 use gpui_kit::component::ThemeMode;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{AnyWindowHandle, AppContext as _, Context, Entity, Render, Window, px, size};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Bounds, Context, Entity, Hsla, Render, ScaledPixels, Scene,
+    Window, px, size,
+};
 use serde_json::{Value, json};
 
 use crate::app::{AccountTab, Page, TradeApp};
@@ -93,38 +96,72 @@ fn out_dir() -> PathBuf {
     target.join("ui-shots")
 }
 
-fn parse_sizes() -> Vec<(f32, f32)> {
-    let Ok(raw) = std::env::var("TRADE_APP_UI_SIZES") else {
-        return DEFAULT_SIZES.to_vec();
-    };
-    let parsed: Vec<(f32, f32)> = raw
-        .split(',')
-        .filter_map(|item| {
-            let (w, h) = item.trim().split_once(['x', 'X'])?;
-            Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
-        })
-        .collect();
-    if parsed.is_empty() {
-        DEFAULT_SIZES.to_vec()
-    } else {
-        parsed
+type CaptureMatrix = (Vec<(f32, f32)>, Vec<String>);
+
+fn env_string(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(format!("{name} 不是有效 UTF-8：{error}")),
     }
 }
 
-fn parse_scenarios() -> Vec<String> {
-    let Ok(raw) = std::env::var("TRADE_APP_UI_PAGES") else {
-        return DEFAULT_SCENARIOS.iter().map(|s| (*s).to_owned()).collect();
+fn parse_sizes(raw: Option<&str>) -> Result<Vec<(f32, f32)>, String> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_SIZES.to_vec());
     };
-    let parsed: Vec<String> = raw
-        .split(',')
-        .map(|item| item.trim().to_owned())
-        .filter(|item| DEFAULT_SCENARIOS.contains(&item.as_str()))
-        .collect();
-    if parsed.is_empty() {
-        DEFAULT_SCENARIOS.iter().map(|s| (*s).to_owned()).collect()
-    } else {
-        parsed
+    let mut parsed = Vec::new();
+    for item in raw.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            return Err(format!("TRADE_APP_UI_SIZES 含空尺寸条目：{raw:?}"));
+        }
+        let Some((width, height)) = item.split_once(['x', 'X']) else {
+            return Err(format!("无法解析窗口尺寸 `{item}`（期望如 960x760）"));
+        };
+        let width = width
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| format!("无法解析窗口宽度 `{item}`（期望如 960x760）"))?;
+        let height = height
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| format!("无法解析窗口高度 `{item}`（期望如 960x760）"))?;
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return Err(format!("窗口尺寸 `{item}` 必须为正数"));
+        }
+        parsed.push((width, height));
     }
+    if parsed.is_empty() {
+        return Err("TRADE_APP_UI_SIZES 不能为空".to_owned());
+    }
+    Ok(parsed)
+}
+
+fn parse_scenarios(raw: Option<&str>) -> Result<Vec<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_SCENARIOS.iter().map(|s| (*s).to_owned()).collect());
+    };
+    let mut parsed: Vec<String> = Vec::new();
+    for item in raw.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            return Err(format!("TRADE_APP_UI_PAGES 含空页面条目：{raw:?}"));
+        }
+        if !DEFAULT_SCENARIOS.contains(&item) {
+            return Err(format!(
+                "未知页面 `{item}`（可选：{}）",
+                DEFAULT_SCENARIOS.join(", ")
+            ));
+        }
+        if !parsed.iter().any(|existing| existing == item) {
+            parsed.push(item.to_owned());
+        }
+    }
+    if parsed.is_empty() {
+        return Err("TRADE_APP_UI_PAGES 不能为空".to_owned());
+    }
+    Ok(parsed)
 }
 
 fn normalize_role(role: gpui_kit::Role) -> String {
@@ -135,24 +172,465 @@ fn normalize_role(role: gpui_kit::Role) -> String {
         .collect()
 }
 
-fn to_element_box(snapshot: &gpui_kit::test::ElementSnapshot) -> ElementBox {
-    let bounds = snapshot.bounds();
-    let path = snapshot
+#[derive(Clone, Copy)]
+struct RectF {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+impl RectF {
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x <= self.x + self.width && y >= self.y && y <= self.y + self.height
+    }
+}
+
+/// 预乘前的 RGBA 浮点颜色，用于按绘制顺序合成实际渲染色。
+#[derive(Clone, Copy)]
+struct RgbaF {
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+impl RgbaF {
+    const TRANSPARENT: Self = Self {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+
+    fn from_hsla(color: Hsla) -> Self {
+        let rgb = color.to_rgb();
+        Self {
+            r: rgb.r,
+            g: rgb.g,
+            b: rgb.b,
+            a: rgb.a,
+        }
+    }
+
+    /// 将自身（src）叠在 `destination`（dst）之上。
+    fn over(self, destination: Self) -> Self {
+        if self.a <= 0.0 {
+            return destination;
+        }
+        let out_a = self.a + destination.a * (1.0 - self.a);
+        if out_a <= 0.0 {
+            return Self::TRANSPARENT;
+        }
+        let mix =
+            |src: f32, dst: f32| (src * self.a + dst * destination.a * (1.0 - self.a)) / out_a;
+        Self {
+            r: mix(self.r, destination.r),
+            g: mix(self.g, destination.g),
+            b: mix(self.b, destination.b),
+            a: out_a,
+        }
+    }
+
+    fn opaque_rgb(self) -> Option<u32> {
+        if self.a <= 0.0 {
+            return None;
+        }
+        let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
+        Some((channel(self.r) << 16) | (channel(self.g) << 8) | channel(self.b))
+    }
+}
+
+fn scaled_rect_contains(bounds: &Bounds<ScaledPixels>, x: f32, y: f32) -> bool {
+    let min_x = bounds.origin.x.as_f32();
+    let min_y = bounds.origin.y.as_f32();
+    x >= min_x
+        && x <= min_x + bounds.size.width.as_f32()
+        && y >= min_y
+        && y <= min_y + bounds.size.height.as_f32()
+}
+
+/// 采样绘制顺序 `order_limit`（含同序四边形，先于同序文字绘制）的实际背景色。
+fn surface_color_at(scene: &Scene, x: f32, y: f32, order_limit: u32) -> RgbaF {
+    let mut color = RgbaF::TRANSPARENT;
+    for quad in &scene.quads {
+        if quad.order > order_limit {
+            break;
+        }
+        if !scaled_rect_contains(&quad.bounds, x, y)
+            || !scaled_rect_contains(&quad.content_mask.bounds, x, y)
+        {
+            continue;
+        }
+        let Some(background) = quad.background.as_solid() else {
+            continue;
+        };
+        color = RgbaF::from_hsla(background).over(color);
+    }
+    color
+}
+
+/// 将绘制顺序晚于 `after_order` 的四边形（如模态遮罩）叠加到前景色上。
+/// 若被不透明四边形完全遮挡则返回 `None`（该字形实际不可见）。
+fn apply_overlays(
+    scene: &Scene,
+    x: f32,
+    y: f32,
+    after_order: u32,
+    mut color: RgbaF,
+) -> Option<RgbaF> {
+    for quad in &scene.quads {
+        if quad.order <= after_order {
+            continue;
+        }
+        if !scaled_rect_contains(&quad.bounds, x, y)
+            || !scaled_rect_contains(&quad.content_mask.bounds, x, y)
+        {
+            continue;
+        }
+        let Some(background) = quad.background.as_solid() else {
+            continue;
+        };
+        if background.a >= 0.999 {
+            return None;
+        }
+        color = RgbaF::from_hsla(background).over(color);
+    }
+    Some(color)
+}
+
+/// 已渲染截图的只读像素视图（RGBA8），用于校验字形候选颜色确为实际输出。
+struct PixelBuffer<'a> {
+    data: &'a [u8],
+    width: u32,
+    height: u32,
+}
+
+impl PixelBuffer<'_> {
+    fn min_distance_to(&self, bounds: &Bounds<ScaledPixels>, rgb: u32) -> Option<f32> {
+        let target = [
+            ((rgb >> 16) & 0xFF) as f32,
+            ((rgb >> 8) & 0xFF) as f32,
+            (rgb & 0xFF) as f32,
+        ];
+        let min_x = bounds.origin.x.as_f32().floor().max(0.0) as u32;
+        let min_y = bounds.origin.y.as_f32().floor().max(0.0) as u32;
+        let max_x = (bounds.origin.x.as_f32() + bounds.size.width.as_f32())
+            .ceil()
+            .max(0.0)
+            .min(self.width as f32) as u32;
+        let max_y = (bounds.origin.y.as_f32() + bounds.size.height.as_f32())
+            .ceil()
+            .max(0.0)
+            .min(self.height as f32) as u32;
+        let mut minimum: Option<f32> = None;
+        for y in min_y..max_y {
+            for x in min_x..max_x {
+                let index = ((y * self.width + x) * 4) as usize;
+                let Some(pixel) = self.data.get(index..index + 3) else {
+                    continue;
+                };
+                let dr = pixel[0] as f32 - target[0];
+                let dg = pixel[1] as f32 - target[1];
+                let db = pixel[2] as f32 - target[2];
+                let distance = (dr * dr + dg * dg + db * db).sqrt();
+                minimum = Some(minimum.map_or(distance, |current| current.min(distance)));
+            }
+        }
+        minimum
+    }
+}
+
+fn rgb_distance(first: u32, second: u32) -> f32 {
+    let dr = ((first >> 16) & 0xFF) as f32 - ((second >> 16) & 0xFF) as f32;
+    let dg = ((first >> 8) & 0xFF) as f32 - ((second >> 8) & 0xFF) as f32;
+    let db = (first & 0xFF) as f32 - (second & 0xFF) as f32;
+    (dr * dr + dg * dg + db * db).sqrt()
+}
+
+/// 场景中的字形精灵可能包含未实际输出的重复候选（例如解析前默认文字色）；
+/// 以截图像素为准，剔除在渲染结果中找不到对应像素的候选。
+fn glyph_matches_image(
+    pixels: &PixelBuffer<'_>,
+    bounds: &Bounds<ScaledPixels>,
+    foreground: u32,
+    background: u32,
+) -> bool {
+    let Some(minimum) = pixels.min_distance_to(bounds, foreground) else {
+        return false;
+    };
+    minimum <= rgb_distance(foreground, background) * 0.55 + 16.0
+}
+
+struct ElementColors {
+    foreground: Option<String>,
+    background: Option<String>,
+    contrast: Option<f32>,
+    contrast_pass: Option<bool>,
+}
+
+struct ElementMeta {
+    path: String,
+    role: Option<String>,
+    rect: RectF,
+    visible: bool,
+    disabled: bool,
+}
+
+impl ElementMeta {
+    fn area(&self) -> f32 {
+        self.rect.width * self.rect.height
+    }
+}
+
+/// 场景字形精灵及其归属元素：归属到包含其中心的最小可见被观察元素，
+/// 避免重叠元素（如模态弹窗与底层页面）互相窃取文字颜色。
+struct OwnedSprite {
+    order: u32,
+    cx: f32,
+    cy: f32,
+    bounds: Bounds<ScaledPixels>,
+    mask: Bounds<ScaledPixels>,
+    color: Hsla,
+    owner_path: String,
+    owner_disabled: bool,
+}
+
+fn collect_owned_sprites(scene: &Scene, elements: &[ElementMeta]) -> Vec<OwnedSprite> {
+    let mut sprites = Vec::new();
+    let mut push =
+        |order: u32, bounds: &Bounds<ScaledPixels>, mask: &Bounds<ScaledPixels>, color: Hsla| {
+            let cx = bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0;
+            let cy = bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0;
+            let mut owner: Option<&ElementMeta> = None;
+            for element in elements {
+                // 模态遮罩的 Dialog 容器覆盖全窗口，仅作为容器不抢占其下文字归属。
+                if element.role.as_deref() == Some("dialog") {
+                    continue;
+                }
+                if !element.visible || !element.rect.contains(cx, cy) {
+                    continue;
+                }
+                let better = match owner {
+                    None => true,
+                    Some(current) => {
+                        let area = element.area();
+                        let current_area = current.area();
+                        if (area - current_area).abs() > f32::EPSILON {
+                            area < current_area
+                        } else {
+                            element.path.len() > current.path.len()
+                        }
+                    }
+                };
+                if better {
+                    owner = Some(element);
+                }
+            }
+            if let Some(owner) = owner {
+                sprites.push(OwnedSprite {
+                    order,
+                    cx,
+                    cy,
+                    bounds: *bounds,
+                    mask: *mask,
+                    color,
+                    owner_path: owner.path.clone(),
+                    owner_disabled: owner.disabled,
+                });
+            }
+        };
+    for sprite in &scene.monochrome_sprites {
+        push(
+            sprite.order,
+            &sprite.bounds,
+            &sprite.content_mask.bounds,
+            sprite.color,
+        );
+    }
+    for sprite in &scene.subpixel_sprites {
+        push(
+            sprite.order,
+            &sprite.bounds,
+            &sprite.content_mask.bounds,
+            sprite.color,
+        );
+    }
+    sprites
+}
+
+fn path_is_within(path: &str, ancestor: &str) -> bool {
+    path == ancestor
+        || path
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn scan_element_sprites(
+    scene: &Scene,
+    element: &RectF,
+    element_path: &str,
+    sprites: &[OwnedSprite],
+    pixels: &PixelBuffer<'_>,
+    require_image_match: bool,
+    pick_lowest_contrast: bool,
+) -> Option<(f32, u32, u32)> {
+    let mut found: Option<(f32, u32, u32)> = None;
+
+    for sprite in sprites {
+        if !path_is_within(&sprite.owner_path, element_path) {
+            continue;
+        }
+        // 父容器不继承禁用子控件的文字对比度要求。
+        if sprite.owner_disabled && sprite.owner_path != element_path {
+            continue;
+        }
+        if !element.contains(sprite.cx, sprite.cy)
+            || !scaled_rect_contains(&sprite.mask, sprite.cx, sprite.cy)
+        {
+            continue;
+        }
+        let background = surface_color_at(scene, sprite.cx, sprite.cy, sprite.order);
+        let Some(background_rgb) = background.opaque_rgb() else {
+            continue;
+        };
+        let Some(foreground) = apply_overlays(
+            scene,
+            sprite.cx,
+            sprite.cy,
+            sprite.order,
+            RgbaF::from_hsla(sprite.color).over(background),
+        ) else {
+            continue;
+        };
+        let Some(foreground_rgb) = foreground.opaque_rgb() else {
+            continue;
+        };
+        if require_image_match
+            && !glyph_matches_image(pixels, &sprite.bounds, foreground_rgb, background_rgb)
+        {
+            continue;
+        }
+        let ratio = metrics::contrast_ratio(foreground_rgb, background_rgb);
+        let replace = match found {
+            None => true,
+            Some((current, _, _)) => {
+                if pick_lowest_contrast {
+                    ratio < current
+                } else {
+                    ratio > current
+                }
+            }
+        };
+        if replace {
+            found = Some((ratio, foreground_rgb, background_rgb));
+        }
+    }
+    found
+}
+
+/// 从渲染场景采集元素实际前景/背景色与逐元素对比度。
+///
+/// 统计归属到该元素及其子树的文本字形；按绘制顺序合成背景与叠加遮罩，
+/// 并用已渲染截图校验候选颜色确实可见。取可见字形中对比度最低者作为
+/// 元素级对比度（最坏情况）。无字形的纯控件退化为元素中心背景 + 当前主题前景 token。
+fn collect_element_colors(
+    scene: &Scene,
+    element: RectF,
+    palette: &theme::ThemePalette,
+    pixels: &PixelBuffer<'_>,
+    element_path: &str,
+    sprites: &[OwnedSprite],
+) -> ElementColors {
+    let matched = scan_element_sprites(scene, &element, element_path, sprites, pixels, true, true)
+        .or_else(|| {
+            scan_element_sprites(scene, &element, element_path, sprites, pixels, false, false)
+        });
+
+    if let Some((ratio, foreground, background)) = matched {
+        return ElementColors {
+            foreground: Some(format!("#{foreground:06X}")),
+            background: Some(format!("#{background:06X}")),
+            contrast: Some((ratio * 100.0).round() / 100.0),
+            contrast_pass: Some(metrics::contrast_passes(ratio)),
+        };
+    }
+
+    let center_x = element.x + element.width / 2.0;
+    let center_y = element.y + element.height / 2.0;
+    let background = surface_color_at(scene, center_x, center_y, u32::MAX);
+    let background_rgb = background.opaque_rgb();
+    let foreground = RgbaF::from_hsla(gpui_kit::rgb(palette.foreground).into()).over(background);
+    let foreground_rgb = foreground.opaque_rgb();
+    match (foreground_rgb, background_rgb) {
+        (Some(foreground), Some(background)) => {
+            let ratio = metrics::contrast_ratio(foreground, background);
+            ElementColors {
+                foreground: Some(format!("#{foreground:06X}")),
+                background: Some(format!("#{background:06X}")),
+                contrast: Some((ratio * 100.0).round() / 100.0),
+                contrast_pass: Some(metrics::contrast_passes(ratio)),
+            }
+        }
+        _ => ElementColors {
+            foreground: None,
+            background: None,
+            contrast: None,
+            contrast_pass: None,
+        },
+    }
+}
+
+fn element_path(snapshot: &gpui_kit::test::ElementSnapshot) -> String {
+    snapshot
         .path()
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
-        .join("/");
+        .join("/")
+}
+
+fn to_element_box(
+    snapshot: &gpui_kit::test::ElementSnapshot,
+    scene: &Scene,
+    scale: f32,
+    palette: &theme::ThemePalette,
+    pixels: &PixelBuffer<'_>,
+    sprites: &[OwnedSprite],
+) -> ElementBox {
+    let bounds = snapshot.bounds();
+    let path = element_path(snapshot);
+    let x = f32::from(bounds.origin.x);
+    let y = f32::from(bounds.origin.y);
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let colors = collect_element_colors(
+        scene,
+        RectF {
+            x: x * scale,
+            y: y * scale,
+            width: width * scale,
+            height: height * scale,
+        },
+        palette,
+        pixels,
+        &path,
+        sprites,
+    );
     ElementBox {
         path,
         role: snapshot.role().map(normalize_role),
         label: snapshot.label().map(str::to_owned),
-        x: f32::from(bounds.origin.x),
-        y: f32::from(bounds.origin.y),
-        width: f32::from(bounds.size.width),
-        height: f32::from(bounds.size.height),
+        x,
+        y,
+        width,
+        height,
         visible: snapshot.visible(),
         disabled: snapshot.disabled().unwrap_or(false),
+        foreground: colors.foreground,
+        background: colors.background,
+        contrast: colors.contrast,
+        contrast_pass: colors.contrast_pass,
     }
 }
 
@@ -199,6 +677,39 @@ fn apply_scenario(app: &Entity<TradeApp>, cx: &mut gpui_kit::App, scenario: &str
     });
 }
 
+fn environment_platform() -> String {
+    format!("{}-headless", std::env::consts::OS)
+}
+
+fn environment_text_system() -> &'static str {
+    if cfg!(target_os = "linux") {
+        "cosmic-text"
+    } else if cfg!(target_os = "macos") {
+        "core-text"
+    } else if cfg!(target_os = "windows") {
+        "directwrite"
+    } else {
+        "platform-text"
+    }
+}
+
+fn build_manifest(task_id: String, shots: Vec<Value>, failures: Vec<String>) -> Value {
+    let pass = failures.is_empty();
+    json!({
+        "schemaVersion": 1,
+        "taskId": task_id,
+        "generatedAt": chrono::Utc::now().to_rfc3339(),
+        "environment": {
+            "platform": environment_platform(),
+            "renderer": "wgpu-offscreen",
+            "textSystem": environment_text_system(),
+        },
+        "shots": shots,
+        "failures": failures,
+        "pass": pass,
+    })
+}
+
 /// 执行一次完整的无头捕获，返回 manifest JSON。
 fn capture() -> Value {
     let _guard = CAPTURE_LOCK
@@ -207,9 +718,19 @@ fn capture() -> Value {
     let out_dir = out_dir();
     fs::create_dir_all(&out_dir).expect("create ui output dir");
 
-    let sizes = parse_sizes();
-    let scenarios = parse_scenarios();
     let task_id = std::env::var("TRADE_APP_UI_TASK_ID").unwrap_or_default();
+    let matrix = (|| -> Result<CaptureMatrix, String> {
+        let sizes_raw = env_string("TRADE_APP_UI_SIZES")?;
+        let pages_raw = env_string("TRADE_APP_UI_PAGES")?;
+        Ok((
+            parse_sizes(sizes_raw.as_deref())?,
+            parse_scenarios(pages_raw.as_deref())?,
+        ))
+    })();
+    let (sizes, scenarios) = match matrix {
+        Ok(matrix) => matrix,
+        Err(error) => return build_manifest(task_id, Vec::new(), vec![error]),
+    };
 
     let mut failures: Vec<String> = Vec::new();
     let mut shots: Vec<Value> = Vec::new();
@@ -248,13 +769,6 @@ fn capture() -> Value {
                 })
                 .expect("apply scenario and render window");
 
-                let elements: Vec<ElementBox> = cx
-                    .update_window(handle, |_, window, cx| {
-                        window.render_frame(cx);
-                        window.elements().iter().map(to_element_box).collect()
-                    })
-                    .expect("collect elements");
-
                 let image = match cx.capture_screenshot(handle) {
                     Ok(image) => image,
                     Err(error) => {
@@ -265,6 +779,52 @@ fn capture() -> Value {
                         continue;
                     }
                 };
+                let pixel_buffer = PixelBuffer {
+                    data: image.as_raw(),
+                    width: image.width(),
+                    height: image.height(),
+                };
+                let elements: Vec<ElementBox> = cx
+                    .update_window(handle, |_, window, _| {
+                        let scale = window.scale_factor();
+                        let scene = window.rendered_scene();
+                        let snapshots = window.elements();
+                        let metas: Vec<ElementMeta> = snapshots
+                            .iter()
+                            .map(|snapshot| {
+                                let bounds = snapshot.bounds();
+                                let x = f32::from(bounds.origin.x);
+                                let y = f32::from(bounds.origin.y);
+                                ElementMeta {
+                                    path: element_path(snapshot),
+                                    role: snapshot.role().map(normalize_role),
+                                    rect: RectF {
+                                        x: x * scale,
+                                        y: y * scale,
+                                        width: f32::from(bounds.size.width) * scale,
+                                        height: f32::from(bounds.size.height) * scale,
+                                    },
+                                    visible: snapshot.visible(),
+                                    disabled: snapshot.disabled().unwrap_or(false),
+                                }
+                            })
+                            .collect();
+                        let sprites = collect_owned_sprites(scene, &metas);
+                        snapshots
+                            .iter()
+                            .map(|snapshot| {
+                                to_element_box(
+                                    snapshot,
+                                    scene,
+                                    scale,
+                                    palette,
+                                    &pixel_buffer,
+                                    &sprites,
+                                )
+                            })
+                            .collect()
+                    })
+                    .expect("collect elements");
                 let file_name = format!("{scenario}-{}-{width:.0}x{height:.0}.png", palette.name);
                 let path = out_dir.join(&file_name);
                 image.save(&path).expect("save screenshot png");
@@ -326,7 +886,8 @@ fn capture() -> Value {
                         value: black_ratio * 100.0,
                     });
                 }
-                violations.extend(metrics::check_contrast(palette));
+                violations.extend(metrics::check_token_contrast(palette));
+                violations.extend(metrics::check_contrast(&elements));
 
                 let paths: Vec<&str> = elements
                     .iter()
@@ -344,7 +905,23 @@ fn capture() -> Value {
                     }
                 }
 
-                let contrast: Vec<Value> = palette
+                // 逐元素实际渲染色对比度（manifest elements 之外提供汇总视图）。
+                let contrast: Vec<Value> = elements
+                    .iter()
+                    .filter(|element| element.visible)
+                    .map(|element| {
+                        json!({
+                            "element": element.describe(),
+                            "path": element.path,
+                            "foreground": element.foreground,
+                            "background": element.background,
+                            "ratio": element.contrast,
+                            "threshold": metrics::CONTRAST_THRESHOLD,
+                            "pass": element.contrast_pass,
+                        })
+                    })
+                    .collect();
+                let token_contrast: Vec<Value> = palette
                     .contrast_pairs()
                     .into_iter()
                     .map(|(pair, foreground, background)| {
@@ -355,7 +932,7 @@ fn capture() -> Value {
                             "background": format!("#{background:06X}"),
                             "ratio": (ratio * 100.0).round() / 100.0,
                             "threshold": metrics::CONTRAST_THRESHOLD,
-                            "pass": ratio + f32::EPSILON >= metrics::CONTRAST_THRESHOLD,
+                            "pass": metrics::contrast_passes(ratio),
                         })
                     })
                     .collect();
@@ -377,6 +954,7 @@ fn capture() -> Value {
                     "elements": elements,
                     "metrics": {
                         "contrast": contrast,
+                        "tokenContrast": token_contrast,
                         "violations": violations,
                         "blocking": blocking,
                         "uniqueColors": colors,
@@ -387,20 +965,7 @@ fn capture() -> Value {
         }
     }
 
-    let pass = failures.is_empty();
-    json!({
-        "schemaVersion": 1,
-        "taskId": task_id,
-        "generatedAt": chrono::Utc::now().to_rfc3339(),
-        "environment": {
-            "platform": "linux-headless",
-            "renderer": "wgpu-offscreen",
-            "textSystem": "system-cosmic-text",
-        },
-        "shots": shots,
-        "failures": failures,
-        "pass": pass,
-    })
+    build_manifest(task_id, shots, failures)
 }
 
 fn capture_and_write() -> Value {
@@ -480,6 +1045,50 @@ fn ui_snapshot_renders_matrix() {
         "无头快照存在失败项：\n{}",
         summarize_failures(&manifest)
     );
+    let environment = manifest.get("environment").expect("manifest environment");
+    let expected_platform = format!("{}-headless", std::env::consts::OS);
+    assert_eq!(
+        environment.get("platform").and_then(Value::as_str),
+        Some(expected_platform.as_str())
+    );
+    assert!(
+        environment
+            .get("textSystem")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+    );
+    let first_shot = manifest.pointer("/shots/0").expect("manifest first shot");
+    assert!(
+        first_shot
+            .pointer("/metrics/tokenContrast")
+            .and_then(Value::as_array)
+            .is_some_and(|pairs| pairs.len() == 28)
+    );
+    let first_element = first_shot
+        .pointer("/elements/0")
+        .expect("manifest first element");
+    let foreground = first_element
+        .get("foreground")
+        .and_then(Value::as_str)
+        .expect("元素缺少 actual foreground");
+    let background = first_element
+        .get("background")
+        .and_then(Value::as_str)
+        .expect("元素缺少 actual background");
+    assert!(foreground.starts_with('#') && background.starts_with('#'));
+    assert!(
+        first_element
+            .get("contrast")
+            .and_then(Value::as_f64)
+            .is_some()
+    );
+    assert!(first_element.get("pass").and_then(Value::as_bool).is_some());
+    assert!(
+        first_shot
+            .pointer("/metrics/contrast/0/ratio")
+            .and_then(Value::as_f64)
+            .is_some()
+    );
 }
 
 #[cfg_attr(
@@ -549,4 +1158,31 @@ fn labeled_text_elements_are_observed() {
     assert_eq!(observed.value(), Some("44310.99"));
     assert_eq!(observed.bounds().size.width, px(120.));
     assert_eq!(observed.bounds().size.height, px(20.));
+}
+
+#[test]
+fn rejects_invalid_size_and_page_selectors() {
+    assert!(parse_sizes(None).is_ok());
+    assert_eq!(
+        parse_sizes(Some("960x760, 1280X800")).expect("valid sizes"),
+        vec![(960.0, 760.0), (1280.0, 800.0)]
+    );
+    for invalid in ["", "bad", "960x760,bad", "0x760", "960x-1", "960x760,"] {
+        assert!(
+            parse_sizes(Some(invalid)).is_err(),
+            "应拒绝尺寸 {invalid:?}"
+        );
+    }
+
+    assert!(parse_scenarios(None).is_ok());
+    assert_eq!(
+        parse_scenarios(Some("market,account,market")).expect("valid pages"),
+        vec!["market".to_owned(), "account".to_owned()]
+    );
+    for invalid in ["", "typo", "market,typo", "market,"] {
+        assert!(
+            parse_scenarios(Some(invalid)).is_err(),
+            "应拒绝页面 {invalid:?}"
+        );
+    }
 }

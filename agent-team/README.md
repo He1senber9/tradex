@@ -85,7 +85,8 @@ teamctl agents assign 456 --agent Mira
 
 - `teamctl ui capture <task-id>` 在任务 worktree 执行 `cargo test -p trade-app ui_aesthetic_gate`，
   由 `trade-app` 的无头快照 harness（`gpui::HeadlessAppContext` + WGPU 离屏渲染，不依赖
-  X11/Wayland/Xvfb）渲染真实界面，输出 `docs/tasks/<task-id>/ui/`：
+  X11/Wayland/Xvfb）渲染真实界面，捕获前清理旧产物，输出到仓库层已忽略的
+  `docs/tasks/<task-id>/ui/`（`--out` 仅允许指向该证据目录）：
   - `<page>-<theme>-<w>x<h>.png`：场景 × 深色/浅色主题 × 960×760/1280×800/1440×900 截图；
   - `manifest.json`：窗口尺寸、缩放、元素几何、对比度、违规项与 `pass`；
   - `run.log`：测试进程日志。
@@ -95,9 +96,10 @@ teamctl agents assign 456 --agent Mira
 - 审美评分表 `agent-team/config/ui-rubric.yaml` 定义 11 个维度（布局网格、留白节奏、
   视觉层级、字体尺度、对比度、token 一致性、交互状态、信息密度、跨尺寸、状态覆盖、
   主题切换）；`visual_review` 支持视觉模型评审 + 指标/人工抽检降级路径。
-- `product_review -> review` 推进前校验：`state.gates["ui-aesthetic"]` 通过、
-  `product-review.md` 引用真实截图文件名并记录窗口尺寸；不满足则拒绝推进并提示
-  `teamctl ui capture <task-id>`。
+- `product_review -> review` 推进前校验：`state.gates["ui-aesthetic"]` 通过且其
+  `gitHead`/工作区指纹与当前任务 worktree 一致、当前 `ui/manifest.json` 通过且截图存在、
+  `product-review.md` 引用当前 manifest 中的真实截图文件名并记录 `960×760` 与至少一个更大
+  窗口尺寸（`1280x800`/`1440x900`）；不满足则拒绝推进并提示 `teamctl ui capture <task-id>`。
 - `trade-app` 无头驱动：`--headless` 或 `ZED_HEADLESS=1` 走 headless 平台并跳过单实例锁；
   `cargo build -p trade-app --features driver` 后可用 `GPUI_KIT_DRIVER=stdin|socket:<path>`
   执行 `find`/`click`/`key`/`wait` 等协议命令（Linux headless 平台未实现 driver 的

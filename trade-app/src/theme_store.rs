@@ -82,6 +82,11 @@ fn load_from(path: &Path) -> Option<ThemeMode> {
 }
 
 fn save_to(path: &Path, theme: &SavedTheme) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -89,7 +94,30 @@ fn save_to(path: &Path, theme: &SavedTheme) -> io::Result<()> {
     }
     let bytes = serde_json::to_vec(theme)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    std::fs::write(path, bytes)
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("theme.json");
+    let temp_path = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write_result = (|| -> io::Result<()> {
+        let mut file = std::fs::File::create(&temp_path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp_path, path)
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    write_result
 }
 
 #[cfg(test)]
@@ -134,6 +162,37 @@ mod tests {
         assert_eq!(DEFAULT_THEME, ThemeMode::Dark);
         let _ = std::fs::remove_file(corrupt);
         let _ = std::fs::remove_file(unknown);
+    }
+
+    #[test]
+    fn overwrites_theme_atomically_without_leaving_temp_files() {
+        let path = temp_path("atomic");
+        save_to(
+            &path,
+            &SavedTheme {
+                theme: mode_name(ThemeMode::Dark).to_owned(),
+            },
+        )
+        .expect("save dark");
+        save_to(
+            &path,
+            &SavedTheme {
+                theme: mode_name(ThemeMode::Light).to_owned(),
+            },
+        )
+        .expect("save light");
+        assert_eq!(load_from(&path), Some(ThemeMode::Light));
+
+        let file_name = path.file_name().and_then(|name| name.to_str()).unwrap();
+        let temp_prefix = format!(".{file_name}.");
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .expect("read temp dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(&temp_prefix) && name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "残留临时文件：{leftovers:?}");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

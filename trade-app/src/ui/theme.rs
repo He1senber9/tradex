@@ -75,6 +75,8 @@ pub(crate) struct ThemePalette {
     pub(crate) chart_5: u32,
     /// K 线极值标签上的文字颜色（叠在涨跌色块之上）。
     pub(crate) chart_tag_foreground: u32,
+    /// 模态弹窗遮罩色（0xRRGGBBAA，深浅主题分别映射）。
+    pub(crate) overlay: u32,
     /// MACD DIF 曲线颜色。
     pub(crate) macd_dif: u32,
     /// MACD DEA 曲线颜色。
@@ -132,6 +134,7 @@ pub(crate) const DARK: ThemePalette = ThemePalette {
     chart_4: 0xF0B90B,
     chart_5: 0xB15DFF,
     chart_tag_foreground: 0xFFFFFF,
+    overlay: 0x00000066,
     macd_dif: 0xF0B90B,
     macd_dea: 0xB15DFF,
     rsi: 0x4FA8FF,
@@ -185,6 +188,7 @@ pub(crate) const LIGHT: ThemePalette = ThemePalette {
     chart_4: 0x9A6E00,
     chart_5: 0x5E3A94,
     chart_tag_foreground: 0xFFFFFF,
+    overlay: 0x0E1A1C66,
     macd_dif: 0x8A6100,
     macd_dea: 0x5E3A94,
     rsi: 0x1F5FA8,
@@ -294,6 +298,11 @@ pub(crate) fn current_mode() -> ThemeMode {
 /// 返回当前生效的配色表。
 pub(crate) fn current_palette() -> &'static ThemePalette {
     palette(current_mode())
+}
+
+/// 当前主题的模态弹窗遮罩色（含透明度）。
+pub(crate) fn overlay() -> Hsla {
+    rgba(current_palette().overlay).into()
 }
 
 /// 按主题模式返回配色表。

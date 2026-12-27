@@ -1029,7 +1029,7 @@ impl StrategyPanel {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000066))
+            .bg(crate::ui::theme::overlay())
             .child(card)
             .into_any_element()
     }
@@ -1188,7 +1188,7 @@ impl StrategyPanel {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000066))
+            .bg(crate::ui::theme::overlay())
             .child(card)
             .into_any_element()
     }
@@ -1252,7 +1252,7 @@ impl StrategyPanel {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000066))
+            .bg(crate::ui::theme::overlay())
             .child(
                 v_flex()
                     .w(px(620.))

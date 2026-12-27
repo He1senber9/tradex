@@ -158,7 +158,19 @@ impl TradeApp {
     /// 测试用离线构造：不读取本地会话/凭证文件，也不启动后台网络请求。
     #[cfg(test)]
     pub(crate) fn new_for_test(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::new_with_remote(window, cx, false)
+        Self::new_offline(window, cx, ThemeMode::Dark)
+    }
+
+    /// 无头/离线构造：不读取本地会话、账户或代理配置，也不创建网络网关
+    /// 或启动任何后台网络请求；主题由调用方传入，避免无头启动读取凭证。
+    pub(crate) fn new_offline(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        theme: ThemeMode,
+    ) -> Self {
+        let mut app = Self::new_with_remote(window, cx, false);
+        app.theme = theme;
+        app
     }
 
     fn new_with_remote(window: &mut Window, cx: &mut Context<Self>, enable_remote: bool) -> Self {

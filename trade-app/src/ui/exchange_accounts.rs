@@ -1090,7 +1090,7 @@ impl TradeApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000066))
+            .bg(crate::ui::theme::overlay())
             .child(card)
             .test_support()
             .into_any_element()

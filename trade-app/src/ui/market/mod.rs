@@ -3760,7 +3760,7 @@ fn order_book_row_with_text_decorator(
                 .right(px(0.))
                 .w(relative(depth_ratio))
                 .rounded_sm()
-                .bg(depth_color.opacity(0.18)),
+                .bg(depth_color.opacity(0.12)),
         )
         .child(decorate_text(
             div()

@@ -6,6 +6,7 @@ use std::{
     process::{Command, Output},
 };
 
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 fn repo_root() -> PathBuf {
@@ -41,6 +42,39 @@ fn run_git(cwd: &Path, args: &[&str]) {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn git_output(cwd: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+fn workspace_fingerprint(cwd: &Path) -> (String, String) {
+    let head = git_output(cwd, &["rev-parse", "HEAD"]);
+    let status = git_output(cwd, &["status", "--porcelain=v1"]);
+    let diff = git_output(cwd, &["diff", "HEAD", "--binary"]);
+    let mut hasher = Sha256::new();
+    hasher.update(head.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(status.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(diff.as_bytes());
+    let fingerprint = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    (head, fingerprint)
 }
 
 fn run_teamctl(cwd: &Path, args: &[&str]) -> Output {
@@ -285,9 +319,20 @@ if (args[0] === 'issue' && args[1] === 'create') {
     let stderr = String::from_utf8_lossy(&limited_product_review.stderr);
     assert!(stderr.contains("最大重试次数"));
 
-    // 写入无头 UI 证据：截图与 ui-aesthetic 门禁记录（真实执行由 teamctl ui capture 完成）
+    // 写入无头 UI 证据：截图、当前 manifest 与 ui-aesthetic 门禁记录（真实执行由 teamctl ui capture 完成）
     fs::create_dir_all(task_dir.join("ui")).expect("create ui dir");
     fs::write(task_dir.join("ui/market-dark-960x760.png"), b"png").expect("write ui screenshot");
+    let manifest = serde_json::json!({
+        "taskId": "feature-test",
+        "pass": true,
+        "shots": [{ "page": "market", "theme": "dark", "screenshot": "market-dark-960x760.png" }],
+        "failures": [],
+    });
+    fs::write(
+        task_dir.join("ui/manifest.json"),
+        serde_json::to_string_pretty(&manifest).expect("serialize manifest"),
+    )
+    .expect("write ui manifest");
     let mut evidence_state: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(task_dir.join("state.json")).expect("read state for ui evidence"),
     )
@@ -315,12 +360,25 @@ if (args[0] === 'issue' && args[1] === 'create') {
     assert!(stderr.contains("截图文件名"), "{stderr}");
     assert!(stderr.contains("窗口尺寸"), "{stderr}");
 
-    // 补全 product-review.md 并通过后进入 review
+    // 补全 product-review.md，并写入与当前 worktree 一致的 ui-aesthetic 指纹后进入 review
     fs::write(
         task_dir.join("product-review.md"),
         "# product review\n\n结论：通过\n\n- 证据：`ui/market-dark-960x760.png`（960×760、1280x800、1440x900）\n",
     )
     .expect("write product review");
+    let (git_head, fingerprint) = workspace_fingerprint(&worktree);
+    let mut evidence_state: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(task_dir.join("state.json")).expect("read state for fresh fingerprint"),
+    )
+    .expect("parse state for fresh fingerprint");
+    let record = &mut evidence_state["gates"]["ui-aesthetic"];
+    record["gitHead"] = serde_json::json!(git_head);
+    record["fingerprint"] = serde_json::json!(fingerprint);
+    fs::write(
+        task_dir.join("state.json"),
+        serde_json::to_string_pretty(&evidence_state).expect("serialize state with fingerprint"),
+    )
+    .expect("write state with fingerprint");
     run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
     let review_state = serde_json::from_str::<serde_json::Value>(&run_teamctl_ok(
         &worktree,
