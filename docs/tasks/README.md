@@ -9,12 +9,25 @@ docs/tasks/<task-id>/
   brief.md       # Product Agent（Nova）与用户讨论确认后的标准需求文档
   design.md      # Architect 产物
   test-plan.md   # QA 产物
-  product-review.md # Product Manager（Iris）UI 审核报告
+  product-review.md # Product Manager（Iris）UI 审核报告（需引用 ui/ 证据与窗口尺寸）
+  ui/            # 无头 UI 证据：PNG 截图 + manifest.json + run.log（teamctl ui capture 生成）
   review.md      # Reviewer 产物
   release.md     # Release 产物
   handoffs/      # 角色交接报告
   logs/          # 门禁/工具调用日志与提示词
 ```
+
+涉及产品界面的任务，`product_review` 阶段需先执行：
+
+```bash
+teamctl ui capture <task-id>                     # 默认三档窗口 × 深浅主题 × 场景矩阵
+teamctl ui capture <task-id> --sizes 960x760,1440x900 --pages market,account
+```
+
+命令会执行 `trade-app` 的无头 UI 快照 harness，把 PNG 截图、`manifest.json`（元素几何、
+对比度与违规指标）和 `run.log` 写入 `docs/tasks/<task-id>/ui/`，并把 `ui-aesthetic`
+门禁结果记录到 `state.gates`。`product_review -> review` 推进前会校验该记录、
+报告对真实截图文件名的引用以及窗口尺寸记录。
 
 `brief.md` 需遵循 `agent-team/templates/brief.md`，并通过：
 

@@ -1823,7 +1823,7 @@ fn paint_extreme_marker(
         color,
     ));
     let font_size = px(9.);
-    let text_color: Hsla = rgb(0xFFFFFF).into();
+    let text_color: Hsla = rgb(crate::ui::theme::current_palette().chart_tag_foreground).into();
     let measure_width = |value: &str| {
         let label: SharedString = value.to_owned().into();
         let run = TextRun {

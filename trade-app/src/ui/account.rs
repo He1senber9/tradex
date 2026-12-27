@@ -15,7 +15,7 @@ impl TradeApp {
     /// 未登录时在账户管理页弹出的登录对话框。
     pub(crate) fn login_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let status_color = if self.session.is_error() {
-            cx.theme().danger
+            cx.theme().danger_foreground
         } else {
             cx.theme().muted_foreground
         };
@@ -149,7 +149,7 @@ impl TradeApp {
         let mode = self.session.mode_label();
         let base_url = self.base_url.read(cx).value().trim().to_owned();
         let status_color = if self.session.is_error() {
-            cx.theme().danger
+            cx.theme().danger_foreground
         } else {
             cx.theme().muted_foreground
         };
@@ -307,7 +307,7 @@ impl TradeApp {
             card = card.child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().danger)
+                    .text_color(cx.theme().danger_foreground)
                     .child(error.clone()),
             );
         }

@@ -1174,7 +1174,7 @@ impl MarketPanel {
 
     /// 渲染页眉交易所错误通知条：单行截断并可手动关闭。
     fn exchange_alert_banner(&self, message: String, cx: &mut Context<Self>) -> impl IntoElement {
-        let danger = cx.theme().danger;
+        let danger = cx.theme().danger_foreground;
         let close_message = message.clone();
         let close_button = div().flex_none().child(
             Button::new("market-exchange-alert-close")
@@ -1953,9 +1953,10 @@ impl MarketPanel {
                     cx.theme().muted_foreground,
                 )
             }
-            (ChartDataState::Ready, Some(_), _, None) => {
-                placeholder_text("窗口高度不足，无法显示图表".to_owned(), cx.theme().danger)
-            }
+            (ChartDataState::Ready, Some(_), _, None) => placeholder_text(
+                "窗口高度不足，无法显示图表".to_owned(),
+                cx.theme().danger_foreground,
+            ),
             (ChartDataState::Empty | ChartDataState::Failed, ..) => {
                 placeholder_text("暂无行情数据".to_owned(), cx.theme().muted_foreground)
             }
@@ -2056,7 +2057,7 @@ impl MarketPanel {
         let live_color =
             match order_book_live_state(self.order_book.as_ref(), self.order_book_error.as_deref())
             {
-                OrderBookLiveState::Error => cx.theme().danger,
+                OrderBookLiveState::Error => cx.theme().danger_foreground,
                 OrderBookLiveState::Loading => cx.theme().muted_foreground,
                 OrderBookLiveState::Ready => cx.theme().chart_bullish,
             };
@@ -2855,7 +2856,7 @@ impl MarketPanel {
     fn market_bottom_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
-        let danger = cx.theme().danger;
+        let danger = cx.theme().danger_foreground;
         let foreground = cx.theme().foreground;
         let connected = self.gateway.is_some();
         let is_quote_error = self.status.is_error();
@@ -3960,6 +3961,99 @@ impl Render for MarketPanel {
             })
         };
         root
+    }
+}
+
+/// 无头产品 UI 快照（`ui_snapshot`）使用的确定性界面夹具。
+///
+/// 仅测试构建可见：注入固定行情、K 线、盘口与仓位/委托数据，不读取本机凭证、
+/// 不发网络请求、不包含任何真实密钥。
+#[cfg(test)]
+impl MarketPanel {
+    /// 注入“数据就绪”界面夹具。
+    pub(crate) fn apply_ui_fixture(&mut self) {
+        self.install_ui_exchange_gateway();
+        self.status = PanelStatus::Ready;
+        self.ticker = Some(
+            serde_json::from_str(
+                r#"{"exchange":"binance","symbol":"BTC-USDT","price":"44310.99","change_percent":"-2.752","updated_at":"2026-12-18T08:00:00Z"}"#,
+            )
+            .expect("fixture ticker"),
+        );
+        self.order_book = Some(
+            serde_json::from_str(
+                r#"{"exchange":"binance","symbol":"BTC-USDT","last_update_id":1,"bids":[{"price":"44300.00","quantity":"1.5"},{"price":"44290.00","quantity":"1.6"},{"price":"44280.00","quantity":"1.7"},{"price":"44270.00","quantity":"1.8"},{"price":"44260.00","quantity":"1.9"}],"asks":[{"price":"44310.00","quantity":"2.0"},{"price":"44320.00","quantity":"2.2"},{"price":"44330.00","quantity":"2.4"},{"price":"44340.00","quantity":"2.6"},{"price":"44350.00","quantity":"2.8"}],"updated_at":"2026-12-18T08:00:00Z"}"#,
+            )
+            .expect("fixture order book"),
+        );
+        self.klines[0].series = Some(sample_ui_kline_series());
+        self.positions = serde_json::from_str(
+            r#"[{"id":"018f2f9e-4f8a-7b1c-9d2e-3a4b5c6d7e8f","user_id":"00000000-0000-0000-0000-000000000000","symbol":"BTC-USDT","quantity":2,"avg_cost":"44000.00","market_price":"44310.99","market_value":"88621.98","unrealized_pnl":"621.98","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]"#,
+        )
+        .expect("fixture positions");
+        self.orders = serde_json::from_str(
+            r#"[{"id":"018f2f9e-4f8a-7b1c-9d2e-3a4b5c6d7e8f","user_id":"00000000-0000-0000-0000-000000000000","symbol":"BTC-USDT","side":"buy","quantity":2,"price":"44310.99","status":"pending","created_at":"2026-01-01T08:30:00Z","updated_at":"2026-01-01T08:30:00Z"}]"#,
+        )
+        .expect("fixture orders");
+        self.positions_status = PanelStatus::Ready;
+        self.orders_status = PanelStatus::Ready;
+    }
+
+    /// 安装只指向本地地址的交易所网关占位（不发起任何请求），使行情工作区按
+    /// 已连接交易所的布局渲染。
+    fn install_ui_exchange_gateway(&mut self) {
+        if self.exchange_gateway.is_some() {
+            return;
+        }
+        if let Ok(gateway) =
+            crate::gateway::HttpGateway::new("http://127.0.0.1:3000".to_owned(), String::new())
+        {
+            self.exchange_gateway = Some(std::sync::Arc::new(gateway));
+        }
+    }
+
+    /// 注入“行情拉取失败”界面夹具（错误态）。
+    pub(crate) fn apply_ui_error_fixture(&mut self) {
+        self.install_ui_exchange_gateway();
+        self.status = PanelStatus::Error("行情服务暂时不可用".to_owned());
+        self.ticker_error = Some("行情拉取失败：连接超时".to_owned());
+        self.order_book_error = Some("盘口拉取失败：连接超时".to_owned());
+        self.order_book = None;
+        self.ticker = None;
+    }
+}
+
+/// 生成确定性的 K 线夹具序列（44 根一分钟 K 线）。
+#[cfg(test)]
+fn sample_ui_kline_series() -> trade_contract::models::market::ExchangeKlineSeries {
+    use chrono::{DateTime, Utc};
+    use trade_contract::models::market::ExchangeKlineSeries;
+    use trade_domain::models::market::{ExchangeKline, KlineInterval};
+
+    let step = 60;
+    let items = (0..44)
+        .map(|index| {
+            let base = 44_000 + index as i64 * 3;
+            let open = Decimal::new(base, 2);
+            let close = Decimal::new(base + if index % 2 == 0 { 5 } else { -5 }, 2);
+            ExchangeKline {
+                open_time: DateTime::from_timestamp(1_766_044_800 + index as i64 * step, 0)
+                    .expect("fixture kline timestamp"),
+                open,
+                high: Decimal::new(base + 10, 2),
+                low: Decimal::new(base - 10, 2),
+                close,
+                volume: Decimal::new(10_000 + index as i64, 2),
+            }
+        })
+        .collect();
+    ExchangeKlineSeries {
+        exchange: "binance".to_owned(),
+        symbol: "BTC-USDT".to_owned(),
+        interval: KlineInterval::OneMinute,
+        items,
+        updated_at: DateTime::<Utc>::from_timestamp(1_766_100_000, 0)
+            .expect("fixture update timestamp"),
     }
 }
 

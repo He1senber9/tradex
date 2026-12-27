@@ -3,10 +3,10 @@
 //! 业务状态按模块拆分：会话逻辑在 [`crate::session`]，账户界面在
 //! [`crate::ui::account`]，各功能面板在 [`crate::ui`] 下独立维护。
 
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::{ActiveTheme as _, ThemeMode};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
@@ -145,6 +145,8 @@ pub struct TradeApp {
     pub(crate) egress_ip_error: Option<String>,
     pub(crate) egress_ip_generation: u64,
     pub(crate) session_generation: u64,
+    /// 当前主题模式（深色 / 浅色），用于标题栏切换按钮与偏好持久化。
+    pub(crate) theme: ThemeMode,
 }
 
 impl TradeApp {
@@ -263,6 +265,11 @@ impl TradeApp {
             egress_ip_error: None,
             egress_ip_generation: 0,
             session_generation: 0,
+            theme: if enable_remote {
+                crate::theme_store::load()
+            } else {
+                crate::theme_store::DEFAULT_THEME
+            },
         };
         app.set_network_gateway(public_gateway.clone(), cx);
         if enable_remote && let Some(gateway) = public_gateway {
@@ -272,6 +279,33 @@ impl TradeApp {
             app.restore_saved_session(saved_session, cx);
         }
         app
+    }
+
+    /// 标题栏主题切换按钮：在深色与浅色主题之间切换并持久化偏好。
+    ///
+    /// 只更新主题 token，不重建任何面板，切换后当前页面与表单输入保持不变。
+    fn theme_toggle_button(&self, cx: &mut Context<Self>) -> Button {
+        let next = crate::theme_store::toggle(self.theme);
+        let label = match next {
+            ThemeMode::Light => "浅色主题",
+            _ => "深色主题",
+        };
+        Button::new("theme-toggle")
+            .ghost()
+            .xsmall()
+            .h(px(24.))
+            .label(label)
+            .on_click(
+                cx.listener(move |this, _: &ClickEvent, _: &mut Window, cx| {
+                    let next = crate::theme_store::toggle(this.theme);
+                    this.theme = next;
+                    crate::ui::theme::apply_theme(next, cx);
+                    if let Err(error) = crate::theme_store::save(next) {
+                        eprintln!("保存主题偏好失败: {error}");
+                    }
+                    cx.notify();
+                }),
+            )
     }
 
     /// 策略管理页标签按钮，选中项使用强调样式。
@@ -494,10 +528,12 @@ impl Render for TradeApp {
                             h_flex()
                                 .gap_1()
                                 .items_center()
+                                .child(self.theme_toggle_button(cx))
                                 .child(
                                     Button::new("window-minimize")
                                         .ghost()
                                         .xsmall()
+                                        .h(px(24.))
                                         .w(px(36.))
                                         .window_control_area(WindowControlArea::Min)
                                         .label("—")
@@ -511,6 +547,7 @@ impl Render for TradeApp {
                                     Button::new("window-maximize")
                                         .ghost()
                                         .xsmall()
+                                        .h(px(24.))
                                         .w(px(36.))
                                         .window_control_area(WindowControlArea::Max)
                                         .label(if maximized { "❐" } else { "□" })
@@ -524,6 +561,7 @@ impl Render for TradeApp {
                                     Button::new("window-close")
                                         .ghost()
                                         .xsmall()
+                                        .h(px(24.))
                                         .w(px(36.))
                                         .window_control_area(WindowControlArea::Close)
                                         .label("✕")

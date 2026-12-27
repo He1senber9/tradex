@@ -367,7 +367,7 @@ impl TradeApp {
             card = card.child(
                 div()
                     .text_sm()
-                    .text_color(cx.theme().danger)
+                    .text_color(cx.theme().danger_foreground)
                     .child(error.clone()),
             );
         } else if let Some(overview) = self.exchange_overviews.get(&account.id) {
@@ -743,7 +743,7 @@ impl TradeApp {
                 card = card.child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().danger)
+                        .text_color(cx.theme().danger_foreground)
                         .child(error.clone()),
                 );
             } else if self.profit_history_loading.is_empty() {
@@ -896,7 +896,7 @@ impl TradeApp {
             card = card.child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().danger)
+                    .text_color(cx.theme().danger_foreground)
                     .child(format!("另有 {failed} 个子账户收益历史获取失败")),
             );
         }
@@ -1026,7 +1026,7 @@ impl TradeApp {
             card = card.child(
                 div()
                     .text_sm()
-                    .text_color(cx.theme().danger)
+                    .text_color(cx.theme().danger_foreground)
                     .child(error.clone()),
             );
         }

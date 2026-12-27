@@ -6,6 +6,8 @@
 pub mod account;
 pub mod exchange_accounts;
 pub mod market;
+#[cfg(test)]
+pub(crate) mod metrics;
 pub mod network;
 pub mod position;
 pub mod strategy;

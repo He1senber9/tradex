@@ -7,6 +7,10 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# 仅在 debug 构建生效：启用 gpui-kit 的进程内驱动协议（GPUI_KIT_DRIVER=stdin|socket:<path>）。
+driver = ["gpui-kit/driver"]
+
 [dependencies]
 trade-contract = { path = "../trade-contract" }
 trade-domain = { path = "../trade-domain" }
@@ -18,3 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+# 无头 UI 快照测试需要 GPUI 的 test-support（元素观察 + 离屏渲染）与 driver 协议。
+gpui-kit = { version = "1", features = ["test-support", "driver"] }

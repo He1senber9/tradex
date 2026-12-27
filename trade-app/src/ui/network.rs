@@ -210,20 +210,20 @@ impl TradeApp {
     }
 }
 
-fn latency_color(latency_ms: u64) -> Hsla {
+fn latency_color(latency_ms: u64, cx: &App) -> Hsla {
     if latency_ms <= 120 {
-        rgb(0x16A34A).into()
+        cx.theme().success
     } else if latency_ms <= 300 {
-        rgb(0xF0B90B).into()
+        cx.theme().warning
     } else {
-        rgb(0xDC2626).into()
+        cx.theme().danger_foreground
     }
 }
 
 fn latency_row(item: &ExchangeLatency, cx: &App) -> impl IntoElement {
     let (dot_color, text, text_color) = if item.reachable {
         let latency = item.latency_ms.unwrap_or_default();
-        let color = latency_color(latency);
+        let color = latency_color(latency, cx);
         (color, format!("{latency} ms"), color)
     } else {
         (

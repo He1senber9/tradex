@@ -315,6 +315,96 @@ pub struct ConfigBundle {
     pub agents: AgentsConfig,
     /// 可用工具配置。
     pub tools: BTreeMap<String, ToolConfig>,
+    /// 产品界面审美评分表（`ui-rubric.yaml`，可选）。
+    pub ui_rubric: Option<UiRubric>,
+}
+
+/// 产品界面审美评分表：维度、可机检项与阈值。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiRubric {
+    /// 评分表版本。
+    pub version: u32,
+    /// 评分维度列表。
+    pub dimensions: Vec<UiRubricDimension>,
+    /// 视觉评审（视觉模型 / 人工兜底）配置。
+    #[serde(default)]
+    pub visual_review: UiVisualReview,
+}
+
+/// 单个审美评分维度。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiRubricDimension {
+    /// 维度 ID（稳定标识）。
+    pub id: String,
+    /// 维度名称。
+    pub name: String,
+    /// 可机检指标字段（manifest `metrics` 中对应项，可空）。
+    #[serde(default)]
+    pub automated: Vec<String>,
+    /// 人工/视觉评审要点。
+    #[serde(default)]
+    pub manual_checks: Vec<String>,
+    /// 判定说明或阈值。
+    #[serde(default)]
+    pub threshold: String,
+    /// 该维度不达标时的严重级别（P0/P1/P2/P3）。
+    #[serde(default = "default_rubric_severity")]
+    pub severity: String,
+}
+
+/// 视觉评审与降级策略。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct UiVisualReview {
+    /// 是否启用视觉模型评审。
+    pub enabled: bool,
+    /// 是否必须由视觉模型完成（否则允许降级）。
+    pub model_required: bool,
+    /// 降级路径说明。
+    pub fallback: String,
+}
+
+impl Default for UiVisualReview {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model_required: false,
+            fallback: "metrics-plus-manual".to_owned(),
+        }
+    }
+}
+
+fn default_rubric_severity() -> String {
+    "P1".to_owned()
+}
+
+impl UiRubric {
+    /// 生成注入角色 prompt 的评分表摘要。
+    pub fn summary(&self) -> String {
+        let mut summary = String::new();
+        for dimension in &self.dimensions {
+            summary.push_str(&format!(
+                "- `{}` {}（默认不达标级别 {}）\n",
+                dimension.id, dimension.name, dimension.severity
+            ));
+            if !dimension.automated.is_empty() {
+                summary.push_str(&format!("  - 机检：{}\n", dimension.automated.join("、")));
+            }
+            for check in &dimension.manual_checks {
+                summary.push_str(&format!("  - 评审：{check}\n"));
+            }
+            if !dimension.threshold.trim().is_empty() {
+                summary.push_str(&format!("  - 阈值/判定：{}\n", dimension.threshold));
+            }
+        }
+        summary.push_str(&format!(
+            "- 视觉评审：enabled={}，modelRequired={}，降级路径 `{}`（无视觉模型时必须如实记录降级事实）\n",
+            self.visual_review.enabled, self.visual_review.model_required, self.visual_review.fallback
+        ));
+        summary
+    }
 }
 
 impl ConfigBundle {
@@ -343,17 +433,48 @@ impl ConfigBundle {
                 }
             }
         }
+        let rubric_path = config_dir.join("ui-rubric.yaml");
+        let ui_rubric = if rubric_path.is_file() {
+            Some(load_yaml::<UiRubric>(&rubric_path)?)
+        } else {
+            None
+        };
         Ok(Self {
             repo_root: repo_root.to_path_buf(),
             team,
             gates,
             agents,
             tools,
+            ui_rubric,
         })
     }
 
     /// 校验配置内部引用与仓库内必需文件。
     pub fn validate(&self) -> Result<()> {
+        if let Some(rubric) = &self.ui_rubric {
+            if rubric.version != 1 {
+                bail!("不支持的 ui-rubric.yaml version: {}", rubric.version);
+            }
+            if rubric.dimensions.is_empty() {
+                bail!("ui-rubric.yaml 至少需要一个评分维度");
+            }
+            let mut ids = BTreeSet::new();
+            for dimension in &rubric.dimensions {
+                if dimension.id.trim().is_empty() || dimension.name.trim().is_empty() {
+                    bail!("ui-rubric.yaml 维度 id 与 name 不能为空");
+                }
+                if !ids.insert(dimension.id.clone()) {
+                    bail!("ui-rubric.yaml 维度 id 重复: {}", dimension.id);
+                }
+                if !matches!(dimension.severity.as_str(), "P0" | "P1" | "P2" | "P3") {
+                    bail!(
+                        "ui-rubric.yaml 维度 {} 的 severity 必须是 P0/P1/P2/P3，当前: {}",
+                        dimension.id,
+                        dimension.severity
+                    );
+                }
+            }
+        }
         if self.team.version != 1 {
             bail!("不支持的 team.yaml version: {}", self.team.version);
         }

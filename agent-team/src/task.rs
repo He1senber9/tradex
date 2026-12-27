@@ -336,6 +336,9 @@ pub fn advance_task(
                     "product-review.md 缺少明确的“结论：通过 / 需修改”行".to_owned(),
                 ),
             }
+            errors.extend(crate::ui::verify_product_review_evidence(
+                store, &state, &report,
+            )?);
         }
     }
     let worktree = git::resolve_worktree(&store.repo_root, &state.worktree);

@@ -535,7 +535,7 @@ impl Render for LocalPositionPanel {
             div()
                 .text_sm()
                 .text_color(if is_error {
-                    cx.theme().danger
+                    cx.theme().danger_foreground
                 } else {
                     cx.theme().muted_foreground
                 })

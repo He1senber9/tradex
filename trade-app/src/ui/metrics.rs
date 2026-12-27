@@ -1,0 +1,446 @@
+//! UI 审美与布局指标（可机检部分）。
+//!
+//! 这些检查不依赖 GPUI 渲染，只处理配色 token 与元素几何，供无头快照
+//! harness 与 `ui-aesthetic` 门禁调用。视觉审美（层级、留白节奏等）由产品
+//! 经理按 `agent-team/config/ui-rubric.yaml` 结合截图人工/视觉模型评审。
+
+use serde::{Deserialize, Serialize};
+
+use super::theme::ThemePalette;
+
+/// 可点击元素最小命中区（逻辑像素）。
+pub(crate) const MIN_HIT_TARGET: f32 = 24.0;
+/// 布局网格单位（逻辑像素，桌面端 4px 栅格）。
+pub(crate) const GRID_UNIT: f32 = 4.0;
+/// 网格对齐容差（逻辑像素）：允许居中偏移（如 34px 标题栏内 20px 按钮 y=6.5）。
+pub(crate) const GRID_TOLERANCE: f32 = 1.5;
+/// 几何边界容差（逻辑像素）：越界与父子包含判定容许的贴边误差。
+pub(crate) const EDGE_TOLERANCE: f32 = 2.0;
+/// 正文文本对比度阈值（WCAG AA）。
+pub(crate) const CONTRAST_THRESHOLD: f32 = 4.5;
+/// 重叠判定容差（逻辑像素）：小于该值的交叉视为贴边而非重叠。
+pub(crate) const OVERLAP_TOLERANCE: f32 = 4.0;
+
+/// 被观察元素在窗口坐标系中的几何信息。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ElementBox {
+    /// 元素路径（`ElementId` 拼接）。
+    pub(crate) path: String,
+    /// 归一化角色名（小写、无分隔符），缺失时为 `None`。
+    pub(crate) role: Option<String>,
+    /// 可访问标签。
+    pub(crate) label: Option<String>,
+    /// 窗口局部坐标下的左上角 x。
+    pub(crate) x: f32,
+    /// 窗口局部坐标下的左上角 y。
+    pub(crate) y: f32,
+    /// 宽度（逻辑像素）。
+    pub(crate) width: f32,
+    /// 高度（逻辑像素）。
+    pub(crate) height: f32,
+    /// 元素是否可见。
+    pub(crate) visible: bool,
+    /// 元素是否禁用。
+    pub(crate) disabled: bool,
+}
+
+impl ElementBox {
+    /// 元素是否为可交互控件（需要满足最小命中区）。
+    pub(crate) fn interactive(&self) -> bool {
+        matches!(
+            self.role.as_deref(),
+            Some(
+                "button"
+                    | "checkbox"
+                    | "switch"
+                    | "tab"
+                    | "link"
+                    | "combobox"
+                    | "menuitem"
+                    | "radiobutton"
+                    | "slider"
+            )
+        )
+    }
+
+    /// 用于报错定位的可读描述。
+    pub(crate) fn describe(&self) -> String {
+        let role = self.role.as_deref().unwrap_or("unknown");
+        let label = self.label.as_deref().unwrap_or("");
+        format!(
+            "{role} {label:?} @({:.1},{:.1} {:.1}x{:.1})",
+            self.x, self.y, self.width, self.height
+        )
+    }
+}
+
+/// 一条指标违规。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Violation {
+    /// 违规类别：`contrast` / `overflow` / `clipped` / `overlap` / `grid` / `hit_target`。
+    pub(crate) kind: String,
+    /// 严重级别：`P1`（阻断）或 `P2`（建议）。
+    pub(crate) severity: String,
+    /// 相关元素描述或 token 对名称。
+    pub(crate) element: String,
+    /// 人类可读说明（含具体数值）。
+    pub(crate) message: String,
+    /// 相关度量值（对比度比值、像素大小等）。
+    pub(crate) value: f32,
+}
+
+/// sRGB 单通道（0-255）转线性光强。
+pub(crate) fn srgb_channel_to_linear(channel: u8) -> f32 {
+    let value = f32::from(channel) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// 相对亮度（WCAG 2.x）。
+pub(crate) fn relative_luminance(rgb: u32) -> f32 {
+    let r = srgb_channel_to_linear(((rgb >> 16) & 0xFF) as u8);
+    let g = srgb_channel_to_linear(((rgb >> 8) & 0xFF) as u8);
+    let b = srgb_channel_to_linear((rgb & 0xFF) as u8);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// 前景色与背景色的对比度（1.0 ~ 21.0）。
+pub(crate) fn contrast_ratio(foreground: u32, background: u32) -> f32 {
+    let lighter = relative_luminance(foreground).max(relative_luminance(background));
+    let darker = relative_luminance(foreground).min(relative_luminance(background));
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+/// 检查主题配色表中所有文本/背景对是否满足对比度阈值。
+pub(crate) fn check_contrast(palette: &ThemePalette) -> Vec<Violation> {
+    palette
+        .contrast_pairs()
+        .into_iter()
+        .filter_map(|(pair, foreground, background)| {
+            let ratio = contrast_ratio(foreground, background);
+            (ratio + f32::EPSILON < CONTRAST_THRESHOLD).then(|| Violation {
+                kind: "contrast".to_owned(),
+                severity: "P1".to_owned(),
+                element: format!("{}: {pair}", palette.name),
+                message: format!(
+                    "{pair} 对比度 {ratio:.2}:1 低于 WCAG AA 阈值 {CONTRAST_THRESHOLD:.1}:1（#{foreground:06X} on #{background:06X}）"
+                ),
+                value: ratio,
+            })
+        })
+        .collect()
+}
+
+/// 检查元素是否越出窗口边界（右侧/底部溢出）或落在窗口外。
+pub(crate) fn check_overflow(elements: &[ElementBox], width: f32, height: f32) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    for element in elements.iter().filter(|element| element.visible) {
+        let right = element.x + element.width;
+        let bottom = element.y + element.height;
+        if element.x < -EDGE_TOLERANCE
+            || element.y < -EDGE_TOLERANCE
+            || right > width + EDGE_TOLERANCE
+            || bottom > height + EDGE_TOLERANCE
+        {
+            violations.push(Violation {
+                kind: "overflow".to_owned(),
+                severity: "P1".to_owned(),
+                element: element.describe(),
+                message: format!(
+                    "元素越出窗口边界 {width:.0}x{height:.0}：{}",
+                    element.describe()
+                ),
+                value: (right - width).max(bottom - height).max(0.0),
+            });
+        }
+        if element.width <= 0.0 || element.height <= 0.0 {
+            violations.push(Violation {
+                kind: "clipped".to_owned(),
+                severity: "P1".to_owned(),
+                element: element.describe(),
+                message: format!("可见元素被裁剪为零尺寸：{}", element.describe()),
+                value: element.width.min(element.height),
+            });
+        }
+    }
+    violations
+}
+
+/// 检查可交互元素的最小命中区（≥ 24×24 逻辑像素）。
+///
+/// 采用 WCAG 2.2 AA 2.5.8 的“间距例外”：紧凑控件（如 20px 高的标签按钮）若以自身
+/// 中心为中心的 24×24 命中区不与任何其他可交互元素相交，则视为满足最小目标尺寸；
+/// 命中区过小且与相邻控件拥挤时判为 P1 违规。
+pub(crate) fn check_hit_targets(elements: &[ElementBox]) -> Vec<Violation> {
+    let interactive: Vec<&ElementBox> = elements
+        .iter()
+        .filter(|element| element.visible && element.interactive() && !element.disabled)
+        .collect();
+    let mut violations = Vec::new();
+    for element in &interactive {
+        let smallest = element.width.min(element.height);
+        if smallest + f32::EPSILON >= MIN_HIT_TARGET {
+            continue;
+        }
+        let center_x = element.x + element.width / 2.0;
+        let center_y = element.y + element.height / 2.0;
+        let half = MIN_HIT_TARGET / 2.0;
+        let (left, right) = (center_x - half, center_x + half);
+        let (top, bottom) = (center_y - half, center_y + half);
+        let crowded = interactive.iter().any(|other| {
+            if std::ptr::eq(*other, *element) {
+                return false;
+            }
+            let overlap_x = right.min(other.x + other.width) - left.max(other.x);
+            let overlap_y = bottom.min(other.y + other.height) - top.max(other.y);
+            overlap_x > 0.0 && overlap_y > 0.0
+        });
+        if crowded {
+            violations.push(Violation {
+                kind: "hit_target".to_owned(),
+                severity: "P1".to_owned(),
+                element: element.describe(),
+                message: format!(
+                    "可交互元素 {:.1}x{:.1} 小于 {MIN_HIT_TARGET:.0}x{MIN_HIT_TARGET:.0} 且 24px 命中区与相邻控件相交：{}",
+                    element.width,
+                    element.height,
+                    element.describe()
+                ),
+                value: smallest,
+            });
+        }
+    }
+    violations
+}
+
+/// 检查元素边缘是否落在 4px 网格（容差 [`GRID_TOLERANCE`]）。
+pub(crate) fn check_grid(elements: &[ElementBox]) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    for element in elements.iter().filter(|element| element.visible) {
+        for (name, value) in [
+            ("x", element.x),
+            ("y", element.y),
+            ("width", element.width),
+            ("height", element.height),
+        ] {
+            let nearest = (value / GRID_UNIT).round() * GRID_UNIT;
+            if (value - nearest).abs() > GRID_TOLERANCE {
+                violations.push(Violation {
+                    kind: "grid".to_owned(),
+                    severity: "P2".to_owned(),
+                    element: element.describe(),
+                    message: format!(
+                        "{name}={value:.1} 偏离 {GRID_UNIT:.0}px 网格（最近网格线 {nearest:.0}）：{}",
+                        element.describe()
+                    ),
+                    value: (value - nearest).abs(),
+                });
+            }
+        }
+    }
+    violations
+}
+
+/// 检查同层元素之间的重叠（忽略父子包含关系）。
+pub(crate) fn check_overlap(elements: &[ElementBox]) -> Vec<Violation> {
+    let mut violations = Vec::new();
+    let visible: Vec<&ElementBox> = elements.iter().filter(|element| element.visible).collect();
+    for (index, first) in visible.iter().enumerate() {
+        for second in visible.iter().skip(index + 1) {
+            if first.path.starts_with(&second.path) || second.path.starts_with(&first.path) {
+                continue;
+            }
+            if self::contains(first, second) || self::contains(second, first) {
+                continue;
+            }
+            let overlap_x =
+                (first.x + first.width).min(second.x + second.width) - first.x.max(second.x);
+            let overlap_y =
+                (first.y + first.height).min(second.y + second.height) - first.y.max(second.y);
+            if overlap_x > OVERLAP_TOLERANCE && overlap_y > OVERLAP_TOLERANCE {
+                violations.push(Violation {
+                    kind: "overlap".to_owned(),
+                    severity: "P1".to_owned(),
+                    element: format!("{} <-> {}", first.describe(), second.describe()),
+                    message: format!(
+                        "元素重叠 {overlap_x:.1}x{overlap_y:.1}：{} 与 {}",
+                        first.describe(),
+                        second.describe()
+                    ),
+                    value: overlap_x.min(overlap_y),
+                });
+            }
+        }
+    }
+    violations
+}
+
+/// `outer` 是否完全包含 `inner`。
+fn contains(outer: &ElementBox, inner: &ElementBox) -> bool {
+    inner.x >= outer.x - EDGE_TOLERANCE
+        && inner.y >= outer.y - EDGE_TOLERANCE
+        && inner.x + inner.width <= outer.x + outer.width + EDGE_TOLERANCE
+        && inner.y + inner.height <= outer.y + outer.height + EDGE_TOLERANCE
+}
+
+/// 汇总一次快照的全部几何违规（网格为 P2 提示，其余 P1 阻断）。
+pub(crate) fn check_elements(elements: &[ElementBox], width: f32, height: f32) -> Vec<Violation> {
+    let mut violations = check_overflow(elements, width, height);
+    violations.extend(check_hit_targets(elements));
+    violations.extend(check_overlap(elements));
+    violations.extend(check_grid(elements));
+    violations
+}
+
+/// 快照是否无阻断违规（P1）。
+pub(crate) fn blocking(violations: &[Violation]) -> bool {
+    violations
+        .iter()
+        .any(|violation| violation.severity == "P1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::theme::{DARK, LIGHT};
+
+    fn element(role: &str, x: f32, y: f32, width: f32, height: f32) -> ElementBox {
+        ElementBox {
+            path: format!("root/{role}-{x}-{y}"),
+            role: Some(role.to_owned()),
+            label: Some(String::new()),
+            x,
+            y,
+            width,
+            height,
+            visible: true,
+            disabled: false,
+        }
+    }
+
+    #[test]
+    fn contrast_ratio_matches_wcag_reference() {
+        assert!((contrast_ratio(0x000000, 0xFFFFFF) - 21.0).abs() < 0.01);
+        assert!((contrast_ratio(0xFFFFFF, 0xFFFFFF) - 1.0).abs() < 0.01);
+        assert!((contrast_ratio(0x777777, 0xFFFFFF) - 4.48).abs() < 0.05);
+    }
+
+    #[test]
+    fn both_themes_pass_wcag_aa_on_every_token_pair() {
+        for palette in [&DARK, &LIGHT] {
+            let violations = check_contrast(palette);
+            assert!(
+                violations.is_empty(),
+                "theme {} contrast violations: {violations:#?}",
+                palette.name
+            );
+        }
+    }
+
+    #[test]
+    fn light_and_dark_palettes_share_the_same_token_names() {
+        // 两份配色表由同一结构体承载，字段完整即无遗漏；此处校验关键语义 token 非零。
+        for palette in [&DARK, &LIGHT] {
+            assert_ne!(palette.background, 0);
+            assert_ne!(palette.foreground, 0);
+            assert_ne!(palette.primary, 0);
+            assert_ne!(palette.bullish, 0);
+            assert_ne!(palette.bearish, 0);
+            assert_ne!(palette.muted_foreground, 0);
+            assert_eq!(
+                palette.name,
+                if palette.mode == gpui_kit::component::ThemeMode::Light {
+                    "light"
+                } else {
+                    "dark"
+                }
+            );
+        }
+        assert_ne!(DARK.background, LIGHT.background);
+        assert_ne!(DARK.foreground, LIGHT.foreground);
+    }
+
+    #[test]
+    fn detects_overflow_clipping_hit_target_and_overlap() {
+        let elements = vec![
+            element("button", 900.0, 10.0, 80.0, 32.0),
+            element("button", 10.0, 10.0, 16.0, 16.0),
+            element("button", 28.0, 10.0, 32.0, 32.0),
+            element("button", 100.0, 100.0, 40.0, 32.0),
+            element("button", 120.0, 110.0, 40.0, 32.0),
+            ElementBox {
+                path: "root/zero".to_owned(),
+                role: Some("button".to_owned()),
+                label: None,
+                x: 10.0,
+                y: 60.0,
+                width: 0.0,
+                height: 24.0,
+                visible: true,
+                disabled: false,
+            },
+        ];
+        let violations = check_overflow(&elements, 960.0, 760.0);
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.kind == "overflow")
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.kind == "clipped")
+        );
+
+        let hit = check_hit_targets(&elements);
+        assert_eq!(hit.len(), 1, "only crowded 16x16 button violates: {hit:#?}");
+
+        let overlap = check_overlap(&elements);
+        assert_eq!(overlap.len(), 1, "only overlapping pair: {overlap:#?}");
+    }
+
+    #[test]
+    fn compact_controls_pass_with_wcag_spacing_exception() {
+        // 20px 高的紧凑标签按钮：24px 命中区互不相交时允许，符合 WCAG 2.2 AA 2.5.8 间距例外。
+        let compact = vec![
+            element("button", 425.0, 148.0, 32.0, 20.0),
+            element("button", 459.0, 148.0, 27.0, 20.0),
+            element("button", 488.0, 148.0, 27.0, 20.0),
+        ];
+        assert!(check_hit_targets(&compact).is_empty());
+        // 同样尺寸但间距不足以容纳 24px 命中区时判为拥挤。
+        let crowded = vec![
+            element("button", 100.0, 10.0, 20.0, 20.0),
+            element("button", 120.0, 10.0, 20.0, 20.0),
+        ];
+        assert_eq!(check_hit_targets(&crowded).len(), 2);
+    }
+
+    #[test]
+    fn ignores_parent_child_containment_and_accepts_grid_tolerance() {
+        let mut parent = element("button", 0.0, 0.0, 160.0, 48.0);
+        parent.path = "root/parent".to_owned();
+        let mut child = element("button", 8.0, 8.0, 32.0, 32.0);
+        child.path = "root/parent/child".to_owned();
+        assert!(check_overlap(&[parent.clone(), child.clone()]).is_empty());
+
+        // 34px 标题栏内 20px 按钮（y=6.5）属于居中偏移，容差内不报错。
+        let centered = element("button", 844.0, 6.5, 36.0, 20.0);
+        assert!(check_grid(&[centered]).is_empty());
+        // 明显偏离网格（x=6，距最近网格线 2px）应报 P2。
+        let off_grid = element("button", 6.0, 8.0, 36.0, 24.0);
+        assert_eq!(check_grid(&[off_grid]).len(), 1);
+    }
+
+    #[test]
+    fn disabled_or_invisible_elements_do_not_block_gate() {
+        let mut hidden = element("button", 10.0, 10.0, 12.0, 12.0);
+        hidden.visible = false;
+        let mut disabled = element("button", 10.0, 10.0, 12.0, 12.0);
+        disabled.disabled = true;
+        assert!(check_hit_targets(&[hidden, disabled]).is_empty());
+    }
+}

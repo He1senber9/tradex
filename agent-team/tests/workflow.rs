@@ -285,10 +285,40 @@ if (args[0] === 'issue' && args[1] === 'create') {
     let stderr = String::from_utf8_lossy(&limited_product_review.stderr);
     assert!(stderr.contains("最大重试次数"));
 
-    // 补全 product-review.md 并通过后进入 review
+    // 写入无头 UI 证据：截图与 ui-aesthetic 门禁记录（真实执行由 teamctl ui capture 完成）
+    fs::create_dir_all(task_dir.join("ui")).expect("create ui dir");
+    fs::write(task_dir.join("ui/market-dark-960x760.png"), b"png").expect("write ui screenshot");
+    let mut evidence_state: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(task_dir.join("state.json")).expect("read state for ui evidence"),
+    )
+    .expect("parse state for ui evidence");
+    let mut record = evidence_state["gates"]["noop"].clone();
+    record["gate"] = serde_json::json!("ui-aesthetic");
+    record["status"] = serde_json::json!("passed");
+    record["log"] = serde_json::json!("ui/run.log");
+    evidence_state["gates"]["ui-aesthetic"] = record;
+    fs::write(
+        task_dir.join("state.json"),
+        serde_json::to_string_pretty(&evidence_state).expect("serialize state with ui evidence"),
+    )
+    .expect("write state with ui evidence");
+
+    // 缺少截图引用与窗口尺寸时仍禁止进入 review
     fs::write(
         task_dir.join("product-review.md"),
         "# product review\n\n结论：通过\n",
+    )
+    .expect("write product review without ui evidence");
+    let missing_ui_evidence = run_teamctl(&worktree, &["task", "advance", "feature-test"]);
+    assert!(!missing_ui_evidence.status.success());
+    let stderr = String::from_utf8_lossy(&missing_ui_evidence.stderr);
+    assert!(stderr.contains("截图文件名"), "{stderr}");
+    assert!(stderr.contains("窗口尺寸"), "{stderr}");
+
+    // 补全 product-review.md 并通过后进入 review
+    fs::write(
+        task_dir.join("product-review.md"),
+        "# product review\n\n结论：通过\n\n- 证据：`ui/market-dark-960x760.png`（960×760、1280x800、1440x900）\n",
     )
     .expect("write product review");
     run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);

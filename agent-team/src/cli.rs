@@ -16,6 +16,7 @@ use crate::{
     requirement, review,
     state::TaskStore,
     task::{self, CreateTaskOptions},
+    ui,
 };
 
 /// 执行命令行。
@@ -113,6 +114,17 @@ pub fn run() -> Result<()> {
             match action {
                 "check" => cmd_requirement_check(&parsed),
                 _ => bail!("未知 requirement 子命令: {action}"),
+            }
+        }
+        "ui" => {
+            let action = parsed
+                .positionals
+                .get(1)
+                .context("缺少 ui 子命令（capture）")?
+                .as_str();
+            match action {
+                "capture" => cmd_ui_capture(&parsed),
+                _ => bail!("未知 ui 子命令: {action}"),
             }
         }
         "agents" => {
@@ -573,6 +585,37 @@ fn cmd_requirement_check(parsed: &Parsed) -> Result<()> {
     }
 }
 
+fn cmd_ui_capture(parsed: &Parsed) -> Result<()> {
+    parsed.reject_unknown(&["sizes", "pages", "out"], &[])?;
+    if parsed.positionals.len() != 3 {
+        bail!(
+            "用法: teamctl ui capture <task-id> [--sizes 960x760,1280x800,1440x900] [--pages market,account,strategy] [--out <dir>]"
+        );
+    }
+    let id = require_id(parsed, 2)?;
+    let config = load_config()?;
+    let store = TaskStore::open(&config.repo_root, id)?;
+    let _lock = store.lock()?;
+    let mut state = store.load()?;
+    let options = ui::UiCaptureOptions {
+        sizes: parsed.option("sizes"),
+        pages: parsed.option("pages"),
+        out: parsed.option("out").map(PathBuf::from),
+    };
+    let summary = ui::capture(&store, &mut state, &config, &options)?;
+    println!(
+        "UI 证据已生成: {}（{} 张截图，ui-aesthetic 通过）",
+        summary.out_dir.display(),
+        summary.shots
+    );
+    println!(
+        "  manifest: {}",
+        summary.out_dir.join("manifest.json").display()
+    );
+    println!("  日志: {}", summary.out_dir.join("run.log").display());
+    Ok(())
+}
+
 fn cmd_agents_list(parsed: &Parsed) -> Result<()> {
     parsed.reject_unknown(&[], &["json"])?;
     if parsed.positionals.len() != 2 {
@@ -654,7 +697,7 @@ fn cmd_github_sync(parsed: &Parsed) -> Result<()> {
 fn print_help() {
     println!(
         "teamctl - 工具中立的 Agent Team 控制平面\n\n\
-用法:\n  teamctl validate\n  teamctl task new --type <type> --title <title> [--id <id>] [--branch <branch>] [--base <branch>] [--worktree <path>]\n  teamctl task status <id> [--json]\n  teamctl task next <id> [--json]\n  teamctl task advance <id> [--to <state>]\n  teamctl task retry <id> [--reason <text>]\n  teamctl task approve <id> --gate <name> --by <name> [--note <text>]\n  teamctl gate run <id> [--gate <name>] [--profile <name>]\n  teamctl run <id> --tool <opencode|codex> --role <role>\n  teamctl github sync <id> [--pr]\n  teamctl review pr <number> --tool <opencode|codex> [--agent <id|name>] [--task <id>]\n  teamctl pr auto --tool <opencode|codex> (--pr <number> | --all) [--agent <id|name>] [--rounds <n>] [--no-merge]\n  teamctl requirement check <task-id>\n  teamctl agents list [--json]\n  teamctl agents assign <issue-number> --agent <id|name>\n\n任务状态保存在 docs/tasks/<id>/state.json，配置位于 agent-team/config/。"
+用法:\n  teamctl validate\n  teamctl task new --type <type> --title <title> [--id <id>] [--branch <branch>] [--base <branch>] [--worktree <path>]\n  teamctl task status <id> [--json]\n  teamctl task next <id> [--json]\n  teamctl task advance <id> [--to <state>]\n  teamctl task retry <id> [--reason <text>]\n  teamctl task approve <id> --gate <name> --by <name> [--note <text>]\n  teamctl gate run <id> [--gate <name>] [--profile <name>]\n  teamctl run <id> --tool <opencode|codex> --role <role>\n  teamctl github sync <id> [--pr]\n  teamctl review pr <number> --tool <opencode|codex> [--agent <id|name>] [--task <id>]\n  teamctl pr auto --tool <opencode|codex> (--pr <number> | --all) [--agent <id|name>] [--rounds <n>] [--no-merge]\n  teamctl ui capture <task-id> [--sizes <list>] [--pages <list>] [--out <dir>]\n  teamctl requirement check <task-id>\n  teamctl agents list [--json]\n  teamctl agents assign <issue-number> --agent <id|name>\n\n任务状态保存在 docs/tasks/<id>/state.json，配置位于 agent-team/config/。"
     );
 }
 

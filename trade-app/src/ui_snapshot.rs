@@ -1,0 +1,460 @@
+//! 无头产品 UI 快照与审美指标 harness（仅测试构建）。
+//!
+//! 通过 GPUI 的 `HeadlessAppContext` + WGPU 离屏渲染，在不依赖 X11/Wayland
+//! 显示服务器的前提下渲染真实 `trade-app` 界面，输出 PNG 截图与机读
+//! `manifest.json`，并执行可机检的审美指标（对比度、越界/裁剪/重叠、
+//! 间距网格、最小点击区）。
+//!
+//! 环境变量：
+//! - `TRADE_APP_UI_OUT`：产物目录（默认 `target/ui-shots`）；
+//! - `TRADE_APP_UI_SIZES`：窗口尺寸列表，形如 `960x760,1280x800,1440x900`；
+//! - `TRADE_APP_UI_PAGES`：场景列表（默认全部）；
+//! - `TRADE_APP_UI_TASK_ID`：任务 ID，写入 manifest。
+//!
+//! 由 `teamctl ui capture <task-id>` 调用，产物写入 `docs/tasks/<id>/ui/`。
+
+#![cfg(test)]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+
+use gpui_kit::component::ThemeMode;
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{AnyWindowHandle, AppContext as _, Context, Entity, Render, Window, px, size};
+use serde_json::{Value, json};
+
+use crate::app::{AccountTab, Page, TradeApp};
+use crate::ui::metrics::{self, ElementBox, Violation};
+use crate::ui::theme;
+
+/// 默认窗口尺寸矩阵：最小窗口、常规窗口、宽屏窗口。
+const DEFAULT_SIZES: &[(f32, f32)] = &[(960.0, 760.0), (1280.0, 800.0), (1440.0, 900.0)];
+
+/// 默认场景矩阵。
+const DEFAULT_SCENARIOS: &[&str] = &[
+    "market",
+    "market-error",
+    "account",
+    "account-dialog",
+    "strategy",
+];
+
+/// 主题矩阵：深色与浅色。
+const THEMES: &[ThemeMode] = &[ThemeMode::Dark, ThemeMode::Light];
+
+/// 每个场景必须出现的可交互元素路径（缺失即视为渲染缺陷）。
+const REQUIRED_ELEMENTS: &[(&str, &str)] = &[
+    ("*", "theme-toggle"),
+    ("*", "window-minimize"),
+    ("*", "window-maximize"),
+    ("*", "window-close"),
+];
+
+/// 串行化并发测试，避免两次捕获同时写同一产物目录。
+static CAPTURE_LOCK: Mutex<()> = Mutex::new(());
+
+fn out_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("TRADE_APP_UI_OUT")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../target"));
+    target.join("ui-shots")
+}
+
+fn parse_sizes() -> Vec<(f32, f32)> {
+    let Ok(raw) = std::env::var("TRADE_APP_UI_SIZES") else {
+        return DEFAULT_SIZES.to_vec();
+    };
+    let parsed: Vec<(f32, f32)> = raw
+        .split(',')
+        .filter_map(|item| {
+            let (w, h) = item.trim().split_once(['x', 'X'])?;
+            Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+        })
+        .collect();
+    if parsed.is_empty() {
+        DEFAULT_SIZES.to_vec()
+    } else {
+        parsed
+    }
+}
+
+fn parse_scenarios() -> Vec<String> {
+    let Ok(raw) = std::env::var("TRADE_APP_UI_PAGES") else {
+        return DEFAULT_SCENARIOS.iter().map(|s| (*s).to_owned()).collect();
+    };
+    let parsed: Vec<String> = raw
+        .split(',')
+        .map(|item| item.trim().to_owned())
+        .filter(|item| DEFAULT_SCENARIOS.contains(&item.as_str()))
+        .collect();
+    if parsed.is_empty() {
+        DEFAULT_SCENARIOS.iter().map(|s| (*s).to_owned()).collect()
+    } else {
+        parsed
+    }
+}
+
+fn normalize_role(role: gpui_kit::Role) -> String {
+    format!("{role:?}")
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn to_element_box(snapshot: &gpui_kit::test::ElementSnapshot) -> ElementBox {
+    let bounds = snapshot.bounds();
+    let path = snapshot
+        .path()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("/");
+    ElementBox {
+        path,
+        role: snapshot.role().map(normalize_role),
+        label: snapshot.label().map(str::to_owned),
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+        visible: snapshot.visible(),
+        disabled: snapshot.disabled().unwrap_or(false),
+    }
+}
+
+fn context() -> gpui_kit::HeadlessAppContext {
+    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(gpui_kit::assets::Assets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(gpui_kit::init);
+    cx
+}
+
+struct Shell {
+    app: Entity<TradeApp>,
+}
+
+impl Render for Shell {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+        self.app.clone()
+    }
+}
+
+fn apply_scenario(app: &Entity<TradeApp>, cx: &mut gpui_kit::App, scenario: &str) {
+    app.update(cx, |app, cx| {
+        app.page = match scenario {
+            "account" | "account-dialog" => Page::Account,
+            "strategy" => Page::Strategy,
+            _ => Page::Market,
+        };
+        app.account_tab = AccountTab::Management;
+        app.exchange_dialog = if scenario == "account-dialog" {
+            Some(crate::account_store::ExchangeProvider::Binance)
+        } else {
+            None
+        };
+        app.market.update(cx, |panel, _| match scenario {
+            "market" => panel.apply_ui_fixture(),
+            "market-error" => panel.apply_ui_error_fixture(),
+            _ => {}
+        });
+        cx.notify();
+    });
+}
+
+/// 执行一次完整的无头捕获，返回 manifest JSON。
+fn capture() -> Value {
+    let _guard = CAPTURE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let out_dir = out_dir();
+    fs::create_dir_all(&out_dir).expect("create ui output dir");
+
+    let sizes = parse_sizes();
+    let scenarios = parse_scenarios();
+    let task_id = std::env::var("TRADE_APP_UI_TASK_ID").unwrap_or_default();
+
+    let mut failures: Vec<String> = Vec::new();
+    let mut shots: Vec<Value> = Vec::new();
+
+    let mut cx = context();
+    cx.update(|cx| theme::apply_theme(ThemeMode::Dark, cx));
+    let (first_width, first_height) = sizes[0];
+    let app_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<TradeApp>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let app_slot_for_build = app_slot.clone();
+    let window = cx
+        .open_window(
+            size(px(first_width), px(first_height)),
+            move |window, cx| {
+                let app = cx.new(|cx| TradeApp::new_for_test(window, cx));
+                *app_slot_for_build.borrow_mut() = Some(app.clone());
+                cx.new(|_| Shell { app })
+            },
+        )
+        .unwrap_or_else(|error| {
+            panic!("无头离屏渲染不可用（renderer_unavailable）：{error:#}");
+        });
+    let handle: AnyWindowHandle = window.into();
+    let app = app_slot.borrow_mut().take().expect("app entity");
+    cx.simulate_window_scale_factor_change(handle, 1.0);
+
+    for scenario in &scenarios {
+        for mode in THEMES {
+            let palette = theme::palette(*mode);
+            for (width, height) in &sizes {
+                // 切换主题与场景：只更新状态与主题 token，不重建视图。
+                cx.update(|cx| theme::apply_theme(*mode, cx));
+                cx.update(|cx| apply_scenario(&app, cx, scenario));
+                cx.update_window(handle, |_, window, cx| {
+                    window.resize(size(px(*width), px(*height)));
+                    window.refresh();
+                    window.render_frame(cx);
+                })
+                .expect("apply scenario and resize window");
+
+                let elements: Vec<ElementBox> = cx
+                    .update_window(handle, |_, window, cx| {
+                        window.render_frame(cx);
+                        window.elements().iter().map(to_element_box).collect()
+                    })
+                    .expect("collect elements");
+
+                let image = match cx.capture_screenshot(handle) {
+                    Ok(image) => image,
+                    Err(error) => {
+                        failures.push(format!(
+                            "renderer_unavailable: {scenario}-{}-{width:.0}x{height:.0}: {error:#}",
+                            palette.name
+                        ));
+                        continue;
+                    }
+                };
+                let file_name = format!("{scenario}-{}-{width:.0}x{height:.0}.png", palette.name);
+                let path = out_dir.join(&file_name);
+                image.save(&path).expect("save screenshot png");
+
+                let scale = cx
+                    .update_window(handle, |_, window, _| window.scale_factor())
+                    .unwrap_or(1.0);
+                let mut violations: Vec<Violation> =
+                    metrics::check_elements(&elements, *width, *height);
+                let expected_width = (width * scale).round() as u32;
+                let expected_height = (height * scale).round() as u32;
+                if image.width() != expected_width || image.height() != expected_height {
+                    violations.push(Violation {
+                        kind: "render".to_owned(),
+                        severity: "P1".to_owned(),
+                        element: file_name.clone(),
+                        message: format!(
+                            "截图尺寸 {}x{} 与期望 {}x{} 不一致",
+                            image.width(),
+                            image.height(),
+                            expected_width,
+                            expected_height
+                        ),
+                        value: 0.0,
+                    });
+                }
+                let colors = {
+                    let mut seen = std::collections::HashSet::new();
+                    for pixel in image.pixels() {
+                        seen.insert(pixel.0);
+                        if seen.len() > 64 {
+                            break;
+                        }
+                    }
+                    seen.len()
+                };
+                if colors < 8 {
+                    violations.push(Violation {
+                        kind: "render".to_owned(),
+                        severity: "P1".to_owned(),
+                        element: file_name.clone(),
+                        message: format!("截图疑似空白（仅有 {colors} 种颜色）"),
+                        value: colors as f32,
+                    });
+                }
+                violations.extend(metrics::check_contrast(palette));
+
+                let paths: Vec<&str> = elements
+                    .iter()
+                    .map(|element| element.path.as_str())
+                    .collect();
+                for (scenario_filter, required) in REQUIRED_ELEMENTS {
+                    if *scenario_filter != "*" && *scenario_filter != scenario.as_str() {
+                        continue;
+                    }
+                    if !paths.iter().any(|path| path.contains(required)) {
+                        failures.push(format!(
+                            "缺少必需元素 `{required}`：{scenario}-{}-{width:.0}x{height:.0}",
+                            palette.name
+                        ));
+                    }
+                }
+
+                let contrast: Vec<Value> = palette
+                    .contrast_pairs()
+                    .into_iter()
+                    .map(|(pair, foreground, background)| {
+                        let ratio = metrics::contrast_ratio(foreground, background);
+                        json!({
+                            "pair": pair,
+                            "foreground": format!("#{foreground:06X}"),
+                            "background": format!("#{background:06X}"),
+                            "ratio": (ratio * 100.0).round() / 100.0,
+                            "threshold": metrics::CONTRAST_THRESHOLD,
+                            "pass": ratio + f32::EPSILON >= metrics::CONTRAST_THRESHOLD,
+                        })
+                    })
+                    .collect();
+
+                let blocking = metrics::blocking(&violations);
+                if blocking {
+                    failures.push(format!(
+                        "存在阻断级(P1)审美指标违规：{scenario}-{}-{width:.0}x{height:.0}",
+                        palette.name
+                    ));
+                }
+
+                shots.push(json!({
+                    "page": scenario,
+                    "theme": palette.name,
+                    "window": { "width": width, "height": height, "scale": scale },
+                    "screenshot": file_name,
+                    "pixelSize": { "width": image.width(), "height": image.height() },
+                    "elements": elements,
+                    "metrics": {
+                        "contrast": contrast,
+                        "violations": violations,
+                        "blocking": blocking,
+                        "uniqueColors": colors,
+                    },
+                }));
+            }
+        }
+    }
+
+    let pass = failures.is_empty();
+    json!({
+        "schemaVersion": 1,
+        "taskId": task_id,
+        "generatedAt": chrono::Utc::now().to_rfc3339(),
+        "environment": {
+            "platform": "linux-headless",
+            "renderer": "wgpu-offscreen",
+            "textSystem": "system-cosmic-text",
+        },
+        "shots": shots,
+        "failures": failures,
+        "pass": pass,
+    })
+}
+
+fn capture_and_write() -> Value {
+    let manifest = capture();
+    let out_dir = out_dir();
+    let path = out_dir.join("manifest.json");
+    let text = serde_json::to_string_pretty(&manifest).expect("serialize manifest");
+    fs::write(&path, text).expect("write manifest");
+    manifest
+}
+
+fn summarize_failures(manifest: &Value) -> String {
+    let mut lines = Vec::new();
+    if let Some(failures) = manifest.get("failures").and_then(Value::as_array) {
+        for failure in failures {
+            lines.push(format!("- {}", failure.as_str().unwrap_or_default()));
+        }
+    }
+    if let Some(shots) = manifest.get("shots").and_then(Value::as_array) {
+        for shot in shots {
+            let Some(violations) = shot
+                .get("metrics")
+                .and_then(|metrics| metrics.get("violations"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for violation in violations {
+                let kind = violation.get("kind").and_then(Value::as_str).unwrap_or("");
+                let severity = violation
+                    .get("severity")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let element = violation
+                    .get("element")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let message = violation
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                lines.push(
+                    format!(
+                        "- [{}][{}] {} {}: {}",
+                        shot.get("page").and_then(Value::as_str).unwrap_or(""),
+                        shot.get("theme").and_then(Value::as_str).unwrap_or(""),
+                        severity,
+                        kind,
+                        element
+                    ) + if message.is_empty() { "" } else { message },
+                );
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+#[test]
+fn ui_snapshot_renders_matrix() {
+    let manifest = capture_and_write();
+    let shots = manifest
+        .get("shots")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert!(shots > 0, "无头快照未产出任何截图：{manifest:#}");
+    let failures = manifest
+        .get("failures")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert_eq!(
+        failures,
+        0,
+        "无头快照存在失败项：\n{}",
+        summarize_failures(&manifest)
+    );
+}
+
+#[test]
+fn ui_aesthetic_gate() {
+    let manifest = capture_and_write();
+    let pass = manifest
+        .get("pass")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    assert!(
+        pass,
+        "ui-aesthetic 门禁未通过：\n{}",
+        summarize_failures(&manifest)
+    );
+    println!(
+        "ui-aesthetic: {} 张截图全部通过指标检查（输出目录 {}）",
+        manifest
+            .get("shots")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+        out_dir().display()
+    );
+}

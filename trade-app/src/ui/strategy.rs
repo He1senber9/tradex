@@ -892,7 +892,7 @@ impl StrategyPanel {
                 card = card.child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().danger)
+                        .text_color(cx.theme().danger_foreground)
                         .child(error.clone()),
                 );
             }
@@ -1142,7 +1142,7 @@ impl StrategyPanel {
             card = card.child(
                 div()
                     .text_sm()
-                    .text_color(cx.theme().danger)
+                    .text_color(cx.theme().danger_foreground)
                     .child(error.clone()),
             );
         }
@@ -1231,7 +1231,7 @@ impl StrategyPanel {
     fn strategy_edit_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.status.text();
         let status_color = if self.status.is_error() {
-            cx.theme().danger
+            cx.theme().danger_foreground
         } else {
             cx.theme().muted_foreground
         };
@@ -1441,7 +1441,7 @@ impl Render for StrategyPanel {
             div()
                 .text_sm()
                 .text_color(if is_error {
-                    cx.theme().danger
+                    cx.theme().danger_foreground
                 } else {
                     cx.theme().muted_foreground
                 })
