@@ -111,6 +111,8 @@ impl TradeApp {
 
         div()
             .id("network-status-button")
+            .role(gpui_kit::Role::Button)
+            .aria_label("网络状态")
             .w(px(24.))
             .h(px(24.))
             .rounded_full()
