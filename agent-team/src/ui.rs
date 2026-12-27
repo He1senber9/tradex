@@ -150,7 +150,7 @@ pub fn capture(
         .context("执行 trade-app 无头 UI 快照测试失败")?;
 
     let manifest_path = out_dir.join("manifest.json");
-    let manifest = fs::read_to_string(&manifest_path)
+    let mut manifest = fs::read_to_string(&manifest_path)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
     let (passed, shots, failures) = summarize_manifest(manifest.as_ref(), &result);
@@ -161,6 +161,31 @@ pub fn capture(
     };
     // 产物写入并忽略后，基于最终工作区重新计算指纹，确保门禁记录与当前证据一致。
     let (git_head, fingerprint) = git::workspace_fingerprint(&worktree)?;
+    let content_fingerprint = git::worktree_content_fingerprint(&worktree)?;
+    let captured_at = now_string();
+    if let Some(value) = manifest.as_mut()
+        && let Some(object) = value.as_object_mut()
+    {
+        object.insert(
+            "capture".to_owned(),
+            serde_json::json!({
+                "gitHead": git_head,
+                "fingerprint": fingerprint,
+                "contentFingerprint": content_fingerprint,
+                "capturedAt": captured_at,
+            }),
+        );
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(value).context("序列化带捕获指纹的 UI manifest 失败")?,
+        )
+        .with_context(|| {
+            format!(
+                "写入捕获指纹到 UI manifest 失败: {}",
+                manifest_path.display()
+            )
+        })?;
+    }
 
     let relative_log = log_path
         .strip_prefix(&store.task_dir)
@@ -348,13 +373,39 @@ pub fn ui_screenshots(store: &TaskStore) -> Result<Vec<String>> {
     scan_ui_pngs(store)
 }
 
+/// `ui/manifest.json` 中由 `teamctl ui capture` 写入的捕获指纹元数据。
+struct ManifestCapture {
+    git_head: String,
+    fingerprint: String,
+    content_fingerprint: String,
+}
+
+fn manifest_capture(manifest: &Value) -> Option<ManifestCapture> {
+    let capture = manifest.get("capture")?.as_object()?;
+    let field = |name: &str| {
+        capture
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    Some(ManifestCapture {
+        git_head: field("gitHead")?,
+        fingerprint: field("fingerprint")?,
+        content_fingerprint: field("contentFingerprint")?,
+    })
+}
+
 /// 校验 `product_review` 阶段的产品审核报告是否引用了可复核的无头 UI 证据。
 ///
 /// 要求：
-/// 1. `state.gates["ui-aesthetic"]` 已执行、通过且 `git_head`/`fingerprint`
-///    与当前任务 worktree 一致（代码或工作区变化后旧证据失效）；
-/// 2. 存在当前 `ui/manifest.json` 且 `pass == true`，截图清单与文件来自该 manifest；
-/// 3. 报告引用当前 manifest 中至少一个存在的截图文件名；
+/// 1. `state.gates["ui-aesthetic"]` 已执行、通过且绑定到当前证据捕获（记录指纹与当前
+///    worktree 一致，或与该 manifest 捕获元数据一致）；普通 `teamctl gate run` 刷新门禁
+///    记录不能绕过 manifest 指纹校验；
+/// 2. 存在当前 `ui/manifest.json` 且 `pass == true`，其 `capture` 元数据存在且捕获内容
+///    指纹与当前任务 worktree 一致（代码或工作区内容变化后旧 manifest/截图失效）；
+/// 3. 截图清单与文件来自该 manifest，且报告引用其中至少一个存在的截图文件名；
 /// 4. 报告包含 960×760 与至少一个更大窗口尺寸（1280×800 / 1440×900）。
 pub fn verify_product_review_evidence(
     store: &TaskStore,
@@ -362,37 +413,13 @@ pub fn verify_product_review_evidence(
     report: &str,
 ) -> Result<Vec<String>> {
     let mut errors = Vec::new();
-    match state.gates.get(UI_GATE_NAME) {
-        Some(record) if record.status == "passed" => {
-            let worktree = git::resolve_worktree(&store.repo_root, &state.worktree);
-            match git::workspace_fingerprint(&worktree) {
-                Ok((current_head, current_fingerprint)) => {
-                    if record.git_head != current_head || record.fingerprint != current_fingerprint
-                    {
-                        errors.push(format!(
-                            "UI 证据门禁 {UI_GATE_NAME} 已过期（记录 HEAD {}，当前 HEAD {}），代码或工作区在通过后发生变化，请重新执行 teamctl ui capture {}",
-                            record.git_head, current_head, state.task_id
-                        ));
-                    }
-                }
-                Err(error) => errors.push(format!(
-                    "无法读取任务 worktree（{}）当前指纹以校验 {UI_GATE_NAME} 门禁: {error:#}",
-                    worktree.display()
-                )),
-            }
-        }
-        Some(record) => errors.push(format!(
-            "UI 证据门禁 {UI_GATE_NAME} 未通过（status={}），修复后执行 teamctl ui capture {}",
-            record.status, state.task_id
-        )),
-        None => errors.push(format!(
-            "缺少无头 UI 证据：请执行 teamctl ui capture {} 后再评审",
-            state.task_id
-        )),
-    }
+    let worktree = git::resolve_worktree(&store.repo_root, &state.worktree);
+    let current_workspace = git::workspace_fingerprint(&worktree);
+    let current_content = git::worktree_content_fingerprint(&worktree);
 
     let ui_dir = ui_dir(store);
     let mut screenshot_names = Vec::new();
+    let mut manifest_capture_metadata = None;
     match read_manifest(store) {
         Ok(Some(manifest)) => {
             if manifest.get("pass").and_then(Value::as_bool) != Some(true) {
@@ -400,6 +427,27 @@ pub fn verify_product_review_evidence(
                     "当前 ui/manifest.json 未标记通过（pass != true），请重新执行 teamctl ui capture {}",
                     state.task_id
                 ));
+            }
+            match manifest_capture(&manifest) {
+                Some(capture) => {
+                    match &current_content {
+                        Ok(content_fingerprint)
+                            if capture.content_fingerprint == *content_fingerprint => {}
+                        Ok(content_fingerprint) => errors.push(format!(
+                            "当前 ui/manifest.json 捕获指纹已过期（manifest 内容指纹 {}，当前 {}），代码或工作区内容已变化，请重新执行 teamctl ui capture {}",
+                            capture.content_fingerprint, content_fingerprint, state.task_id
+                        )),
+                        Err(error) => errors.push(format!(
+                            "无法读取任务 worktree（{}）当前内容指纹以校验 ui/manifest.json: {error:#}",
+                            worktree.display()
+                        )),
+                    }
+                    manifest_capture_metadata = Some(capture);
+                }
+                None => errors.push(format!(
+                    "当前 ui/manifest.json 缺少 ui capture 捕获指纹元数据（capture.gitHead/fingerprint/contentFingerprint），无法证明证据对应当前代码，请重新执行 teamctl ui capture {}",
+                    state.task_id
+                )),
             }
             screenshot_names = manifest_screenshot_names(&manifest);
             if screenshot_names.is_empty() {
@@ -443,6 +491,42 @@ pub fn verify_product_review_evidence(
             state.task_id, state.task_id
         )),
         Err(error) => errors.push(format!("无法读取当前 UI 证据清单: {error:#}")),
+    }
+
+    match state.gates.get(UI_GATE_NAME) {
+        Some(record) if record.status == "passed" => match &current_workspace {
+            Ok((current_head, current_fingerprint)) => {
+                let matches_current =
+                    record.git_head == *current_head && record.fingerprint == *current_fingerprint;
+                // 允许证据捕获后发生同内容提交（HEAD 变化但文件内容未变）：
+                // 此时门禁记录仍与 manifest 捕获元数据一致，且 manifest 内容指纹已校验为当前内容。
+                let matches_capture = manifest_capture_metadata.as_ref().is_some_and(|capture| {
+                    capture.git_head == record.git_head
+                        && capture.fingerprint == record.fingerprint
+                        && current_content
+                            .as_ref()
+                            .is_ok_and(|current| capture.content_fingerprint == *current)
+                });
+                if !matches_current && !matches_capture {
+                    errors.push(format!(
+                        "UI 证据门禁 {UI_GATE_NAME} 已过期（记录 HEAD {}，当前 HEAD {}），代码或工作区在通过后发生变化，请重新执行 teamctl ui capture {}",
+                        record.git_head, current_head, state.task_id
+                    ));
+                }
+            }
+            Err(error) => errors.push(format!(
+                "无法读取任务 worktree（{}）当前指纹以校验 {UI_GATE_NAME} 门禁: {error:#}",
+                worktree.display()
+            )),
+        },
+        Some(record) => errors.push(format!(
+            "UI 证据门禁 {UI_GATE_NAME} 未通过（status={}），修复后执行 teamctl ui capture {}",
+            record.status, state.task_id
+        )),
+        None => errors.push(format!(
+            "缺少无头 UI 证据：请执行 teamctl ui capture {} 后再评审",
+            state.task_id
+        )),
     }
 
     // 窗口尺寸必须由报告正文明确记录，不能仅隐含在截图文件名里。
@@ -571,7 +655,13 @@ mod tests {
         crate::git::workspace_fingerprint(root).expect("fingerprint")
     }
 
-    fn write_manifest(store: &TaskStore, screenshots: &[&str]) {
+    fn write_manifest_with_capture(
+        store: &TaskStore,
+        screenshots: &[&str],
+        git_head: &str,
+        fingerprint: &str,
+        content_fingerprint: &str,
+    ) {
         let shots: Vec<Value> = screenshots
             .iter()
             .map(|name| json!({ "screenshot": name }))
@@ -581,12 +671,32 @@ mod tests {
             "pass": true,
             "shots": shots,
             "failures": [],
+            "capture": {
+                "gitHead": git_head,
+                "fingerprint": fingerprint,
+                "contentFingerprint": content_fingerprint,
+                "capturedAt": "now",
+            },
         });
         fs::write(
             store.task_dir.join("ui/manifest.json"),
             serde_json::to_string_pretty(&manifest).expect("serialize manifest"),
         )
         .expect("write manifest");
+    }
+
+    fn write_manifest(store: &TaskStore, screenshots: &[&str]) {
+        let (git_head, fingerprint) =
+            crate::git::workspace_fingerprint(&store.repo_root).expect("workspace fingerprint");
+        let content_fingerprint = crate::git::worktree_content_fingerprint(&store.repo_root)
+            .expect("content fingerprint");
+        write_manifest_with_capture(
+            store,
+            screenshots,
+            &git_head,
+            &fingerprint,
+            &content_fingerprint,
+        );
     }
 
     fn evidence_fixture(name: &str) -> (TaskStore, TaskState) {
@@ -770,6 +880,87 @@ mod tests {
         let errors = verify_product_review_evidence(&store, &failed_state, report).expect("verify");
         assert!(errors.iter().any(|error| error.contains("未通过")));
 
+        let _ = fs::remove_dir_all(&store.repo_root);
+    }
+
+    #[test]
+    fn rejects_fresh_gate_record_with_stale_manifest_capture() {
+        let (store, mut state) = evidence_fixture("stale-manifest");
+        let report = "结论：通过\n- 证据：ui/market-dark-960x760.png（960x760、1280x800）\n";
+        // 模拟：manifest 仍来自旧代码/旧捕获，但普通 gate run 已将 ui-aesthetic 门禁
+        // 记录刷新为当前 HEAD/工作区指纹。
+        write_manifest_with_capture(
+            &store,
+            &["market-dark-960x760.png"],
+            "old-head",
+            "old-fingerprint",
+            "old-content-fingerprint",
+        );
+        let (git_head, fingerprint) =
+            crate::git::workspace_fingerprint(&store.repo_root).expect("workspace fingerprint");
+        let record = state.gates.get_mut(UI_GATE_NAME).expect("record");
+        record.git_head = git_head;
+        record.fingerprint = fingerprint;
+
+        let errors = verify_product_review_evidence(&store, &state, report).expect("verify");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("manifest.json") && error.contains("已过期")),
+            "门禁记录新但 manifest 捕获指纹过期时必须拒绝: {errors:#?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|error| error.contains("缺少 ui capture 捕获指纹元数据")),
+            "存在 capture 字段但内容过期不应误报为缺少元数据: {errors:#?}"
+        );
+        let _ = fs::remove_dir_all(&store.repo_root);
+    }
+
+    #[test]
+    fn rejects_manifest_without_capture_metadata() {
+        let (store, state) = evidence_fixture("legacy-manifest");
+        let report = "结论：通过\n- 证据：ui/market-dark-960x760.png（960x760、1280x800）\n";
+        let manifest = json!({
+            "taskId": store.id,
+            "pass": true,
+            "shots": [{ "screenshot": "market-dark-960x760.png" }],
+            "failures": [],
+        });
+        fs::write(
+            store.task_dir.join("ui/manifest.json"),
+            serde_json::to_string_pretty(&manifest).expect("serialize manifest"),
+        )
+        .expect("write legacy manifest");
+        let errors = verify_product_review_evidence(&store, &state, report).expect("verify");
+        assert!(
+            errors.iter().any(|error| error.contains("捕获指纹元数据")),
+            "旧 schema manifest 缺少捕获指纹时必须拒绝: {errors:#?}"
+        );
+        let _ = fs::remove_dir_all(&store.repo_root);
+    }
+
+    #[test]
+    fn accepts_captured_evidence_after_same_content_commit() {
+        let (store, state) = evidence_fixture("empty-commit");
+        let report = "结论：通过\n- 证据：ui/market-dark-960x760.png（960x760、1280x800）\n";
+        assert!(
+            verify_product_review_evidence(&store, &state, report)
+                .expect("verify")
+                .is_empty()
+        );
+        // 空提交只改变 HEAD 与工作区指纹，不改变文件内容；捕获证据仍对应当前内容。
+        crate::git::run_git(
+            &store.repo_root,
+            &["commit", "--allow-empty", "-q", "-m", "noop"],
+        )
+        .expect("empty commit");
+        let errors = verify_product_review_evidence(&store, &state, report).expect("verify");
+        assert!(
+            errors.is_empty(),
+            "同内容提交不应使已绑定的 UI 证据失效: {errors:#?}"
+        );
         let _ = fs::remove_dir_all(&store.repo_root);
     }
 

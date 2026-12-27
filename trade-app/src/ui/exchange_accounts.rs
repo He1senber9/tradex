@@ -941,12 +941,24 @@ impl TradeApp {
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().background)
-            .child(div().text_lg().child(title))
             .child(
                 div()
+                    .id("exchange-dialog-title")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(title.clone())
+                    .text_lg()
+                    .child(title)
+                    .test_support(),
+            )
+            .child(
+                div()
+                    .id("exchange-dialog-description")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label("填写子账户 API 凭证后加入账户列表。")
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("填写子账户 API 凭证后加入账户列表。"),
+                    .child("填写子账户 API 凭证后加入账户列表。")
+                    .test_support(),
             );
         if provider == ExchangeProvider::Binance {
             let kind_button = |kind: ExchangeAccountKind,
@@ -970,12 +982,11 @@ impl TradeApp {
             card = card.child(
                 v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("账户类型"),
-                    )
+                    .child(exchange_dialog_label(
+                        "exchange-dialog-account-kind-label",
+                        "账户类型",
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .gap_2()
@@ -988,12 +999,11 @@ impl TradeApp {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("子账户名称"),
-                    )
+                    .child(exchange_dialog_label(
+                        "exchange-dialog-account-name-label",
+                        "子账户名称",
+                        cx,
+                    ))
                     .child(
                         Input::new(&self.exchange_account_name)
                             .small()
@@ -1003,12 +1013,11 @@ impl TradeApp {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("API Key"),
-                    )
+                    .child(exchange_dialog_label(
+                        "exchange-dialog-api-key-label",
+                        "API Key",
+                        cx,
+                    ))
                     .child(
                         Input::new(&self.exchange_api_key)
                             .small()
@@ -1018,12 +1027,11 @@ impl TradeApp {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("API Secret"),
-                    )
+                    .child(exchange_dialog_label(
+                        "exchange-dialog-api-secret-label",
+                        "API Secret",
+                        cx,
+                    ))
                     .child(
                         Input::new(&self.exchange_api_secret)
                             .small()
@@ -1034,12 +1042,11 @@ impl TradeApp {
             card = card.child(
                 v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Passphrase"),
-                    )
+                    .child(exchange_dialog_label(
+                        "exchange-dialog-passphrase-label",
+                        "Passphrase",
+                        cx,
+                    ))
                     .child(
                         Input::new(&self.exchange_passphrase)
                             .small()
@@ -1050,9 +1057,13 @@ impl TradeApp {
         if let Some(error) = &self.exchange_dialog_error {
             card = card.child(
                 div()
+                    .id("exchange-dialog-error")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(error.clone())
                     .text_sm()
                     .text_color(cx.theme().danger_foreground)
-                    .child(error.clone()),
+                    .child(error.clone())
+                    .test_support(),
             );
         }
         card = card.child(
@@ -1225,6 +1236,17 @@ impl TradeApp {
             .child(card)
             .child(self.exchange_overview_section(cx))
     }
+}
+
+fn exchange_dialog_label(id: &'static str, label: &'static str, cx: &App) -> impl IntoElement {
+    div()
+        .id(id)
+        .role(gpui_kit::Role::Label)
+        .aria_label(label)
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(label)
+        .test_support()
 }
 
 fn account_row(

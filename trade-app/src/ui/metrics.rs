@@ -48,18 +48,21 @@ pub(crate) struct ElementBox {
     pub(crate) visible: bool,
     /// 元素是否禁用。
     pub(crate) disabled: bool,
-    /// 元素实际渲染前景色（字形颜色，`#RRGGBB`）。
+    /// 元素实际渲染文本字形颜色（`#RRGGBB`）；无文本或未能校验时缺失。
     #[serde(default)]
     pub(crate) foreground: Option<String>,
-    /// 元素实际渲染背景色（`#RRGGBB`）。
+    /// 元素实际渲染背景色（`#RRGGBB`，无文本元素记录中心表面背景）。
     #[serde(default)]
     pub(crate) background: Option<String>,
-    /// 逐元素实际对比度（前景色/背景色）。
+    /// 逐元素实际文本对比度（前景色/背景色）；无文本或未能校验时缺失。
     #[serde(default)]
     pub(crate) contrast: Option<f32>,
-    /// 逐元素对比度是否达到 WCAG AA 正文阈值。
+    /// 逐元素文本对比度是否达到 WCAG AA 正文阈值；无文本或未能校验时缺失。
     #[serde(default, rename = "pass")]
     pub(crate) contrast_pass: Option<bool>,
+    /// 元素是否包含实际渲染的文本字形；`false` 表示文本对比度不适用。
+    #[serde(default)]
+    pub(crate) has_text: bool,
 }
 
 impl ElementBox {
@@ -192,6 +195,10 @@ pub(crate) fn check_contrast(elements: &[ElementBox]) -> Vec<Violation> {
         .iter()
         .filter(|element| element.visible && !element.disabled && in_active_layer(element))
     {
+        // 无文本元素只记录实际表面背景，文本对比度不适用，不伪造前景色。
+        if !element.has_text {
+            continue;
+        }
         let (Some(foreground), Some(background)) = (
             element.foreground.as_deref().and_then(parse_hex_color),
             element.background.as_deref().and_then(parse_hex_color),
@@ -201,7 +208,7 @@ pub(crate) fn check_contrast(elements: &[ElementBox]) -> Vec<Violation> {
                 severity: "P1".to_owned(),
                 element: element.describe(),
                 message: format!(
-                    "元素缺少实际渲染前景/背景色，无法验证对比度：{}",
+                    "元素包含文本但缺少通过截图像素校验的实际渲染前景/背景色，无法验证对比度：{}",
                     element.describe()
                 ),
                 value: 0.0,
@@ -439,6 +446,7 @@ mod tests {
             background: None,
             contrast: None,
             contrast_pass: None,
+            has_text: true,
         }
     }
 
@@ -509,6 +517,7 @@ mod tests {
                 background: None,
                 contrast: None,
                 contrast_pass: None,
+                has_text: true,
             },
         ];
         let violations = check_overflow(&elements, 960.0, 760.0);
@@ -639,7 +648,51 @@ mod tests {
         let missing = element("label", 10.0, 10.0, 80.0, 20.0);
         let violations = check_contrast(&[missing]);
         assert_eq!(violations.len(), 1);
-        assert!(violations[0].message.contains("缺少实际渲染前景/背景色"));
+        assert!(
+            violations[0]
+                .message
+                .contains("缺少通过截图像素校验的实际渲染前景/背景色")
+        );
+    }
+
+    #[test]
+    fn textless_elements_record_surface_background_without_fake_foreground() {
+        // 无文本控件只记录实际表面背景，文本对比度不适用，不因缺少前景色报 P1。
+        let mut surface = element("group", 10.0, 10.0, 80.0, 20.0);
+        surface.has_text = false;
+        surface.foreground = None;
+        surface.background = Some("#FFFFFF".to_owned());
+        surface.contrast = None;
+        surface.contrast_pass = None;
+        assert!(check_contrast(&[surface]).is_empty());
+
+        // 存在文本候选但截图像素校验未命中：不得伪造颜色，必须报 P1 缺失。
+        let mut unverified = element("label", 10.0, 10.0, 80.0, 20.0);
+        unverified.has_text = true;
+        unverified.foreground = None;
+        unverified.background = Some("#FFFFFF".to_owned());
+        let violations = check_contrast(&[unverified]);
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].severity, "P1");
+    }
+
+    #[test]
+    fn low_contrast_dialog_label_triggers_p1() {
+        let mut dialog = element("dialog", 0.0, 0.0, 960.0, 760.0);
+        dialog.path = "root/dialog".to_owned();
+        dialog.has_text = false;
+        dialog.background = Some("#FFFFFF".to_owned());
+
+        let mut label = element("label", 300.0, 200.0, 120.0, 20.0);
+        label.path = "root/dialog/label-account-kind".to_owned();
+        label.foreground = Some("#BBBBBB".to_owned());
+        label.background = Some("#FFFFFF".to_owned());
+        label.has_text = true;
+
+        let violations = check_contrast(&[dialog, label]);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].severity, "P1");
+        assert!(violations[0].message.contains("#BBBBBB"));
     }
 
     #[test]

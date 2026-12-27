@@ -77,6 +77,62 @@ fn workspace_fingerprint(cwd: &Path) -> (String, String) {
     (head, fingerprint)
 }
 
+fn worktree_content_fingerprint(cwd: &Path) -> String {
+    let output = Command::new("git")
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        .current_dir(cwd)
+        .output()
+        .expect("run git ls-files");
+    assert!(output.status.success(), "git ls-files failed");
+    let mut paths: Vec<Vec<u8>> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty() && !path.starts_with(b"docs/tasks/"))
+        .map(<[u8]>::to_vec)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    let mut hasher = Sha256::new();
+    for path in paths {
+        hasher.update(b"path\0");
+        hasher.update(&path);
+        hasher.update(b"\0");
+        let relative = std::str::from_utf8(&path).expect("utf-8 path");
+        let absolute = cwd.join(relative);
+        let metadata = match fs::symlink_metadata(&absolute) {
+            Ok(metadata) => metadata,
+            Err(_) => {
+                hasher.update(b"deleted\0");
+                continue;
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            let target = fs::read_link(&absolute).expect("read symlink");
+            hasher.update(b"link\0");
+            hasher.update(target.as_os_str().as_encoded_bytes());
+            hasher.update(b"\0");
+        } else if metadata.is_file() {
+            let content = fs::read(&absolute).expect("read worktree file");
+            hasher.update(b"file\0");
+            hasher.update((content.len() as u64).to_le_bytes());
+            hasher.update(&content);
+        } else {
+            hasher.update(b"other\0");
+        }
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn run_teamctl(cwd: &Path, args: &[&str]) -> Output {
     run_teamctl_env(cwd, args, &[])
 }
@@ -322,11 +378,19 @@ if (args[0] === 'issue' && args[1] === 'create') {
     // 写入无头 UI 证据：截图、当前 manifest 与 ui-aesthetic 门禁记录（真实执行由 teamctl ui capture 完成）
     fs::create_dir_all(task_dir.join("ui")).expect("create ui dir");
     fs::write(task_dir.join("ui/market-dark-960x760.png"), b"png").expect("write ui screenshot");
+    let (capture_git_head, capture_fingerprint) = workspace_fingerprint(&worktree);
+    let capture_content_fingerprint = worktree_content_fingerprint(&worktree);
     let manifest = serde_json::json!({
         "taskId": "feature-test",
         "pass": true,
         "shots": [{ "page": "market", "theme": "dark", "screenshot": "market-dark-960x760.png" }],
         "failures": [],
+        "capture": {
+            "gitHead": capture_git_head,
+            "fingerprint": capture_fingerprint,
+            "contentFingerprint": capture_content_fingerprint,
+            "capturedAt": "test",
+        },
     });
     fs::write(
         task_dir.join("ui/manifest.json"),

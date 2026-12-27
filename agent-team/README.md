@@ -97,9 +97,12 @@ teamctl agents assign 456 --agent Mira
   视觉层级、字体尺度、对比度、token 一致性、交互状态、信息密度、跨尺寸、状态覆盖、
   主题切换）；`visual_review` 支持视觉模型评审 + 指标/人工抽检降级路径。
 - `product_review -> review` 推进前校验：`state.gates["ui-aesthetic"]` 通过且其
-  `gitHead`/工作区指纹与当前任务 worktree 一致、当前 `ui/manifest.json` 通过且截图存在、
-  `product-review.md` 引用当前 manifest 中的真实截图文件名并记录 `960×760` 与至少一个更大
-  窗口尺寸（`1280x800`/`1440x900`）；不满足则拒绝推进并提示 `teamctl ui capture <task-id>`。
+  `gitHead`/工作区指纹与当前任务 worktree 一致、当前 `ui/manifest.json` 通过且带有
+  `ui capture` 写入的捕获指纹元数据（`capture.gitHead` / `fingerprint` /
+  `contentFingerprint`；`contentFingerprint` 绑定工作区文件内容，普通 `teamctl gate run`
+  刷新门禁记录或旧 schema manifest 无法绕过）、截图清单存在且 `product-review.md` 引用当前
+  manifest 中的真实截图文件名并记录 `960×760` 与至少一个更大窗口尺寸
+  （`1280x800`/`1440x900`）；不满足则拒绝推进并提示 `teamctl ui capture <task-id>`。
 - `trade-app` 无头驱动：`--headless` 或 `ZED_HEADLESS=1` 走 headless 平台并跳过单实例锁；
   `cargo build -p trade-app --features driver` 后可用 `GPUI_KIT_DRIVER=stdin|socket:<path>`
   执行 `find`/`click`/`key`/`wait` 等协议命令（Linux headless 平台未实现 driver 的

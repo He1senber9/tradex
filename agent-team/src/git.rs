@@ -138,6 +138,72 @@ pub fn workspace_fingerprint(worktree: &Path) -> Result<(String, String)> {
     Ok((head, fingerprint))
 }
 
+/// 计算工作区文件内容指纹：只覆盖当前工作树中已跟踪与未忽略的未跟踪文件内容
+/// （排除任务产物目录 `docs/tasks/`），不包含 HEAD/索引状态，因此同一份文件内容在
+/// 提交前后保持一致（适合绑定 UI 证据）。
+pub fn worktree_content_fingerprint(worktree: &Path) -> Result<String> {
+    let output = run_git_raw(
+        worktree,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+    )?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("git ls-files 失败: {}", stderr.trim());
+    }
+    let mut paths: Vec<Vec<u8>> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty() && !path.starts_with(b"docs/tasks/"))
+        .map(<[u8]>::to_vec)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    let mut hasher = Sha256::new();
+    for path in paths {
+        hasher.update(b"path\0");
+        hasher.update(&path);
+        hasher.update(b"\0");
+        let relative = std::str::from_utf8(&path).context("git 路径不是合法 UTF-8")?;
+        let absolute = worktree.join(relative);
+        let metadata = match std::fs::symlink_metadata(&absolute) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                hasher.update(b"deleted\0");
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("读取工作区文件元数据失败: {relative}"));
+            }
+        };
+        if metadata.file_type().is_symlink() {
+            let target = std::fs::read_link(&absolute)
+                .with_context(|| format!("读取符号链接失败: {relative}"))?;
+            hasher.update(b"link\0");
+            hasher.update(target.as_os_str().as_encoded_bytes());
+            hasher.update(b"\0");
+        } else if metadata.is_file() {
+            let content = std::fs::read(&absolute)
+                .with_context(|| format!("读取工作区文件失败: {relative}"))?;
+            hasher.update(b"file\0");
+            hasher.update((content.len() as u64).to_le_bytes());
+            hasher.update(&content);
+        } else {
+            hasher.update(b"other\0");
+        }
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 /// 解析任务 worktree 路径。
 pub fn resolve_worktree(repo_root: &Path, recorded: &str) -> PathBuf {
     let path = PathBuf::from(recorded);

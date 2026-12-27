@@ -65,6 +65,13 @@ const REQUIRED_ELEMENTS: &[(&str, &str)] = &[
     ("account", "account-info-"),
     ("account", "account-profit-card"),
     ("account-dialog", "exchange-dialog-overlay"),
+    // 弹窗内静态文本显式进入可访问元素树，确保其实际渲染色参与对比度检查。
+    ("account-dialog", "exchange-dialog-title"),
+    ("account-dialog", "exchange-dialog-description"),
+    ("account-dialog", "exchange-dialog-account-kind-label"),
+    ("account-dialog", "exchange-dialog-account-name-label"),
+    ("account-dialog", "exchange-dialog-api-key-label"),
+    ("account-dialog", "exchange-dialog-api-secret-label"),
     ("strategy", "strategy-empty-state"),
 ];
 
@@ -367,6 +374,7 @@ struct ElementColors {
     background: Option<String>,
     contrast: Option<f32>,
     contrast_pass: Option<bool>,
+    has_text: bool,
 }
 
 struct ElementMeta {
@@ -466,16 +474,24 @@ fn path_is_within(path: &str, ancestor: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+struct SpriteScan {
+    /// 该元素（含后代元素）是否存在适用的文本字形候选。
+    has_text: bool,
+    /// 通过截图像素校验且对比度最低的候选颜色。
+    lowest: Option<(f32, u32, u32)>,
+}
+
 fn scan_element_sprites(
     scene: &Scene,
     element: &RectF,
     element_path: &str,
     sprites: &[OwnedSprite],
     pixels: &PixelBuffer<'_>,
-    require_image_match: bool,
-    pick_lowest_contrast: bool,
-) -> Option<(f32, u32, u32)> {
-    let mut found: Option<(f32, u32, u32)> = None;
+) -> SpriteScan {
+    let mut scan = SpriteScan {
+        has_text: false,
+        lowest: None,
+    };
 
     for sprite in sprites {
         if !path_is_within(&sprite.owner_path, element_path) {
@@ -490,6 +506,7 @@ fn scan_element_sprites(
         {
             continue;
         }
+        scan.has_text = true;
         let background = surface_color_at(scene, sprite.cx, sprite.cy, sprite.order);
         let Some(background_rgb) = background.opaque_rgb() else {
             continue;
@@ -506,78 +523,57 @@ fn scan_element_sprites(
         let Some(foreground_rgb) = foreground.opaque_rgb() else {
             continue;
         };
-        if require_image_match
-            && !glyph_matches_image(pixels, &sprite.bounds, foreground_rgb, background_rgb)
-        {
+        // 只接受能在截图像素中找到对应输出的候选；不命中时不猜测颜色。
+        if !glyph_matches_image(pixels, &sprite.bounds, foreground_rgb, background_rgb) {
             continue;
         }
         let ratio = metrics::contrast_ratio(foreground_rgb, background_rgb);
-        let replace = match found {
+        let replace = match scan.lowest {
             None => true,
-            Some((current, _, _)) => {
-                if pick_lowest_contrast {
-                    ratio < current
-                } else {
-                    ratio > current
-                }
-            }
+            Some((current, _, _)) => ratio < current,
         };
         if replace {
-            found = Some((ratio, foreground_rgb, background_rgb));
+            scan.lowest = Some((ratio, foreground_rgb, background_rgb));
         }
     }
-    found
+    scan
 }
 
 /// 从渲染场景采集元素实际前景/背景色与逐元素对比度。
 ///
 /// 统计归属到该元素及其子树的文本字形；按绘制顺序合成背景与叠加遮罩，
 /// 并用已渲染截图校验候选颜色确实可见。取可见字形中对比度最低者作为
-/// 元素级对比度（最坏情况）。无字形的纯控件退化为元素中心背景 + 当前主题前景 token。
+/// 元素级对比度（最坏情况）。无文本元素只记录元素中心实际表面背景，
+/// 文本对比度标记为不适用（`has_text = false`）；存在文本候选但截图像素
+/// 校验未命中时保留 `has_text = true` 且不填前景色，由指标检查判为 P1。
 fn collect_element_colors(
     scene: &Scene,
     element: RectF,
-    palette: &theme::ThemePalette,
     pixels: &PixelBuffer<'_>,
     element_path: &str,
     sprites: &[OwnedSprite],
 ) -> ElementColors {
-    let matched = scan_element_sprites(scene, &element, element_path, sprites, pixels, true, true)
-        .or_else(|| {
-            scan_element_sprites(scene, &element, element_path, sprites, pixels, false, false)
-        });
+    let scan = scan_element_sprites(scene, &element, element_path, sprites, pixels);
 
-    if let Some((ratio, foreground, background)) = matched {
+    if let Some((ratio, foreground, background)) = scan.lowest {
         return ElementColors {
             foreground: Some(format!("#{foreground:06X}")),
             background: Some(format!("#{background:06X}")),
             contrast: Some((ratio * 100.0).round() / 100.0),
             contrast_pass: Some(metrics::contrast_passes(ratio)),
+            has_text: true,
         };
     }
 
     let center_x = element.x + element.width / 2.0;
     let center_y = element.y + element.height / 2.0;
-    let background = surface_color_at(scene, center_x, center_y, u32::MAX);
-    let background_rgb = background.opaque_rgb();
-    let foreground = RgbaF::from_hsla(gpui_kit::rgb(palette.foreground).into()).over(background);
-    let foreground_rgb = foreground.opaque_rgb();
-    match (foreground_rgb, background_rgb) {
-        (Some(foreground), Some(background)) => {
-            let ratio = metrics::contrast_ratio(foreground, background);
-            ElementColors {
-                foreground: Some(format!("#{foreground:06X}")),
-                background: Some(format!("#{background:06X}")),
-                contrast: Some((ratio * 100.0).round() / 100.0),
-                contrast_pass: Some(metrics::contrast_passes(ratio)),
-            }
-        }
-        _ => ElementColors {
-            foreground: None,
-            background: None,
-            contrast: None,
-            contrast_pass: None,
-        },
+    let background = surface_color_at(scene, center_x, center_y, u32::MAX).opaque_rgb();
+    ElementColors {
+        foreground: None,
+        background: background.map(|background| format!("#{background:06X}")),
+        contrast: None,
+        contrast_pass: None,
+        has_text: scan.has_text,
     }
 }
 
@@ -594,7 +590,6 @@ fn to_element_box(
     snapshot: &gpui_kit::test::ElementSnapshot,
     scene: &Scene,
     scale: f32,
-    palette: &theme::ThemePalette,
     pixels: &PixelBuffer<'_>,
     sprites: &[OwnedSprite],
 ) -> ElementBox {
@@ -612,7 +607,6 @@ fn to_element_box(
             width: width * scale,
             height: height * scale,
         },
-        palette,
         pixels,
         &path,
         sprites,
@@ -631,6 +625,7 @@ fn to_element_box(
         background: colors.background,
         contrast: colors.contrast,
         contrast_pass: colors.contrast_pass,
+        has_text: colors.has_text,
     }
 }
 
@@ -813,14 +808,7 @@ fn capture() -> Value {
                         snapshots
                             .iter()
                             .map(|snapshot| {
-                                to_element_box(
-                                    snapshot,
-                                    scene,
-                                    scale,
-                                    palette,
-                                    &pixel_buffer,
-                                    &sprites,
-                                )
+                                to_element_box(snapshot, scene, scale, &pixel_buffer, &sprites)
                             })
                             .collect()
                     })
@@ -918,6 +906,7 @@ fn capture() -> Value {
                             "ratio": element.contrast,
                             "threshold": metrics::CONTRAST_THRESHOLD,
                             "pass": element.contrast_pass,
+                            "hasText": element.has_text,
                         })
                     })
                     .collect();
@@ -1084,11 +1073,77 @@ fn ui_snapshot_renders_matrix() {
     );
     assert!(first_element.get("pass").and_then(Value::as_bool).is_some());
     assert!(
+        first_element
+            .get("has_text")
+            .and_then(Value::as_bool)
+            .is_some()
+    );
+    assert!(
         first_shot
             .pointer("/metrics/contrast/0/ratio")
             .and_then(Value::as_f64)
             .is_some()
     );
+
+    // 弹窗内静态文本标签必须进入元素树，并带有通过像素校验的实际渲染色。
+    let dialog_labels = [
+        "exchange-dialog-title",
+        "exchange-dialog-description",
+        "exchange-dialog-account-kind-label",
+        "exchange-dialog-account-name-label",
+        "exchange-dialog-api-key-label",
+        "exchange-dialog-api-secret-label",
+    ];
+    let mut found_dialog_shot = false;
+    for shot in manifest
+        .get("shots")
+        .and_then(Value::as_array)
+        .expect("manifest shots")
+    {
+        if shot.get("page").and_then(Value::as_str) != Some("account-dialog") {
+            continue;
+        }
+        found_dialog_shot = true;
+        let elements = shot
+            .get("elements")
+            .and_then(Value::as_array)
+            .expect("shot elements");
+        for id in dialog_labels {
+            let element = elements
+                .iter()
+                .find(|element| {
+                    element
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(|path| path.contains(id))
+                })
+                .unwrap_or_else(|| panic!("弹窗缺少可观测文本元素 `{id}`"));
+            assert_eq!(
+                element.get("has_text").and_then(Value::as_bool),
+                Some(true),
+                "弹窗文本元素 `{id}` 应记录文本字形：{element:#}"
+            );
+            assert!(
+                element
+                    .get("foreground")
+                    .and_then(Value::as_str)
+                    .is_some_and(|color| color.starts_with('#')),
+                "弹窗文本元素 `{id}` 缺少实际前景色：{element:#}"
+            );
+            assert!(
+                element
+                    .get("background")
+                    .and_then(Value::as_str)
+                    .is_some_and(|color| color.starts_with('#')),
+                "弹窗文本元素 `{id}` 缺少实际背景色：{element:#}"
+            );
+            assert!(
+                element.get("pass").and_then(Value::as_bool).is_some(),
+                "弹窗文本元素 `{id}` 缺少对比度结论：{element:#}"
+            );
+        }
+    }
+    assert!(found_dialog_shot, "manifest 缺少 account-dialog 场景截图");
 }
 
 #[cfg_attr(
@@ -1158,6 +1213,165 @@ fn labeled_text_elements_are_observed() {
     assert_eq!(observed.value(), Some("44310.99"));
     assert_eq!(observed.bounds().size.width, px(120.));
     assert_eq!(observed.bounds().size.height, px(20.));
+}
+
+fn synthetic_bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
+    Bounds {
+        origin: gpui_kit::point(ScaledPixels(x), ScaledPixels(y)),
+        size: gpui_kit::size(ScaledPixels(width), ScaledPixels(height)),
+    }
+}
+
+fn synthetic_scene(background: u32) -> Scene {
+    let mut scene = Scene::default();
+    let bounds = synthetic_bounds(0.0, 0.0, 64.0, 64.0);
+    scene.quads.push(gpui_kit::Quad {
+        order: 0,
+        bounds,
+        content_mask: gpui_kit::ContentMask { bounds },
+        background: gpui_kit::rgb(background).into(),
+        ..Default::default()
+    });
+    scene
+}
+
+fn synthetic_pixels(mark: Option<(u32, u32, u32)>) -> Vec<u8> {
+    let mut data = vec![255_u8; 64 * 64 * 4];
+    if let Some((x, y, rgb)) = mark {
+        let index = ((y * 64 + x) * 4) as usize;
+        data[index] = ((rgb >> 16) & 0xFF) as u8;
+        data[index + 1] = ((rgb >> 8) & 0xFF) as u8;
+        data[index + 2] = (rgb & 0xFF) as u8;
+    }
+    data
+}
+
+fn synthetic_sprite(color: u32, x: f32, y: f32, owner_path: &str) -> OwnedSprite {
+    OwnedSprite {
+        order: 1,
+        cx: x + 2.0,
+        cy: y + 2.0,
+        bounds: synthetic_bounds(x, y, 4.0, 4.0),
+        mask: synthetic_bounds(0.0, 0.0, 64.0, 64.0),
+        color: gpui_kit::rgb(color).into(),
+        owner_path: owner_path.to_owned(),
+        owner_disabled: false,
+    }
+}
+
+fn colored_box(path: &str, role: &str, colors: ElementColors) -> crate::ui::metrics::ElementBox {
+    crate::ui::metrics::ElementBox {
+        path: path.to_owned(),
+        role: Some(role.to_owned()),
+        label: None,
+        x: 0.0,
+        y: 0.0,
+        width: 64.0,
+        height: 64.0,
+        visible: true,
+        disabled: false,
+        foreground: colors.foreground,
+        background: colors.background,
+        contrast: colors.contrast,
+        contrast_pass: colors.contrast_pass,
+        has_text: colors.has_text,
+    }
+}
+
+#[test]
+fn element_color_collection_rejects_unverified_sprites_and_textless_surfaces() {
+    let scene = synthetic_scene(0xFFFFFF);
+    let rect = RectF {
+        x: 0.0,
+        y: 0.0,
+        width: 64.0,
+        height: 64.0,
+    };
+
+    // 文本候选颜色（#CCCCCC）在截图像素中不存在：不得回退猜测颜色，必须判为缺失。
+    let sprite = synthetic_sprite(0xCCCCCC, 10.0, 10.0, "root/label");
+    let data = synthetic_pixels(None);
+    let pixels = PixelBuffer {
+        data: &data,
+        width: 64,
+        height: 64,
+    };
+    let mismatch = collect_element_colors(
+        &scene,
+        rect,
+        &pixels,
+        "root/label",
+        std::slice::from_ref(&sprite),
+    );
+    assert!(mismatch.has_text);
+    assert!(mismatch.foreground.is_none());
+    assert_eq!(mismatch.background.as_deref(), Some("#FFFFFF"));
+    assert!(mismatch.contrast.is_none());
+    assert!(mismatch.contrast_pass.is_none());
+    let violations = metrics::check_contrast(&[colored_box("root/label", "label", mismatch)]);
+    assert_eq!(violations.len(), 1, "{violations:#?}");
+    assert_eq!(violations[0].severity, "P1");
+
+    // 无文本元素仅记录实际表面背景，文本对比度不适用且不得伪造主题前景色。
+    let textless = collect_element_colors(&scene, rect, &pixels, "root/surface", &[]);
+    assert!(!textless.has_text);
+    assert!(textless.foreground.is_none());
+    assert_eq!(textless.background.as_deref(), Some("#FFFFFF"));
+    assert!(textless.contrast.is_none());
+    assert!(textless.contrast_pass.is_none());
+    assert!(metrics::check_contrast(&[colored_box("root/surface", "group", textless)]).is_empty());
+}
+
+#[test]
+fn low_contrast_dialog_label_collected_from_pixels_triggers_p1() {
+    let scene = synthetic_scene(0xFFFFFF);
+    let rect = RectF {
+        x: 0.0,
+        y: 0.0,
+        width: 64.0,
+        height: 64.0,
+    };
+    // 低对比文本 #CCCCCC on #FFFFFF，像素确实包含该字形颜色。
+    let label_sprite = synthetic_sprite(0xCCCCCC, 10.0, 10.0, "root/dialog/label-account-kind");
+    let data = synthetic_pixels(Some((12, 12, 0xCCCCCC)));
+    let pixels = PixelBuffer {
+        data: &data,
+        width: 64,
+        height: 64,
+    };
+    let colors = collect_element_colors(
+        &scene,
+        rect,
+        &pixels,
+        "root/dialog/label-account-kind",
+        std::slice::from_ref(&label_sprite),
+    );
+    assert!(colors.has_text);
+    assert_eq!(colors.foreground.as_deref(), Some("#CCCCCC"));
+    assert_eq!(colors.background.as_deref(), Some("#FFFFFF"));
+    assert_eq!(colors.contrast_pass, Some(false));
+
+    let dialog = crate::ui::metrics::ElementBox {
+        has_text: false,
+        foreground: None,
+        background: Some("#FFFFFF".to_owned()),
+        ..colored_box(
+            "root/dialog",
+            "dialog",
+            ElementColors {
+                foreground: None,
+                background: Some("#FFFFFF".to_owned()),
+                contrast: None,
+                contrast_pass: None,
+                has_text: false,
+            },
+        )
+    };
+    let label = colored_box("root/dialog/label-account-kind", "label", colors);
+    let violations = metrics::check_contrast(&[dialog, label]);
+    assert_eq!(violations.len(), 1, "{violations:#?}");
+    assert_eq!(violations[0].severity, "P1");
+    assert!(violations[0].message.contains("实际对比度"));
 }
 
 #[test]
