@@ -56,15 +56,28 @@ const REQUIRED_ELEMENTS: &[(&str, &str)] = &[
 /// 串行化并发测试，避免两次捕获同时写同一产物目录。
 static CAPTURE_LOCK: Mutex<()> = Mutex::new(());
 
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root")
+        .to_path_buf()
+}
+
 fn out_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("TRADE_APP_UI_OUT")
         && !dir.trim().is_empty()
     {
-        return PathBuf::from(dir);
+        let path = PathBuf::from(dir);
+        // 相对路径以工作区根目录为基准：cargo 运行测试时的工作目录是包目录。
+        return if path.is_absolute() {
+            path
+        } else {
+            workspace_root().join(path)
+        };
     }
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../target"));
+        .unwrap_or_else(|| workspace_root().join("target"));
     target.join("ui-shots")
 }
 
