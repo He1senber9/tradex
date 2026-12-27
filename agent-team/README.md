@@ -102,6 +102,8 @@ teamctl agents assign 456 --agent Mira
   `cargo build -p trade-app --features driver` 后可用 `GPUI_KIT_DRIVER=stdin|socket:<path>`
   执行 `find`/`click`/`key`/`wait` 等协议命令（Linux headless 平台未实现 driver 的
   `screenshot`，截图由快照 harness 产出）。
+- 平台支持：离屏截图依赖 Linux(WGPU) / macOS(Metal) 的离屏渲染器；Windows 无头模式无图形/文本后端，
+  `ui_snapshot` 相关测试在 Windows 上标记 `ignore`，CI 不产出截图证据。
 
 ## 分支模型与 PR 目标
 

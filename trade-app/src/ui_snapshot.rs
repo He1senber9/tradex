@@ -458,6 +458,10 @@ fn summarize_failures(manifest: &Value) -> String {
     lines.join("\n")
 }
 
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "gpui_platform_windows 无头模式无图形/文本后端与离屏渲染器，无法生成截图"
+)]
 #[test]
 fn ui_snapshot_renders_matrix() {
     let manifest = capture_and_write();
@@ -478,6 +482,10 @@ fn ui_snapshot_renders_matrix() {
     );
 }
 
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "gpui_platform_windows 无头模式无图形/文本后端与离屏渲染器，无法生成截图"
+)]
 #[test]
 fn ui_aesthetic_gate() {
     let manifest = capture_and_write();
@@ -500,6 +508,10 @@ fn ui_aesthetic_gate() {
     );
 }
 
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "gpui_platform_windows 无头模式无图形/文本后端与离屏渲染器，无法生成截图"
+)]
 #[test]
 fn labeled_text_elements_are_observed() {
     // 回归：带 id + Role::Label + aria_label/aria_value 并调用 test_support() 的文本容器
