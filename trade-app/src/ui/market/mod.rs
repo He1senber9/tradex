@@ -1730,6 +1730,7 @@ impl MarketPanel {
                     dif: rgb(tokens.macd_dif).into(),
                     dea: rgb(tokens.macd_dea).into(),
                     rsi: rgb(tokens.rsi).into(),
+                    axis: axis_color,
                 };
                 let histogram_color = if indicator.histogram >= 0.0 {
                     palette.bullish

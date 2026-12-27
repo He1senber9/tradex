@@ -1165,6 +1165,8 @@ pub(super) struct CandlePalette {
     pub(super) bearish: Hsla,
     pub(super) grid: Hsla,
     pub(super) crosshair: Hsla,
+    /// 价格轴刻度文字颜色。
+    pub(super) axis: Hsla,
     pub(super) dif: Hsla,
     pub(super) dea: Hsla,
     pub(super) rsi: Hsla,
@@ -1312,6 +1314,20 @@ pub(super) fn paint_candles(
             );
         }
     }
+
+    let axis_skip: Vec<f32> =
+        axis_skip_positions(high_index.map(|_| high_tag_y), low_index.map(|_| low_tag_y));
+    paint_price_axis(
+        bounds,
+        plot_width,
+        min_price,
+        max_price,
+        &y_of,
+        &axis_skip,
+        palette.axis,
+        window,
+        cx,
+    );
 
     if let Some(index) = hover_index
         && let Some(center) = mapping.x_of(index)
@@ -1494,6 +1510,20 @@ pub(super) fn paint_intraday(
             cx,
         );
     }
+
+    let axis_skip: Vec<f32> =
+        axis_skip_positions(high_index.map(|_| high_tag_y), low_index.map(|_| low_tag_y));
+    paint_price_axis(
+        bounds,
+        plot_width,
+        min_price,
+        max_price,
+        &y_of,
+        &axis_skip,
+        palette.axis,
+        window,
+        cx,
+    );
 
     if let Some(index) = hover_index
         && let Some(x) = mapping.x_of(index)
@@ -1761,6 +1791,88 @@ pub(super) fn extreme_label_text_x(tag_x: f32, tag_width: f32, text_width: f32) 
         return None;
     }
     Some(tag_x + ((tag_width - text_width) / 2.0).max(0.0))
+}
+
+/// 极值标签（高/低）占据的纵向位置，价格轴刻度需避开这些位置。
+fn axis_skip_positions(high_tag_y: Option<f32>, low_tag_y: Option<f32>) -> Vec<f32> {
+    let mut skip = Vec::new();
+    if let Some(y) = high_tag_y {
+        skip.push(y);
+    }
+    if let Some(y) = low_tag_y {
+        skip.push(y);
+    }
+    skip
+}
+
+/// 在图表右侧留白区绘制价格刻度标签（最高价到最低价 4 等分），
+/// 与极值标签或彼此过近时自动跳过，避免遮挡。
+#[allow(clippy::too_many_arguments)]
+fn paint_price_axis(
+    bounds: &Bounds<Pixels>,
+    plot_width: f32,
+    min_price: f32,
+    max_price: f32,
+    y_of: &impl Fn(f32) -> f32,
+    skip_y: &[f32],
+    color: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let left = bounds.origin.x.as_f32();
+    let width = bounds.size.width.as_f32();
+    let top = bounds.origin.y.as_f32();
+    let height = bounds.size.height.as_f32();
+    let right = left + width;
+    let gutter = width - plot_width;
+    if gutter < 28.0
+        || height <= 0.0
+        || !min_price.is_finite()
+        || !max_price.is_finite()
+        || max_price <= min_price
+    {
+        return;
+    }
+    let font_size = px(10.0);
+    let line_height = px(12.0);
+    let mut placed: Vec<f32> = Vec::new();
+    for step in 0..=4 {
+        let ratio = step as f32 / 4.0;
+        let price = max_price - (max_price - min_price) * ratio;
+        let y = y_of(price);
+        if !y.is_finite() || y < top + 6.0 || y > top + height - 6.0 {
+            continue;
+        }
+        if skip_y.iter().any(|skip| (skip - y).abs() < 12.0) {
+            continue;
+        }
+        if placed.iter().any(|existing| (existing - y).abs() < 14.0) {
+            continue;
+        }
+        placed.push(y);
+        let label: SharedString = format!("{price:.2}").into();
+        let run = TextRun {
+            len: label.len(),
+            font: Font::default(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window
+            .text_system()
+            .shape_line(label, font_size, &[run], None);
+        let text_width = line.width().as_f32();
+        let x = (right - text_width - 4.0).max(left + plot_width + 2.0);
+        let _ = line.paint(
+            point(px(x), px(y - 6.0)),
+            line_height,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    }
 }
 
 /// 绘制成熟交易所风格的极值标记：
