@@ -51,6 +51,18 @@ const REQUIRED_ELEMENTS: &[(&str, &str)] = &[
     ("*", "window-minimize"),
     ("*", "window-maximize"),
     ("*", "window-close"),
+    // 数据展示区进入可访问元素树（机检覆盖）：缺失说明可访问性装饰被移除。
+    ("*", "network-status-button"),
+    ("market", "order-book-card"),
+    ("market", "trade-panel"),
+    ("market", "market-bottom-panel"),
+    ("market", "kline-field-"),
+    ("market-error", "order-book-card"),
+    ("market-error", "trade-panel"),
+    ("account", "account-info-"),
+    ("account", "account-profit-card"),
+    ("account-dialog", "exchange-dialog-overlay"),
+    ("strategy", "strategy-empty-state"),
 ];
 
 /// 串行化并发测试，避免两次捕获同时写同一产物目录。
@@ -486,4 +498,43 @@ fn ui_aesthetic_gate() {
             .map_or(0, Vec::len),
         out_dir().display()
     );
+}
+
+#[test]
+fn labeled_text_elements_are_observed() {
+    // 回归：带 id + Role::Label + aria_label/aria_value 并调用 test_support() 的文本容器
+    // 必须进入无头观察元素树，供 manifest 与机检（越界/重叠/网格）使用。
+    use gpui_kit::base::TestSupportExt as _;
+    use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _, Styled as _};
+    struct Probe;
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+            gpui_kit::div()
+                .id("probe-text")
+                .role(gpui_kit::Role::Label)
+                .aria_label("最新价")
+                .aria_value("44310.99")
+                .w(px(120.))
+                .h(px(20.))
+                .test_support()
+        }
+    }
+    let mut cx = context();
+    let window = cx
+        .open_window(size(px(300.), px(200.)), |_, cx| cx.new(|_| Probe))
+        .expect("open");
+    let handle: AnyWindowHandle = window.into();
+    let elements = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.elements()
+        })
+        .expect("elements");
+    let observed = elements
+        .iter()
+        .find(|element| element.label() == Some("最新价"))
+        .expect("labeled text element should be observed");
+    assert_eq!(observed.value(), Some("44310.99"));
+    assert_eq!(observed.bounds().size.width, px(120.));
+    assert_eq!(observed.bounds().size.height, px(20.));
 }

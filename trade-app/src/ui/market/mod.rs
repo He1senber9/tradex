@@ -16,6 +16,7 @@ use std::cell::RefCell;
 use std::{cell::Cell, rc::Rc, str::FromStr, sync::Arc, time::Duration};
 
 use gpui_kit::base::StyledExt as _;
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -2179,7 +2180,7 @@ impl MarketPanel {
                 Some(_) => ("暂无盘口数据".to_owned(), cx.theme().muted_foreground),
                 None => ("正在获取盘口...".to_owned(), cx.theme().muted_foreground),
             };
-            card = card.child(placeholder_text(message, color));
+            card = card.child(placeholder_text(message.clone(), color));
             #[cfg(test)]
             let card = {
                 let probe = self.chart_layout_probe.clone();
@@ -2187,7 +2188,12 @@ impl MarketPanel {
                     probe.borrow_mut().order_book_bounds = Some(bounds);
                 })
             };
-            return card;
+            return card
+                .id("order-book-card")
+                .role(gpui_kit::Role::Group)
+                .aria_label("订单簿")
+                .aria_value(message)
+                .test_support();
         };
 
         let ask_color = cx.theme().chart_bearish;
@@ -2378,7 +2384,17 @@ impl MarketPanel {
                 probe.borrow_mut().order_book_bounds = Some(bounds);
             })
         };
-        card
+        let book_summary = if self.order_book.is_some() {
+            format!("买 {} / 卖 {} 档", rendered_levels.0, rendered_levels.1)
+        } else {
+            "暂无盘口数据".to_owned()
+        };
+        // 订单簿卡片进入可访问元素树，参与越界/重叠机检。
+        card.id("order-book-card")
+            .role(gpui_kit::Role::Group)
+            .aria_label("订单簿")
+            .aria_value(book_summary)
+            .test_support()
     }
 
     /// 将价格输入重置为当前方向的默认价（买一/卖一/最新价/空），并清除手动编辑标记。
@@ -2943,7 +2959,17 @@ impl MarketPanel {
                 probe.borrow_mut().trade_panel_bounds = Some(bounds);
             })
         };
-        card
+        let panel_summary = if trading_enabled {
+            "可下单".to_owned()
+        } else {
+            trading_hint.to_owned()
+        };
+        // 下单面板进入可访问元素树，参与越界/重叠/网格机检。
+        card.id("trade-panel")
+            .role(gpui_kit::Role::Group)
+            .aria_label("下单面板")
+            .aria_value(panel_summary)
+            .test_support()
     }
 
     /// 底部多标签信息区：仓位 / 当前委托 / 行情报价（仅现货）。
@@ -2994,6 +3020,7 @@ impl MarketPanel {
             .on_click(cx.listener(|panel, _: &ClickEvent, _: &mut Window, cx| {
                 panel.refresh_bottom_tab(cx);
             }));
+        let status_label = status_text.clone();
         let tab_bar = h_flex()
             .w_full()
             .flex_none()
@@ -3217,7 +3244,13 @@ impl MarketPanel {
                 probe.borrow_mut().bottom_panel_bounds = Some(bounds);
             })
         };
+        // 底部信息区进入可访问元素树，参与越界/重叠/网格机检。
         panel
+            .id("market-bottom-panel")
+            .role(gpui_kit::Role::Group)
+            .aria_label("底部信息区")
+            .aria_value(status_label)
+            .test_support()
     }
 
     fn load_page(&mut self, page: u32, cx: &mut Context<Self>) {
@@ -3900,6 +3933,14 @@ fn kline_stat_field(field: &HeaderField, cx: &App) -> impl IntoElement {
                 .child(field.label),
         )
         .child(value)
+        // 图表头部数据字段进入可访问元素树，参与机检。
+        .id(gpui_kit::ElementId::Name(
+            format!("kline-field-{}", field.label).into(),
+        ))
+        .role(gpui_kit::Role::Label)
+        .aria_label(field.label)
+        .aria_value(field.value.clone())
+        .test_support()
 }
 
 fn compact_number(value: Decimal) -> String {

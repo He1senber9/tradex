@@ -268,8 +268,20 @@ pub(crate) fn check_grid(elements: &[ElementBox], content_origin_y: f32) -> Vec<
 pub(crate) fn check_overlap(elements: &[ElementBox]) -> Vec<Violation> {
     let mut violations = Vec::new();
     let visible: Vec<&ElementBox> = elements.iter().filter(|element| element.visible).collect();
+    // 模态弹窗打开时，遮罩后的背景元素与弹窗内元素分属不同层，跨层重叠属预期行为。
+    let modal = visible
+        .iter()
+        .copied()
+        .find(|element| element.role.as_deref() == Some("dialog"));
+    // 以可访问元素路径区分层级：路径以弹窗元素路径为前缀的元素属于弹窗内部。
+    let in_modal = |element: &ElementBox| -> bool {
+        modal.is_some_and(|modal| element.path.starts_with(&modal.path))
+    };
     for (index, first) in visible.iter().enumerate() {
         for second in visible.iter().skip(index + 1) {
+            if in_modal(first) != in_modal(second) {
+                continue;
+            }
             if first.path.starts_with(&second.path) || second.path.starts_with(&first.path) {
                 continue;
             }

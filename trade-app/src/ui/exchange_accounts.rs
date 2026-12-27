@@ -3,6 +3,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use chrono::{DateTime, Utc};
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -735,12 +736,23 @@ impl TradeApp {
                                 h_flex()
                                     .gap_2()
                                     .items_end()
-                                    .child(div().text_xl().child(total_assets_text))
+                                    .child(div().text_xl().child(total_assets_text.clone()))
                                     .child(div().text_sm().text_color(muted).child("USD")),
                             ),
                     )
-                    .child(div().text_sm().text_color(today_color).child(today_text)),
-            );
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(today_color)
+                            .child(today_text.clone()),
+                    ),
+            )
+            // 资产概览卡进入可访问元素树，参与越界/重叠/网格机检。
+            .id("account-profit-card")
+            .role(gpui_kit::Role::Group)
+            .aria_label("总资产估值")
+            .aria_value(format!("{total_assets_text} USD {today_text}"))
+            .test_support();
         if empty_hint {
             return card
                 .child(
@@ -1069,6 +1081,9 @@ impl TradeApp {
                 ),
         );
         div()
+            .id("exchange-dialog-overlay")
+            .role(gpui_kit::Role::Dialog)
+            .aria_label("添加交易所子账户")
             .absolute()
             .inset_0()
             .occlude()
@@ -1077,6 +1092,7 @@ impl TradeApp {
             .justify_center()
             .bg(rgba(0x00000066))
             .child(card)
+            .test_support()
             .into_any_element()
     }
 

@@ -2,6 +2,7 @@
 //!
 //! 视图只读取 [`crate::session::AccountSession`] 状态并触发登录/退出动作，不直接访问网络。
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -22,6 +23,9 @@ impl TradeApp {
         };
 
         div()
+            .id("login-dialog-overlay")
+            .role(gpui_kit::Role::Dialog)
+            .aria_label("登录账户")
             .absolute()
             .inset_0()
             .occlude()
@@ -127,6 +131,7 @@ impl TradeApp {
                             ),
                     ),
             )
+            .test_support()
     }
 
     /// 账户展示名称与说明，用于左上角头像与账户管理页。
@@ -336,7 +341,7 @@ impl TradeApp {
     }
 }
 
-/// 账户管理页中的一行信息。
+/// 账户管理页中的一行信息（可被无头快照与机检观察）。
 fn info_row(label: &'static str, value: String, cx: &App) -> impl IntoElement {
     h_flex()
         .gap_3()
@@ -348,5 +353,12 @@ fn info_row(label: &'static str, value: String, cx: &App) -> impl IntoElement {
                 .text_color(cx.theme().muted_foreground)
                 .child(label),
         )
-        .child(div().text_sm().child(value))
+        .child(div().text_sm().child(value.clone()))
+        .id(gpui_kit::ElementId::Name(
+            format!("account-info-{label}").into(),
+        ))
+        .role(gpui_kit::Role::Label)
+        .aria_label(label)
+        .aria_value(value)
+        .test_support()
 }

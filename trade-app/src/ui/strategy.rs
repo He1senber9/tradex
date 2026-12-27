@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::str::FromStr;
 
 use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -1495,6 +1496,11 @@ impl StrategyPanel {
                     .child("登录并连接服务后即可创建策略、运行回测与查看历史。"),
             )
             .child(open_account)
+            .id("strategy-empty-state")
+            .role(gpui_kit::Role::Group)
+            .aria_label("空态：尚未连接服务")
+            .aria_value("请先登录并连接服务")
+            .test_support()
             .into_any_element()
     }
 }
