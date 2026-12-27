@@ -10,6 +10,16 @@
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
+/// 界面字号阶梯（逻辑像素）：最小可读字号 12px（与 `.text_xs()` 的 0.75rem 一致）。
+///
+/// 文字元素通过 Tailwind 风格类名取字号（`text_xs` 12px → `text_sm` 14px →
+/// `text_base` 16px → `text_lg` 18px → `text_xl`/`text_2xl` 用于指标数字），
+/// 画布绘制文本统一使用 `FONT_MIN`；源码不得出现小于 12px 的字号声明
+/// （单测 `no_font_size_below_minimum_in_app_sources` 守护）。
+pub(crate) const FONT_MIN: f32 = 12.0;
+/// 正文字号（与 `.text_sm()` 的 0.875rem 一致）。
+pub(crate) const FONT_SM: f32 = 14.0;
+
 /// 深色终端背景色（Hyperliquid 风格的墨绿黑）。
 pub(crate) const HYPERLIQUID_BG: u32 = 0x0A1416;
 /// 面板/卡片背景色。

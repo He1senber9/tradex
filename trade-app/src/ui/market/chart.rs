@@ -52,7 +52,7 @@ pub(super) const COMPACT_SECTION_MIN_HEIGHT: f32 = 36.0;
 pub(super) const RSI_OVERBOUGHT: f32 = 70.0;
 pub(super) const RSI_OVERSOLD: f32 = 30.0;
 /// 右侧价格轴极值标签高度。
-const EXTREME_TAG_HEIGHT: f32 = 14.0;
+const EXTREME_TAG_HEIGHT: f32 = 16.0;
 /// 时间轴标签之间的最小间距。
 const AXIS_LABEL_GAP: f32 = 6.0;
 
@@ -798,9 +798,9 @@ pub(super) fn paint_time_axis(
         return;
     };
     let right = left + geometry.plot_width;
-    let font_size = px(10.0);
-    let line_height = px(12.0);
-    let text_y = top + ((height - 12.0) / 2.0).max(0.0);
+    let font_size = px(crate::ui::theme::FONT_MIN);
+    let line_height = px(crate::ui::theme::FONT_SM);
+    let text_y = top + ((height - crate::ui::theme::FONT_SM) / 2.0).max(0.0);
     let mut shaped = Vec::with_capacity(geometry.ticks.len());
     for tick in &geometry.ticks {
         let label: SharedString = tick.label.clone().into();
@@ -1833,8 +1833,8 @@ fn paint_price_axis(
     {
         return;
     }
-    let font_size = px(10.0);
-    let line_height = px(12.0);
+    let font_size = px(crate::ui::theme::FONT_MIN);
+    let line_height = px(crate::ui::theme::FONT_SM);
     let mut placed: Vec<f32> = Vec::new();
     for step in 0..=4 {
         let ratio = step as f32 / 4.0;
@@ -1843,10 +1843,10 @@ fn paint_price_axis(
         if !y.is_finite() || y < top + 6.0 || y > top + height - 6.0 {
             continue;
         }
-        if skip_y.iter().any(|skip| (skip - y).abs() < 12.0) {
+        if skip_y.iter().any(|skip| (skip - y).abs() < 14.0) {
             continue;
         }
-        if placed.iter().any(|existing| (existing - y).abs() < 14.0) {
+        if placed.iter().any(|existing| (existing - y).abs() < 16.0) {
             continue;
         }
         placed.push(y);
@@ -1865,7 +1865,7 @@ fn paint_price_axis(
         let text_width = line.width().as_f32();
         let x = (right - text_width - 4.0).max(left + plot_width + 2.0);
         let _ = line.paint(
-            point(px(x), px(y - 6.0)),
+            point(px(x), px(y - 7.0)),
             line_height,
             TextAlign::Left,
             None,
@@ -1933,7 +1933,7 @@ fn paint_extreme_marker(
         },
         color,
     ));
-    let font_size = px(9.);
+    let font_size = px(crate::ui::theme::FONT_MIN);
     let text_color: Hsla = rgb(crate::ui::theme::current_palette().chart_tag_foreground).into();
     let measure_width = |value: &str| {
         let label: SharedString = value.to_owned().into();
@@ -1972,7 +1972,7 @@ fn paint_extreme_marker(
         return;
     };
     let _ = line.paint(
-        point(px(text_x), px(tag_y + 1.5)),
+        point(px(text_x), px(tag_y + 1.0)),
         px(11.0),
         TextAlign::Left,
         None,

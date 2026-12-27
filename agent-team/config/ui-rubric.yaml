@@ -19,7 +19,7 @@ dimensions:
       - 主要区块左边缘、右边缘与标题基线在 960×760 / 1280×800 / 1440×900 三档窗口下保持一致对齐
       - 侧栏、标题栏、内容区的分割线贯通且无错位
       - 表格列宽与数字列右对齐一致
-    threshold: 元素边缘落在 4px 网格（容差 2px）；不得有元素越出窗口边界
+    threshold: 元素位置（x 与相对内容区原点的 y）落在 4px 网格（容差 1.5px）；标题栏 34px chrome 豁免；内容自适应控件宽高不约束；不得有元素越出窗口边界
     severity: P1
 
   - id: whitespace-rhythm
@@ -48,10 +48,11 @@ dimensions:
     automated:
       - metrics.violations[kind=clipped]
     manual_checks:
-      - 字号梯度统一（正文 12-14px，标签 11-12px，标题 14-16px），同层级文本字号一致
+      - 字号梯度统一：最小 12px（`.text_xs()` = 0.75rem）、正文 14px、标题 18px、指标数字 24px，同层级文本字号一致
+      - 图表轴线/价格刻度/极值标签等绘制文本同样不低于 12px（`theme::FONT_MIN`）
       - 数字使用等宽对齐，中文与数字混排无挤压或断行异常
       - 无截断省略导致的语义丢失；单行文本不溢出容器
-    threshold: 同层级文本字号一致，无零尺寸裁剪元素
+    threshold: 同层级文本字号一致，无零尺寸裁剪元素；源码不得出现小于 12px 的字号声明（单测 `no_font_size_below_minimum_in_app_sources` 守护）
     severity: P2
 
   - id: color-contrast

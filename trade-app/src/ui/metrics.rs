@@ -18,8 +18,14 @@ pub(crate) const GRID_TOLERANCE: f32 = 1.5;
 pub(crate) const EDGE_TOLERANCE: f32 = 2.0;
 /// 正文文本对比度阈值（WCAG AA）。
 pub(crate) const CONTRAST_THRESHOLD: f32 = 4.5;
+/// 界面最小可读字号（逻辑像素），与 `theme::FONT_MIN` 一致。
+pub(crate) const MIN_FONT_SIZE: f32 = 12.0;
 /// 重叠判定容差（逻辑像素）：小于该值的交叉视为贴边而非重叠。
 pub(crate) const OVERLAP_TOLERANCE: f32 = 4.0;
+/// 标题栏 chrome 高度（gpui-component `TitleBar` 常量 34px）。
+///
+/// 网格检查以内容区原点为基准，标题栏本身作为组件库 chrome 豁免。
+pub(crate) const TITLE_BAR_CHROME_HEIGHT: f32 = 34.0;
 
 /// 被观察元素在窗口坐标系中的几何信息。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -216,16 +222,21 @@ pub(crate) fn check_hit_targets(elements: &[ElementBox]) -> Vec<Violation> {
     violations
 }
 
-/// 检查元素边缘是否落在 4px 网格（容差 [`GRID_TOLERANCE`]）。
-pub(crate) fn check_grid(elements: &[ElementBox]) -> Vec<Violation> {
+/// 检查元素位置是否落在 4px 网格（容差 [`GRID_TOLERANCE`]）。
+///
+/// 规则：
+/// - 标题栏（组件库 34px chrome）豁免；
+/// - 纵坐标以内容区原点（[`TITLE_BAR_CHROME_HEIGHT`]）为基准，避免标题栏高度级联放大误差；
+/// - 只约束位置（x、y），内容自适应控件的宽高由文本度量决定，不做网格要求。
+pub(crate) fn check_grid(elements: &[ElementBox], content_origin_y: f32) -> Vec<Violation> {
     let mut violations = Vec::new();
     for element in elements.iter().filter(|element| element.visible) {
-        for (name, value) in [
-            ("x", element.x),
-            ("y", element.y),
-            ("width", element.width),
-            ("height", element.height),
-        ] {
+        let bottom = element.y + element.height;
+        if bottom <= content_origin_y + EDGE_TOLERANCE {
+            continue;
+        }
+        let relative_y = element.y - content_origin_y;
+        for (name, value) in [("x", element.x), ("y", relative_y)] {
             let nearest = (value / GRID_UNIT).round() * GRID_UNIT;
             if (value - nearest).abs() > GRID_TOLERANCE {
                 violations.push(Violation {
@@ -291,7 +302,7 @@ pub(crate) fn check_elements(elements: &[ElementBox], width: f32, height: f32) -
     let mut violations = check_overflow(elements, width, height);
     violations.extend(check_hit_targets(elements));
     violations.extend(check_overlap(elements));
-    violations.extend(check_grid(elements));
+    violations.extend(check_grid(elements, TITLE_BAR_CHROME_HEIGHT));
     violations
 }
 
@@ -427,12 +438,68 @@ mod tests {
         child.path = "root/parent/child".to_owned();
         assert!(check_overlap(&[parent.clone(), child.clone()]).is_empty());
 
-        // 34px 标题栏内 20px 按钮（y=6.5）属于居中偏移，容差内不报错。
-        let centered = element("button", 844.0, 6.5, 36.0, 20.0);
-        assert!(check_grid(&[centered]).is_empty());
-        // 明显偏离网格（x=6，距最近网格线 2px）应报 P2。
-        let off_grid = element("button", 6.0, 8.0, 36.0, 24.0);
-        assert_eq!(check_grid(&[off_grid]).len(), 1);
+        // 标题栏 chrome（34px）内元素豁免：窗口控制按钮居中偏移不报错。
+        let chrome = element("button", 844.0, 6.5, 36.0, 20.0);
+        assert!(check_grid(&[chrome], 34.0).is_empty());
+        // 内容区 y 以标题栏底部为基准：(50-34)=16 对齐网格，不报错。
+        let aligned = element("button", 216.0, 50.0, 48.0, 32.0);
+        assert!(check_grid(&[aligned], 34.0).is_empty());
+        // 明显偏离网格（x=6，距最近网格线 2px）应报 P2；宽度不参与网格检查。
+        let off_grid = element("button", 6.0, 50.0, 27.0, 24.0);
+        let violations = check_grid(&[off_grid], 34.0);
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].message.contains("x=6.0"));
+    }
+
+    #[test]
+    fn no_font_size_below_minimum_in_app_sources() {
+        // 字号下限守护：界面源码中不得出现小于 12px 的字号声明。
+        fn walk(dir: &std::path::Path, offenders: &mut Vec<String>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, offenders);
+                    continue;
+                }
+                if path.extension().and_then(|value| value.to_str()) != Some("rs") {
+                    continue;
+                }
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                for (index, line) in text.lines().enumerate() {
+                    for marker in ["font_size = px(", "text_size(px("] {
+                        let Some(start) = line.find(marker) else {
+                            continue;
+                        };
+                        let rest = &line[start + marker.len()..];
+                        let number: String = rest
+                            .chars()
+                            .take_while(|ch| ch.is_ascii_digit() || *ch == '.')
+                            .collect();
+                        if let Ok(value) = number.parse::<f32>()
+                            && value + f32::EPSILON < MIN_FONT_SIZE
+                        {
+                            offenders.push(format!(
+                                "{}:{} {marker}{number})",
+                                path.display(),
+                                index + 1
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut offenders = Vec::new();
+        walk(&root, &mut offenders);
+        assert!(
+            offenders.is_empty(),
+            "发现小于 {MIN_FONT_SIZE}px 的字号声明：{offenders:#?}"
+        );
     }
 
     #[test]
