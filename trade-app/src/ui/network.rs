@@ -101,36 +101,34 @@ impl TradeApp {
         .detach();
     }
 
-    /// 右下角网络图标按钮。
+    /// 标题栏网络状态按钮：打开交易所网络延迟面板。
+    ///
+    /// 使用 `Button` 组件以获得可访问角色/标签与一致的命中区，避免遮挡页面内容。
     pub(crate) fn network_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let status_color = match &self.network.latencies {
-            Some(list) if list.items.iter().any(|item| item.reachable) => cx.theme().chart_bullish,
-            Some(_) => cx.theme().chart_bearish,
-            None => cx.theme().muted_foreground,
+        let (status_color, status_text) = match &self.network.latencies {
+            Some(list) if list.items.iter().any(|item| item.reachable) => {
+                (cx.theme().chart_bullish, "交易所网络：可连通")
+            }
+            Some(_) => (cx.theme().chart_bearish, "交易所网络：不可达"),
+            None => (cx.theme().muted_foreground, "交易所网络：尚未检测"),
         };
 
-        div()
-            .id("network-status-button")
-            .role(gpui_kit::Role::Button)
-            .aria_label("网络状态")
-            .w(px(24.))
+        Button::new("network-status-button")
+            .ghost()
+            .xsmall()
             .h(px(24.))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(cx.theme().background)
-            .border_1()
-            .border_color(cx.theme().border)
-            .on_click(cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
-                this.network.popup_open = !this.network.popup_open;
-                cx.notify();
-            }))
-            .child(
+            .w(px(28.))
+            .icon(
                 Icon::new(gpui_kit::assets::IconName::Globe)
                     .size(px(14.))
                     .text_color(status_color),
             )
+            .tooltip(status_text)
+            .accessibility_label("网络状态")
+            .on_click(cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
+                this.network.popup_open = !this.network.popup_open;
+                cx.notify();
+            }))
     }
 
     /// 网络延迟弹窗；仅在打开时返回元素。
