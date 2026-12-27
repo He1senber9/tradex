@@ -7,10 +7,11 @@
 
 ## 无头 UI 验证证据
 
-- 捕获命令：`teamctl ui capture <task-id>`（或 `--sizes` / `--pages` 自定义）
+- 捕获命令：`teamctl ui capture <task-id>`（最终评审批次必须使用完整默认矩阵；`--sizes` / `--pages` 仅限本地调试，不能推进 `product_review`）
 - 产物目录：`docs/tasks/<task-id>/ui/`
 - 机检门禁：`ui-aesthetic`（状态：通过/未通过）
 - 截图清单（文件名 + 窗口尺寸 + 主题，逐条列出实际引用的截图）：
+  - 默认矩阵：`market` / `market-loading` / `market-error` / `account` / `account-login` / `account-dialog` / `strategy` / `strategy-template` × 深色/浅色 × 960×760/1280×800/1440×900（共 48 张）
   - 例：`ui/market-dark-960x760.png`（960×760，深色，市场页）
 - 机检违规摘要（`ui/manifest.json` 的 `metrics.violations`，无则写“无”）：
 
@@ -73,4 +74,4 @@
 ## 结论说明
 
 - 存在未解决 P0/P1 时必须为“需修改”，通过 `teamctl task retry <task-id>` 退回 `implementing` 修复后重新执行 `teamctl ui capture` 与产品审核（最多 3 轮）；仅 P2/P3 时可带风险通过并逐条列明。
-- `product_review -> review` 推进前会被校验：`ui-aesthetic` 门禁通过记录、`product-review.md` 引用真实截图文件名并记录窗口尺寸；缺少证据时 `teamctl task advance` 拒绝推进。
+- `product_review -> review` 推进前会被校验：`ui-aesthetic` 门禁通过记录、manifest 完整默认页面/主题/窗口矩阵与对应截图文件、`product-review.md` 引用真实截图文件名并记录窗口尺寸；缺少任一必需 shot 或使用局部捕获时 `teamctl task advance` 拒绝推进。

@@ -18,6 +18,14 @@ pub(crate) const GRID_TOLERANCE: f32 = 1.5;
 pub(crate) const EDGE_TOLERANCE: f32 = 2.0;
 /// 正文文本对比度阈值（WCAG AA）。
 pub(crate) const CONTRAST_THRESHOLD: f32 = 4.5;
+/// 大字号文本对比度阈值（WCAG AA）。
+pub(crate) const LARGE_TEXT_CONTRAST_THRESHOLD: f32 = 3.0;
+/// WCAG AA 大字号文本下限：18pt（24 CSS px），任意字重。
+pub(crate) const LARGE_TEXT_MIN_FONT_SIZE: f32 = 24.0;
+/// WCAG AA 粗体大字号文本下限：14pt（约 18.66 CSS px）。
+pub(crate) const LARGE_BOLD_TEXT_MIN_FONT_SIZE: f32 = 18.66;
+/// WCAG AA 大字号粗体下限：700。
+pub(crate) const LARGE_TEXT_MIN_FONT_WEIGHT: f32 = 700.0;
 /// 界面最小可读字号（逻辑像素），与 `theme::FONT_MIN` 一致。
 pub(crate) const MIN_FONT_SIZE: f32 = 12.0;
 /// 重叠判定容差（逻辑像素）：小于该值的交叉视为贴边而非重叠。
@@ -26,6 +34,31 @@ pub(crate) const OVERLAP_TOLERANCE: f32 = 4.0;
 ///
 /// 网格检查以内容区原点为基准，标题栏本身作为组件库 chrome 豁免。
 pub(crate) const TITLE_BAR_CHROME_HEIGHT: f32 = 34.0;
+
+/// 元素在渲染时实际受到的祖先/滚动区域裁剪边界（逻辑像素）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ClipBounds {
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+}
+
+impl ClipBounds {
+    /// 两个裁剪区域的交集；无交集时返回零尺寸矩形。
+    pub(crate) fn intersect(self, other: Self) -> Self {
+        let left = self.x.max(other.x);
+        let top = self.y.max(other.y);
+        let right = (self.x + self.width).min(other.x + other.width);
+        let bottom = (self.y + self.height).min(other.y + other.height);
+        Self {
+            x: left,
+            y: top,
+            width: (right - left).max(0.0),
+            height: (bottom - top).max(0.0),
+        }
+    }
+}
 
 /// 被观察元素在窗口坐标系中的几何信息。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -44,6 +77,15 @@ pub(crate) struct ElementBox {
     pub(crate) width: f32,
     /// 高度（逻辑像素）。
     pub(crate) height: f32,
+    /// 元素实际计算字号（逻辑像素）；未采集时为 `None`。
+    #[serde(default)]
+    pub(crate) font_size: Option<f32>,
+    /// 元素实际计算字重（100–900）；未采集时为 `None`。
+    #[serde(default)]
+    pub(crate) font_weight: Option<f32>,
+    /// 元素自身受到的祖先 content mask；未采集时为 `None`，仅按窗口边界检查。
+    #[serde(default)]
+    pub(crate) clip_bounds: Option<ClipBounds>,
     /// 元素是否可见。
     pub(crate) visible: bool,
     /// 元素是否禁用。
@@ -146,7 +188,32 @@ pub(crate) fn parse_hex_color(value: &str) -> Option<u32> {
 
 /// 对比度是否达到正文 WCAG AA 阈值。
 pub(crate) fn contrast_passes(ratio: f32) -> bool {
-    ratio + f32::EPSILON >= CONTRAST_THRESHOLD
+    contrast_passes_with_threshold(ratio, CONTRAST_THRESHOLD)
+}
+
+/// 对比度是否达到指定 WCAG AA 阈值。
+pub(crate) fn contrast_passes_with_threshold(ratio: f32, threshold: f32) -> bool {
+    ratio + f32::EPSILON >= threshold
+}
+
+/// 根据实际字号/字重判断是否属于 WCAG AA 大字号文本。
+pub(crate) fn is_large_text(font_size: Option<f32>, font_weight: Option<f32>) -> bool {
+    let Some(font_size) = font_size else {
+        return false;
+    };
+    let regular_large = font_size + f32::EPSILON >= LARGE_TEXT_MIN_FONT_SIZE;
+    let bold_large = font_size + f32::EPSILON >= LARGE_BOLD_TEXT_MIN_FONT_SIZE
+        && font_weight.unwrap_or(400.0) + f32::EPSILON >= LARGE_TEXT_MIN_FONT_WEIGHT;
+    regular_large || bold_large
+}
+
+/// 元素应使用的 WCAG AA 对比度阈值：大字号 3:1，正文 4.5:1。
+pub(crate) fn contrast_threshold(font_size: Option<f32>, font_weight: Option<f32>) -> f32 {
+    if is_large_text(font_size, font_weight) {
+        LARGE_TEXT_CONTRAST_THRESHOLD
+    } else {
+        CONTRAST_THRESHOLD
+    }
 }
 
 /// 检查主题配色表中所有文本/背景 token 对是否满足对比度阈值。
@@ -216,14 +283,15 @@ pub(crate) fn check_contrast(elements: &[ElementBox]) -> Vec<Violation> {
             continue;
         };
         let ratio = contrast_ratio(foreground, background);
-        if !contrast_passes(ratio) {
+        let threshold = contrast_threshold(element.font_size, element.font_weight);
+        if !contrast_passes_with_threshold(ratio, threshold) {
             violations.push(Violation {
                 kind: "contrast".to_owned(),
                 severity: "P1".to_owned(),
                 element: element.describe(),
                 message: format!(
-                    "{} 实际对比度 {ratio:.2}:1 低于 WCAG AA 阈值 {CONTRAST_THRESHOLD:.1}:1（#{foreground:06X} on #{background:06X}）",
-                    element.describe()
+                    "{} 实际对比度 {ratio:.2}:1 低于 WCAG AA 阈值 {threshold:.1}:1（#{foreground:06X} on #{background:06X}）",
+                    element.describe(),
                 ),
                 value: ratio,
             });
@@ -262,6 +330,39 @@ pub(crate) fn check_overflow(elements: &[ElementBox], width: f32, height: f32) -
                 message: format!("可见元素被裁剪为零尺寸：{}", element.describe()),
                 value: element.width.min(element.height),
             });
+        }
+        if let Some(clip) = element.clip_bounds {
+            let clip_is_window = clip.x.abs() <= EDGE_TOLERANCE
+                && clip.y.abs() <= EDGE_TOLERANCE
+                && (clip.width - width).abs() <= EDGE_TOLERANCE
+                && (clip.height - height).abs() <= EDGE_TOLERANCE;
+            if !clip_is_window
+                && (element.x < clip.x - EDGE_TOLERANCE
+                    || element.y < clip.y - EDGE_TOLERANCE
+                    || right > clip.x + clip.width + EDGE_TOLERANCE
+                    || bottom > clip.y + clip.height + EDGE_TOLERANCE)
+            {
+                let clipped_x = (clip.x - element.x)
+                    .max(right - (clip.x + clip.width))
+                    .max(0.0);
+                let clipped_y = (clip.y - element.y)
+                    .max(bottom - (clip.y + clip.height))
+                    .max(0.0);
+                violations.push(Violation {
+                    kind: "clipped".to_owned(),
+                    severity: "P1".to_owned(),
+                    element: element.describe(),
+                    message: format!(
+                        "可见元素被祖先/滚动区域裁剪：{}（内容区域 ({:.1},{:.1} {:.1}x{:.1})）",
+                        element.describe(),
+                        clip.x,
+                        clip.y,
+                        clip.width,
+                        clip.height
+                    ),
+                    value: clipped_x.max(clipped_y),
+                });
+            }
         }
     }
     violations
@@ -440,6 +541,9 @@ mod tests {
             y,
             width,
             height,
+            font_size: None,
+            font_weight: None,
+            clip_bounds: None,
             visible: true,
             disabled: false,
             foreground: None,
@@ -511,6 +615,9 @@ mod tests {
                 y: 60.0,
                 width: 0.0,
                 height: 24.0,
+                font_size: None,
+                font_weight: None,
+                clip_bounds: None,
                 visible: true,
                 disabled: false,
                 foreground: None,
@@ -537,6 +644,29 @@ mod tests {
 
         let overlap = check_overlap(&elements);
         assert_eq!(overlap.len(), 1, "only overlapping pair: {overlap:#?}");
+    }
+
+    #[test]
+    fn detects_child_clipped_by_parent_content_mask_inside_window() {
+        let parent = element("group", 120.0, 120.0, 200.0, 60.0);
+        let mut child = element("link", 260.0, 130.0, 120.0, 32.0);
+        child.path = "root/parent/child".to_owned();
+        child.clip_bounds = Some(ClipBounds {
+            x: 120.0,
+            y: 120.0,
+            width: 200.0,
+            height: 60.0,
+        });
+        let mut contained = element("button", 140.0, 130.0, 160.0, 32.0);
+        contained.path = "root/parent/contained".to_owned();
+        contained.clip_bounds = child.clip_bounds;
+
+        let violations = check_overflow(&[parent, child, contained], 960.0, 760.0);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert_eq!(violations[0].kind, "clipped");
+        assert_eq!(violations[0].severity, "P1");
+        assert!(violations[0].message.contains("祖先/滚动区域"));
+        assert!((violations[0].value - 60.0).abs() < 0.01);
     }
 
     #[test]
@@ -653,6 +783,52 @@ mod tests {
                 .message
                 .contains("缺少通过截图像素校验的实际渲染前景/背景色")
         );
+    }
+
+    #[test]
+    fn contrast_threshold_uses_large_text_wcag_aa_boundaries() {
+        let mut body = element("label", 10.0, 10.0, 80.0, 20.0);
+        body.font_size = Some(16.0);
+        body.font_weight = Some(400.0);
+        body.foreground = Some("#777777".to_owned());
+        body.background = Some("#FFFFFF".to_owned());
+        let body_violations = check_contrast(std::slice::from_ref(&body));
+        assert_eq!(body_violations.len(), 1, "{body_violations:#?}");
+        assert!(body_violations[0].message.contains("4.5:1"));
+
+        // WCAG AA：18pt（24px）任意字重的大字号文本阈值为 3:1。
+        let mut regular_large = body.clone();
+        regular_large.font_size = Some(24.0);
+        regular_large.foreground = Some("#949494".to_owned());
+        assert!(check_contrast(std::slice::from_ref(&regular_large)).is_empty());
+
+        // 14pt（约 18.66px）粗体同样属于大字号。
+        let mut bold_large = regular_large.clone();
+        bold_large.font_size = Some(18.66);
+        bold_large.font_weight = Some(700.0);
+        assert!(check_contrast(std::slice::from_ref(&bold_large)).is_empty());
+
+        // 略低于大字号边界时仍按正文 4.5:1 判定。
+        let mut regular_too_small = regular_large.clone();
+        regular_too_small.font_size = Some(23.99);
+        regular_too_small.font_weight = Some(600.0);
+        assert_eq!(check_contrast(&[regular_too_small.clone()]).len(), 1);
+        assert!(
+            check_contrast(&[regular_too_small])[0]
+                .message
+                .contains("4.5:1")
+        );
+
+        let mut bold_too_small = bold_large.clone();
+        bold_too_small.font_size = Some(18.65);
+        assert_eq!(check_contrast(&[bold_too_small]).len(), 1);
+
+        // 即使大字号也必须达到 3:1；2.995:1 仍应阻断。
+        let mut large_failure = regular_large;
+        large_failure.foreground = Some("#959595".to_owned());
+        let violations = check_contrast(&[large_failure]);
+        assert_eq!(violations.len(), 1, "{violations:#?}");
+        assert!(violations[0].message.contains("3.0:1"));
     }
 
     #[test]

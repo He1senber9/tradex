@@ -589,7 +589,7 @@ fn cmd_ui_capture(parsed: &Parsed) -> Result<()> {
     parsed.reject_unknown(&["sizes", "pages", "out"], &[])?;
     if parsed.positionals.len() != 3 {
         bail!(
-            "用法: teamctl ui capture <task-id> [--sizes 960x760,1280x800,1440x900] [--pages market,account,strategy] [--out docs/tasks/<task-id>/ui]"
+            "用法: teamctl ui capture <task-id> [--sizes 960x760,1280x800,1440x900] [--pages market,market-loading,market-error,account,account-login,account-dialog,strategy,strategy-template] [--out docs/tasks/<task-id>/ui]"
         );
     }
     let id = require_id(parsed, 2)?;
@@ -602,6 +602,7 @@ fn cmd_ui_capture(parsed: &Parsed) -> Result<()> {
         pages: parsed.option("pages"),
         out: parsed.option("out").map(PathBuf::from),
     };
+    let partial = options.sizes.is_some() || options.pages.is_some();
     let summary = ui::capture(&store, &mut state, &config, &options)?;
     println!(
         "UI 证据已生成: {}（{} 张截图，ui-aesthetic 通过）",
@@ -613,6 +614,11 @@ fn cmd_ui_capture(parsed: &Parsed) -> Result<()> {
         summary.out_dir.join("manifest.json").display()
     );
     println!("  日志: {}", summary.out_dir.join("run.log").display());
+    if partial {
+        println!(
+            "  注意: 当前为 --sizes/--pages 局部捕获，仅用于本地调试；product_review -> review 推进需要不带筛选参数的完整默认矩阵。"
+        );
+    }
     Ok(())
 }
 

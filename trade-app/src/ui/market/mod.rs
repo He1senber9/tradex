@@ -16,7 +16,6 @@ use std::cell::RefCell;
 use std::{cell::Cell, rc::Rc, str::FromStr, sync::Arc, time::Duration};
 
 use gpui_kit::base::StyledExt as _;
-use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -46,6 +45,7 @@ use trade_domain::models::{
 
 use crate::gateway::{GatewayError, MarketGateway, OrderGateway, PositionGateway};
 use crate::ui::PanelStatus;
+use crate::ui::observation::UiObservationExt as _;
 use crate::ui::table::{PaginationState, paginated_table, pagination_controls};
 use chart::{
     CHART_CARD_BORDER, CHART_CARD_GAP, CHART_CARD_PADDING, CandlePalette, CandlePlot,
@@ -2193,7 +2193,7 @@ impl MarketPanel {
                 .role(gpui_kit::Role::Group)
                 .aria_label("订单簿")
                 .aria_value(message)
-                .test_support();
+                .observed_ui();
         };
 
         let ask_color = cx.theme().chart_bearish;
@@ -2394,7 +2394,7 @@ impl MarketPanel {
             .role(gpui_kit::Role::Group)
             .aria_label("订单簿")
             .aria_value(book_summary)
-            .test_support()
+            .observed_ui()
     }
 
     /// 将价格输入重置为当前方向的默认价（买一/卖一/最新价/空），并清除手动编辑标记。
@@ -2969,7 +2969,7 @@ impl MarketPanel {
             .role(gpui_kit::Role::Group)
             .aria_label("下单面板")
             .aria_value(panel_summary)
-            .test_support()
+            .observed_ui()
     }
 
     /// 底部多标签信息区：仓位 / 当前委托 / 行情报价（仅现货）。
@@ -3250,7 +3250,7 @@ impl MarketPanel {
             .role(gpui_kit::Role::Group)
             .aria_label("底部信息区")
             .aria_value(status_label)
-            .test_support()
+            .observed_ui()
     }
 
     fn load_page(&mut self, page: u32, cx: &mut Context<Self>) {
@@ -3940,7 +3940,7 @@ fn kline_stat_field(field: &HeaderField, cx: &App) -> impl IntoElement {
         .role(gpui_kit::Role::Label)
         .aria_label(field.label)
         .aria_value(field.value.clone())
-        .test_support()
+        .observed_ui()
 }
 
 fn compact_number(value: Decimal) -> String {
@@ -4180,6 +4180,16 @@ impl MarketPanel {
         for kline in &mut self.klines {
             kline.error = Some("K 线拉取失败：连接超时".to_owned());
         }
+    }
+
+    /// 注入“数据加载中”界面夹具（加载态）：保留行情工作区布局，但行情、
+    /// 盘口、图表与底部列表均处于 Loading，买卖按钮禁用并展示加载提示。
+    pub(crate) fn apply_ui_loading_fixture(&mut self) {
+        self.reset_ui_fixture();
+        self.install_ui_exchange_gateway();
+        self.status = PanelStatus::Loading;
+        self.positions_status = PanelStatus::Loading;
+        self.orders_status = PanelStatus::Loading;
     }
 }
 

@@ -9,6 +9,7 @@ pub mod market;
 #[cfg(test)]
 pub(crate) mod metrics;
 pub mod network;
+pub(crate) mod observation;
 pub mod position;
 pub mod strategy;
 pub mod strategy_template;

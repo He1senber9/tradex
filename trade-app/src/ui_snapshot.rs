@@ -16,6 +16,7 @@
 #![cfg(test)]
 
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -29,20 +30,24 @@ use gpui_kit::{
 };
 use serde_json::{Value, json};
 
-use crate::app::{AccountTab, Page, TradeApp};
-use crate::ui::metrics::{self, ElementBox, Violation};
+use crate::app::{AccountTab, Page, StrategyTab, TradeApp};
+use crate::ui::metrics::{self, ClipBounds, ElementBox, Violation};
+use crate::ui::observation::{self, ElementObservation};
 use crate::ui::theme;
 
 /// 默认窗口尺寸矩阵：最小窗口、常规窗口、宽屏窗口。
 const DEFAULT_SIZES: &[(f32, f32)] = &[(960.0, 760.0), (1280.0, 800.0), (1440.0, 900.0)];
 
-/// 默认场景矩阵。
+/// 默认场景矩阵（需与 `agent-team/src/ui.rs` 的 `REQUIRED_UI_PAGES` 保持一致）。
 const DEFAULT_SCENARIOS: &[&str] = &[
     "market",
+    "market-loading",
     "market-error",
     "account",
+    "account-login",
     "account-dialog",
     "strategy",
+    "strategy-template",
 ];
 
 /// 主题矩阵：深色与浅色。
@@ -60,10 +65,14 @@ const REQUIRED_ELEMENTS: &[(&str, &str)] = &[
     ("market", "trade-panel"),
     ("market", "market-bottom-panel"),
     ("market", "kline-field-"),
+    ("market-loading", "order-book-card"),
+    ("market-loading", "trade-panel"),
+    ("market-loading", "market-bottom-panel"),
     ("market-error", "order-book-card"),
     ("market-error", "trade-panel"),
     ("account", "account-info-"),
     ("account", "account-profit-card"),
+    ("account-login", "login-dialog-overlay"),
     ("account-dialog", "exchange-dialog-overlay"),
     // 弹窗内静态文本显式进入可访问元素树，确保其实际渲染色参与对比度检查。
     ("account-dialog", "exchange-dialog-title"),
@@ -73,6 +82,8 @@ const REQUIRED_ELEMENTS: &[(&str, &str)] = &[
     ("account-dialog", "exchange-dialog-api-key-label"),
     ("account-dialog", "exchange-dialog-api-secret-label"),
     ("strategy", "strategy-empty-state"),
+    ("strategy-template", "strategy-template-empty-state"),
+    ("strategy-template", "strategy-template-open-account"),
 ];
 
 /// 串行化并发测试，避免两次捕获同时写同一产物目录。
@@ -381,6 +392,9 @@ struct ElementMeta {
     path: String,
     role: Option<String>,
     rect: RectF,
+    font_size: Option<f32>,
+    font_weight: Option<f32>,
+    clip_bounds: Option<ClipBounds>,
     visible: bool,
     disabled: bool,
 }
@@ -553,6 +567,24 @@ fn collect_element_colors(
     element_path: &str,
     sprites: &[OwnedSprite],
 ) -> ElementColors {
+    collect_element_colors_with_threshold(
+        scene,
+        element,
+        pixels,
+        element_path,
+        sprites,
+        metrics::CONTRAST_THRESHOLD,
+    )
+}
+
+fn collect_element_colors_with_threshold(
+    scene: &Scene,
+    element: RectF,
+    pixels: &PixelBuffer<'_>,
+    element_path: &str,
+    sprites: &[OwnedSprite],
+    contrast_threshold: f32,
+) -> ElementColors {
     let scan = scan_element_sprites(scene, &element, element_path, sprites, pixels);
 
     if let Some((ratio, foreground, background)) = scan.lowest {
@@ -560,7 +592,10 @@ fn collect_element_colors(
             foreground: Some(format!("#{foreground:06X}")),
             background: Some(format!("#{background:06X}")),
             contrast: Some((ratio * 100.0).round() / 100.0),
-            contrast_pass: Some(metrics::contrast_passes(ratio)),
+            contrast_pass: Some(metrics::contrast_passes_with_threshold(
+                ratio,
+                contrast_threshold,
+            )),
             has_text: true,
         };
     }
@@ -586,8 +621,35 @@ fn element_path(snapshot: &gpui_kit::test::ElementSnapshot) -> String {
         .join("/")
 }
 
+fn effective_element_observation(
+    path: &str,
+    observations: &HashMap<String, ElementObservation>,
+) -> ElementObservation {
+    if let Some(observation) = observations.get(path) {
+        return *observation;
+    }
+    let mut clip_bounds: Option<ClipBounds> = None;
+    for (ancestor, observation) in observations {
+        if ancestor == path || !path_is_within(path, ancestor) {
+            continue;
+        }
+        let Some(descendant_clip) = observation.descendant_clip_bounds else {
+            continue;
+        };
+        clip_bounds = Some(match clip_bounds {
+            Some(current) => current.intersect(descendant_clip),
+            None => descendant_clip,
+        });
+    }
+    ElementObservation {
+        clip_bounds,
+        ..Default::default()
+    }
+}
+
 fn to_element_box(
     snapshot: &gpui_kit::test::ElementSnapshot,
+    meta: &ElementMeta,
     scene: &Scene,
     scale: f32,
     pixels: &PixelBuffer<'_>,
@@ -599,7 +661,8 @@ fn to_element_box(
     let y = f32::from(bounds.origin.y);
     let width = f32::from(bounds.size.width);
     let height = f32::from(bounds.size.height);
-    let colors = collect_element_colors(
+    let contrast_threshold = metrics::contrast_threshold(meta.font_size, meta.font_weight);
+    let colors = collect_element_colors_with_threshold(
         scene,
         RectF {
             x: x * scale,
@@ -610,6 +673,7 @@ fn to_element_box(
         pixels,
         &path,
         sprites,
+        contrast_threshold,
     );
     ElementBox {
         path,
@@ -619,6 +683,9 @@ fn to_element_box(
         y,
         width,
         height,
+        font_size: meta.font_size,
+        font_weight: meta.font_weight,
+        clip_bounds: meta.clip_bounds,
         visible: snapshot.visible(),
         disabled: snapshot.disabled().unwrap_or(false),
         foreground: colors.foreground,
@@ -653,18 +720,28 @@ fn apply_scenario(app: &Entity<TradeApp>, cx: &mut gpui_kit::App, scenario: &str
     app.update(cx, |app, cx| {
         app.theme = mode;
         app.page = match scenario {
-            "account" | "account-dialog" => Page::Account,
-            "strategy" => Page::Strategy,
+            "account" | "account-login" | "account-dialog" => Page::Account,
+            "strategy" | "strategy-template" => Page::Strategy,
             _ => Page::Market,
         };
         app.account_tab = AccountTab::Management;
+        app.strategy_tab = if scenario == "strategy-template" {
+            StrategyTab::Templates
+        } else {
+            StrategyTab::Config
+        };
         app.exchange_dialog = if scenario == "account-dialog" {
             Some(crate::account_store::ExchangeProvider::Binance)
         } else {
             None
         };
+        app.session.close_login_dialog();
+        if scenario == "account-login" {
+            app.session.open_login_dialog();
+        }
         app.market.update(cx, |panel, _| match scenario {
             "market" => panel.apply_ui_fixture(),
+            "market-loading" => panel.apply_ui_loading_fixture(),
             "market-error" => panel.apply_ui_error_fixture(),
             _ => panel.reset_ui_fixture(),
         });
@@ -758,6 +835,7 @@ fn capture() -> Value {
                 cx.update(|cx| theme::apply_theme(*mode, cx));
                 cx.update(|cx| apply_scenario(&app, cx, scenario, *mode));
                 cx.update_window(handle, |_, window, cx| {
+                    observation::reset_element_observations();
                     window.refresh();
                     window.render_frame(cx);
                     window.render_frame(cx);
@@ -784,14 +862,18 @@ fn capture() -> Value {
                         let scale = window.scale_factor();
                         let scene = window.rendered_scene();
                         let snapshots = window.elements();
+                        let observations = observation::snapshot_element_observations();
                         let metas: Vec<ElementMeta> = snapshots
                             .iter()
                             .map(|snapshot| {
                                 let bounds = snapshot.bounds();
                                 let x = f32::from(bounds.origin.x);
                                 let y = f32::from(bounds.origin.y);
+                                let path = element_path(snapshot);
+                                let observation =
+                                    effective_element_observation(&path, &observations);
                                 ElementMeta {
-                                    path: element_path(snapshot),
+                                    path,
                                     role: snapshot.role().map(normalize_role),
                                     rect: RectF {
                                         x: x * scale,
@@ -799,6 +881,9 @@ fn capture() -> Value {
                                         width: f32::from(bounds.size.width) * scale,
                                         height: f32::from(bounds.size.height) * scale,
                                     },
+                                    font_size: observation.font_size,
+                                    font_weight: observation.font_weight,
+                                    clip_bounds: observation.clip_bounds,
                                     visible: snapshot.visible(),
                                     disabled: snapshot.disabled().unwrap_or(false),
                                 }
@@ -807,8 +892,16 @@ fn capture() -> Value {
                         let sprites = collect_owned_sprites(scene, &metas);
                         snapshots
                             .iter()
-                            .map(|snapshot| {
-                                to_element_box(snapshot, scene, scale, &pixel_buffer, &sprites)
+                            .zip(metas.iter())
+                            .map(|(snapshot, meta)| {
+                                to_element_box(
+                                    snapshot,
+                                    meta,
+                                    scene,
+                                    scale,
+                                    &pixel_buffer,
+                                    &sprites,
+                                )
                             })
                             .collect()
                     })
@@ -904,7 +997,12 @@ fn capture() -> Value {
                             "foreground": element.foreground,
                             "background": element.background,
                             "ratio": element.contrast,
-                            "threshold": metrics::CONTRAST_THRESHOLD,
+                            "threshold": metrics::contrast_threshold(
+                                element.font_size,
+                                element.font_weight,
+                            ),
+                            "fontSize": element.font_size,
+                            "fontWeight": element.font_weight,
                             "pass": element.contrast_pass,
                             "hasText": element.has_text,
                         })
@@ -1144,6 +1242,110 @@ fn ui_snapshot_renders_matrix() {
         }
     }
     assert!(found_dialog_shot, "manifest 缺少 account-dialog 场景截图");
+
+    // 加载态必须进入默认矩阵：行情未就绪时买卖按钮禁用并展示加载提示。
+    let mut found_loading_shot = false;
+    for shot in manifest
+        .get("shots")
+        .and_then(Value::as_array)
+        .expect("manifest shots")
+    {
+        if shot.get("page").and_then(Value::as_str) != Some("market-loading") {
+            continue;
+        }
+        found_loading_shot = true;
+        let elements = shot
+            .get("elements")
+            .and_then(Value::as_array)
+            .expect("shot elements");
+        for id in ["trade-side-buy", "trade-side-sell"] {
+            let button = elements
+                .iter()
+                .find(|element| {
+                    element
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(|path| path.ends_with(id))
+                })
+                .unwrap_or_else(|| panic!("加载态缺少买卖按钮 `{id}`"));
+            assert_eq!(
+                button.get("disabled").and_then(Value::as_bool),
+                Some(true),
+                "加载态下 `{id}` 应禁用：{button:#}"
+            );
+        }
+    }
+    assert!(found_loading_shot, "manifest 缺少 market-loading 场景截图");
+
+    // 应用登录弹窗必须进入默认矩阵并可被观察到。
+    let mut found_login_dialog_shot = false;
+    for shot in manifest
+        .get("shots")
+        .and_then(Value::as_array)
+        .expect("manifest shots")
+    {
+        if shot.get("page").and_then(Value::as_str) != Some("account-login") {
+            continue;
+        }
+        found_login_dialog_shot = true;
+        let elements = shot
+            .get("elements")
+            .and_then(Value::as_array)
+            .expect("shot elements");
+        let overlay = elements
+            .iter()
+            .find(|element| {
+                element
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .is_some_and(|path| path.contains("login-dialog-overlay"))
+            })
+            .expect("应用登录弹窗缺少 login-dialog-overlay 元素");
+        assert_eq!(
+            overlay.get("visible").and_then(Value::as_bool),
+            Some(true),
+            "应用登录弹窗遮罩应可见：{overlay:#}"
+        );
+    }
+    assert!(
+        found_login_dialog_shot,
+        "manifest 缺少 account-login 场景截图"
+    );
+
+    // 策略模板页空态必须进入默认矩阵（本 PR 修改了模板空态与主操作）。
+    let mut found_strategy_template_shot = false;
+    for shot in manifest
+        .get("shots")
+        .and_then(Value::as_array)
+        .expect("manifest shots")
+    {
+        if shot.get("page").and_then(Value::as_str) != Some("strategy-template") {
+            continue;
+        }
+        found_strategy_template_shot = true;
+        let elements = shot
+            .get("elements")
+            .and_then(Value::as_array)
+            .expect("shot elements");
+        for id in [
+            "strategy-template-empty-state",
+            "strategy-template-open-account",
+        ] {
+            assert!(
+                elements.iter().any(|element| {
+                    element
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(|path| path.contains(id))
+                }),
+                "策略模板场景缺少元素 `{id}`"
+            );
+        }
+    }
+    assert!(
+        found_strategy_template_shot,
+        "manifest 缺少 strategy-template 场景截图"
+    );
 }
 
 #[cfg_attr(
@@ -1178,9 +1380,9 @@ fn ui_aesthetic_gate() {
 )]
 #[test]
 fn labeled_text_elements_are_observed() {
-    // 回归：带 id + Role::Label + aria_label/aria_value 并调用 test_support() 的文本容器
+    // 回归：带 id + Role::Label + aria_label/aria_value 并调用 observed_ui() 的文本容器
     // 必须进入无头观察元素树，供 manifest 与机检（越界/重叠/网格）使用。
-    use gpui_kit::base::TestSupportExt as _;
+    use crate::ui::observation::UiObservationExt as _;
     use gpui_kit::{InteractiveElement as _, StatefulInteractiveElement as _, Styled as _};
     struct Probe;
     impl Render for Probe {
@@ -1192,7 +1394,8 @@ fn labeled_text_elements_are_observed() {
                 .aria_value("44310.99")
                 .w(px(120.))
                 .h(px(20.))
-                .test_support()
+                .text_2xl()
+                .observed_ui()
         }
     }
     let mut cx = context();
@@ -1213,6 +1416,21 @@ fn labeled_text_elements_are_observed() {
     assert_eq!(observed.value(), Some("44310.99"));
     assert_eq!(observed.bounds().size.width, px(120.));
     assert_eq!(observed.bounds().size.height, px(20.));
+    let observations = observation::snapshot_element_observations();
+    let metadata = observations
+        .get(&element_path(observed))
+        .expect("observed element metadata");
+    assert_eq!(metadata.font_size, Some(24.0));
+    assert_eq!(metadata.font_weight, Some(400.0));
+    assert_eq!(
+        metadata.clip_bounds,
+        Some(ClipBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 300.0,
+            height: 200.0,
+        })
+    );
 }
 
 fn synthetic_bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
@@ -1268,6 +1486,9 @@ fn colored_box(path: &str, role: &str, colors: ElementColors) -> crate::ui::metr
         y: 0.0,
         width: 64.0,
         height: 64.0,
+        font_size: None,
+        font_weight: None,
+        clip_bounds: None,
         visible: true,
         disabled: false,
         foreground: colors.foreground,
@@ -1320,6 +1541,63 @@ fn element_color_collection_rejects_unverified_sprites_and_textless_surfaces() {
     assert!(textless.contrast.is_none());
     assert!(textless.contrast_pass.is_none());
     assert!(metrics::check_contrast(&[colored_box("root/surface", "group", textless)]).is_empty());
+}
+
+#[test]
+fn large_text_color_collection_uses_wcag_3_to_1_threshold() {
+    let scene = synthetic_scene(0xFFFFFF);
+    let rect = RectF {
+        x: 0.0,
+        y: 0.0,
+        width: 64.0,
+        height: 64.0,
+    };
+    // #949494 on #FFFFFF 约为 3.03:1：达到大字号 3:1，但低于正文 4.5:1。
+    let label_sprite = synthetic_sprite(0x949494, 10.0, 10.0, "root/large-label");
+    let data = synthetic_pixels(Some((12, 12, 0x949494)));
+    let pixels = PixelBuffer {
+        data: &data,
+        width: 64,
+        height: 64,
+    };
+    let large = collect_element_colors_with_threshold(
+        &scene,
+        rect,
+        &pixels,
+        "root/large-label",
+        std::slice::from_ref(&label_sprite),
+        metrics::LARGE_TEXT_CONTRAST_THRESHOLD,
+    );
+    assert_eq!(large.contrast_pass, Some(true));
+
+    let body = collect_element_colors_with_threshold(
+        &scene,
+        rect,
+        &pixels,
+        "root/large-label",
+        std::slice::from_ref(&label_sprite),
+        metrics::CONTRAST_THRESHOLD,
+    );
+    assert_eq!(body.contrast_pass, Some(false));
+}
+
+#[test]
+fn unwrapped_descendant_inherits_parent_descendant_clip() {
+    let parent_clip = ClipBounds {
+        x: 20.0,
+        y: 30.0,
+        width: 200.0,
+        height: 80.0,
+    };
+    let observations = HashMap::from([(
+        "root/parent".to_owned(),
+        ElementObservation {
+            descendant_clip_bounds: Some(parent_clip),
+            ..Default::default()
+        },
+    )]);
+    let inherited = effective_element_observation("root/parent/component/child", &observations);
+    assert_eq!(inherited.clip_bounds, Some(parent_clip));
 }
 
 #[test]

@@ -133,6 +133,58 @@ fn worktree_content_fingerprint(cwd: &Path) -> String {
         .collect()
 }
 
+const UI_MATRIX_PAGES: &[&str] = &[
+    "market",
+    "market-loading",
+    "market-error",
+    "account",
+    "account-login",
+    "account-dialog",
+    "strategy",
+    "strategy-template",
+];
+const UI_MATRIX_THEMES: &[&str] = &["dark", "light"];
+const UI_MATRIX_SIZES: &[(u32, u32)] = &[(960, 760), (1280, 800), (1440, 900)];
+
+fn ui_matrix_shot_specs() -> Vec<(&'static str, &'static str, u32, u32)> {
+    let mut specs = Vec::new();
+    for page in UI_MATRIX_PAGES {
+        for theme in UI_MATRIX_THEMES {
+            for &(width, height) in UI_MATRIX_SIZES {
+                specs.push((*page, *theme, width, height));
+            }
+        }
+    }
+    specs
+}
+
+fn write_ui_manifest(
+    task_dir: &Path,
+    shots: &[serde_json::Value],
+    task_id: &str,
+    git_head: &str,
+    fingerprint: &str,
+    content_fingerprint: &str,
+) {
+    let manifest = serde_json::json!({
+        "taskId": task_id,
+        "pass": true,
+        "shots": shots,
+        "failures": [],
+        "capture": {
+            "gitHead": git_head,
+            "fingerprint": fingerprint,
+            "contentFingerprint": content_fingerprint,
+            "capturedAt": "test",
+        },
+    });
+    fs::write(
+        task_dir.join("ui/manifest.json"),
+        serde_json::to_string_pretty(&manifest).expect("serialize manifest"),
+    )
+    .expect("write ui manifest");
+}
+
 fn run_teamctl(cwd: &Path, args: &[&str]) -> Output {
     run_teamctl_env(cwd, args, &[])
 }
@@ -376,27 +428,32 @@ if (args[0] === 'issue' && args[1] === 'create') {
     assert!(stderr.contains("最大重试次数"));
 
     // 写入无头 UI 证据：截图、当前 manifest 与 ui-aesthetic 门禁记录（真实执行由 teamctl ui capture 完成）
-    fs::create_dir_all(task_dir.join("ui")).expect("create ui dir");
-    fs::write(task_dir.join("ui/market-dark-960x760.png"), b"png").expect("write ui screenshot");
+    let ui_dir = task_dir.join("ui");
+    fs::create_dir_all(&ui_dir).expect("create ui dir");
+    let all_shots: Vec<serde_json::Value> = ui_matrix_shot_specs()
+        .into_iter()
+        .map(|(page, theme, width, height)| {
+            let name = format!("{page}-{theme}-{width}x{height}.png");
+            fs::write(ui_dir.join(&name), b"png").expect("write ui screenshot");
+            serde_json::json!({
+                "page": page,
+                "theme": theme,
+                "window": { "width": width, "height": height, "scale": 1.0 },
+                "screenshot": name,
+            })
+        })
+        .collect();
     let (capture_git_head, capture_fingerprint) = workspace_fingerprint(&worktree);
     let capture_content_fingerprint = worktree_content_fingerprint(&worktree);
-    let manifest = serde_json::json!({
-        "taskId": "feature-test",
-        "pass": true,
-        "shots": [{ "page": "market", "theme": "dark", "screenshot": "market-dark-960x760.png" }],
-        "failures": [],
-        "capture": {
-            "gitHead": capture_git_head,
-            "fingerprint": capture_fingerprint,
-            "contentFingerprint": capture_content_fingerprint,
-            "capturedAt": "test",
-        },
-    });
-    fs::write(
-        task_dir.join("ui/manifest.json"),
-        serde_json::to_string_pretty(&manifest).expect("serialize manifest"),
-    )
-    .expect("write ui manifest");
+    // 先制造仅含一张 960x760 截图的局部捕获，确认它不能绕过完整矩阵校验。
+    write_ui_manifest(
+        &task_dir,
+        &all_shots[..1],
+        "feature-test",
+        &capture_git_head,
+        &capture_fingerprint,
+        &capture_content_fingerprint,
+    );
     let mut evidence_state: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(task_dir.join("state.json")).expect("read state for ui evidence"),
     )
@@ -424,25 +481,75 @@ if (args[0] === 'issue' && args[1] === 'create') {
     assert!(stderr.contains("截图文件名"), "{stderr}");
     assert!(stderr.contains("窗口尺寸"), "{stderr}");
 
-    // 补全 product-review.md，并写入与当前 worktree 一致的 ui-aesthetic 指纹后进入 review
+    // 补全 product-review.md 并刷新门禁指纹；局部捕获仍必须被拒绝。
     fs::write(
         task_dir.join("product-review.md"),
         "# product review\n\n结论：通过\n\n- 证据：`ui/market-dark-960x760.png`（960×760、1280x800、1440x900）\n",
     )
     .expect("write product review");
+    let refresh_ui_gate = |worktree: &Path, task_dir: &Path| {
+        let (git_head, fingerprint) = workspace_fingerprint(worktree);
+        let mut evidence_state: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(task_dir.join("state.json"))
+                .expect("read state for fresh fingerprint"),
+        )
+        .expect("parse state for fresh fingerprint");
+        let record = &mut evidence_state["gates"]["ui-aesthetic"];
+        record["gitHead"] = serde_json::json!(git_head);
+        record["fingerprint"] = serde_json::json!(fingerprint);
+        fs::write(
+            task_dir.join("state.json"),
+            serde_json::to_string_pretty(&evidence_state)
+                .expect("serialize state with fingerprint"),
+        )
+        .expect("write state with fingerprint");
+    };
+    refresh_ui_gate(&worktree, &task_dir);
+    let partial_manifest = run_teamctl(&worktree, &["task", "advance", "feature-test"]);
+    assert!(!partial_manifest.status.success());
+    let stderr = String::from_utf8_lossy(&partial_manifest.stderr);
+    assert!(stderr.contains("完整默认矩阵"), "{stderr}");
+    assert!(stderr.contains("market-loading-dark-960x760"), "{stderr}");
+    assert!(stderr.contains("account-login-light-1440x900"), "{stderr}");
+
+    // 完整矩阵缺少任一必需 shot 仍拒绝推进。
+    let missing_label = "strategy-template-light-1440x900.png";
+    let missing_shot: Vec<serde_json::Value> = all_shots
+        .iter()
+        .filter(|shot| shot["screenshot"].as_str() != Some(missing_label))
+        .cloned()
+        .collect();
     let (git_head, fingerprint) = workspace_fingerprint(&worktree);
-    let mut evidence_state: serde_json::Value = serde_json::from_str(
-        &fs::read_to_string(task_dir.join("state.json")).expect("read state for fresh fingerprint"),
-    )
-    .expect("parse state for fresh fingerprint");
-    let record = &mut evidence_state["gates"]["ui-aesthetic"];
-    record["gitHead"] = serde_json::json!(git_head);
-    record["fingerprint"] = serde_json::json!(fingerprint);
-    fs::write(
-        task_dir.join("state.json"),
-        serde_json::to_string_pretty(&evidence_state).expect("serialize state with fingerprint"),
-    )
-    .expect("write state with fingerprint");
+    let content_fingerprint = worktree_content_fingerprint(&worktree);
+    write_ui_manifest(
+        &task_dir,
+        &missing_shot,
+        "feature-test",
+        &git_head,
+        &fingerprint,
+        &content_fingerprint,
+    );
+    refresh_ui_gate(&worktree, &task_dir);
+    let missing_shot_result = run_teamctl(&worktree, &["task", "advance", "feature-test"]);
+    assert!(!missing_shot_result.status.success());
+    let stderr = String::from_utf8_lossy(&missing_shot_result.stderr);
+    assert!(
+        stderr.contains("strategy-template-light-1440x900"),
+        "{stderr}"
+    );
+
+    // 写入完整默认矩阵后进入 review
+    let (git_head, fingerprint) = workspace_fingerprint(&worktree);
+    let content_fingerprint = worktree_content_fingerprint(&worktree);
+    write_ui_manifest(
+        &task_dir,
+        &all_shots,
+        "feature-test",
+        &git_head,
+        &fingerprint,
+        &content_fingerprint,
+    );
+    refresh_ui_gate(&worktree, &task_dir);
     run_teamctl_ok(&worktree, &["task", "advance", "feature-test"]);
     let review_state = serde_json::from_str::<serde_json::Value>(&run_teamctl_ok(
         &worktree,

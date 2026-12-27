@@ -4,7 +4,7 @@
 //! 快照 harness，把 PNG 截图、`manifest.json` 与运行日志写入
 //! `docs/tasks/<task-id>/ui/`，并把 `ui-aesthetic` 门禁结果记入 `state.gates`。
 //! `product_review` 阶段推进前会校验 `product-review.md` 是否引用了本次
-//! 证据（截图文件名与窗口尺寸）。
+//! 完整证据（默认页面 × 主题 × 窗口矩阵、截图文件、报告引用与窗口尺寸）。
 
 use std::{
     fs,
@@ -48,6 +48,25 @@ pub struct UiCaptureSummary {
 
 /// 门禁记录名。
 pub const UI_GATE_NAME: &str = "ui-aesthetic";
+
+/// 产品评审必须覆盖的默认页面场景（与 `trade-app/src/ui_snapshot.rs` 的
+/// `DEFAULT_SCENARIOS` 保持一致）。
+const REQUIRED_UI_PAGES: &[&str] = &[
+    "market",
+    "market-loading",
+    "market-error",
+    "account",
+    "account-login",
+    "account-dialog",
+    "strategy",
+    "strategy-template",
+];
+
+/// 产品评审必须覆盖的主题。
+const REQUIRED_UI_THEMES: &[&str] = &["dark", "light"];
+
+/// 产品评审必须覆盖的窗口尺寸（宽、高）。
+const REQUIRED_UI_SIZES: &[(u32, u32)] = &[(960, 760), (1280, 800), (1440, 900)];
 
 fn ui_dir(store: &TaskStore) -> PathBuf {
     store.task_dir.join("ui")
@@ -323,6 +342,20 @@ fn read_manifest(store: &TaskStore) -> Result<Option<Value>> {
     Ok(Some(manifest))
 }
 
+fn manifest_shot_screenshot(shot: &Value) -> Option<&str> {
+    shot.get("screenshot")
+        .and_then(Value::as_str)
+        .filter(|name| name.ends_with(".png") && !name.contains(['/', '\\']))
+}
+
+fn manifest_shot_window(shot: &Value) -> Option<(f64, f64)> {
+    let window = shot.get("window")?;
+    Some((
+        window.get("width")?.as_f64()?,
+        window.get("height")?.as_f64()?,
+    ))
+}
+
 fn manifest_screenshot_names(manifest: &Value) -> Vec<String> {
     let mut names: Vec<String> = manifest
         .get("shots")
@@ -330,8 +363,7 @@ fn manifest_screenshot_names(manifest: &Value) -> Vec<String> {
         .map(|shots| {
             shots
                 .iter()
-                .filter_map(|shot| shot.get("screenshot").and_then(Value::as_str))
-                .filter(|name| name.ends_with(".png") && !name.contains(['/', '\\']))
+                .filter_map(manifest_shot_screenshot)
                 .map(str::to_owned)
                 .collect()
         })
@@ -339,6 +371,76 @@ fn manifest_screenshot_names(manifest: &Value) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+/// 校验 manifest 实际包含默认页面 × 深浅主题 × 三档窗口的完整矩阵，且每个
+/// 必需画幅都有对应命名与存在的截图文件。局部 `--sizes/--pages` 捕获缺少必需
+/// 画幅时必须拒绝推进产品评审。
+fn verify_manifest_matrix(manifest: &Value, ui_dir: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+    let Some(shots) = manifest.get("shots").and_then(Value::as_array) else {
+        errors.push(
+            "当前 ui/manifest.json 缺少 shots 数组，请使用完整默认矩阵重新执行 teamctl ui capture"
+                .to_owned(),
+        );
+        return errors;
+    };
+    if shots.is_empty() {
+        errors.push(
+            "当前 ui/manifest.json 未列出任何截图，请使用完整默认矩阵重新执行 teamctl ui capture"
+                .to_owned(),
+        );
+        return errors;
+    }
+
+    let mut missing_shots = Vec::new();
+    let mut invalid_files = Vec::new();
+    for page in REQUIRED_UI_PAGES {
+        for theme in REQUIRED_UI_THEMES {
+            for &(width, height) in REQUIRED_UI_SIZES {
+                let label = format!("{page}-{theme}-{width}x{height}");
+                let matching = shots.iter().find(|shot| {
+                    shot.get("page").and_then(Value::as_str) == Some(*page)
+                        && shot.get("theme").and_then(Value::as_str) == Some(*theme)
+                        && manifest_shot_window(shot).is_some_and(|(w, h)| {
+                            (w - f64::from(width)).abs() < 0.01
+                                && (h - f64::from(height)).abs() < 0.01
+                        })
+                });
+                let Some(shot) = matching else {
+                    missing_shots.push(label);
+                    continue;
+                };
+                let Some(name) = manifest_shot_screenshot(shot) else {
+                    invalid_files.push(format!("{label}（缺少有效 screenshot 文件名）"));
+                    continue;
+                };
+                let expected = format!("{label}.png");
+                if name != expected {
+                    invalid_files.push(format!(
+                        "{label}（manifest 记录为 {name}，期望 {expected}）"
+                    ));
+                    continue;
+                }
+                if !ui_dir.join(name).is_file() {
+                    invalid_files.push(format!("{label}（截图文件 {name} 缺失）"));
+                }
+            }
+        }
+    }
+    if !missing_shots.is_empty() {
+        errors.push(format!(
+            "当前 ui/manifest.json 缺少必需的页面/主题/窗口画幅（必须使用不带 --sizes/--pages 的完整默认矩阵捕获，局部捕获不能推进产品评审）: {}",
+            missing_shots.join(", ")
+        ));
+    }
+    if !invalid_files.is_empty() {
+        errors.push(format!(
+            "当前 ui/manifest.json 必需画幅对应的截图文件缺失或无效: {}，请重新执行 teamctl ui capture",
+            invalid_files.join(", ")
+        ));
+    }
+    errors
 }
 
 fn scan_ui_pngs(store: &TaskStore) -> Result<Vec<String>> {
@@ -405,8 +507,10 @@ fn manifest_capture(manifest: &Value) -> Option<ManifestCapture> {
 ///    记录不能绕过 manifest 指纹校验；
 /// 2. 存在当前 `ui/manifest.json` 且 `pass == true`，其 `capture` 元数据存在且捕获内容
 ///    指纹与当前任务 worktree 一致（代码或工作区内容变化后旧 manifest/截图失效）；
-/// 3. 截图清单与文件来自该 manifest，且报告引用其中至少一个存在的截图文件名；
-/// 4. 报告包含 960×760 与至少一个更大窗口尺寸（1280×800 / 1440×900）。
+/// 3. manifest 实际包含全部必需页面（含加载态、应用登录弹窗、策略模板空态等）、
+///    深/浅主题与 960×760 / 1280×800 / 1440×900 三档窗口，且对应截图文件存在；
+/// 4. 截图清单与文件来自该 manifest，且报告引用其中至少一个存在的截图文件名；
+/// 5. 报告包含 960×760 与至少一个更大窗口尺寸（1280×800 / 1440×900）。
 pub fn verify_product_review_evidence(
     store: &TaskStore,
     state: &TaskState,
@@ -485,6 +589,7 @@ pub fn verify_product_review_evidence(
                     ));
                 }
             }
+            errors.extend(verify_manifest_matrix(&manifest, &ui_dir));
         }
         Ok(None) => errors.push(format!(
             "缺少当前 UI 证据清单 docs/tasks/{}/ui/manifest.json，请执行 teamctl ui capture {}",
@@ -655,17 +760,43 @@ mod tests {
         crate::git::workspace_fingerprint(root).expect("fingerprint")
     }
 
-    fn write_manifest_with_capture(
+    fn required_shot_specs() -> Vec<(&'static str, &'static str, u32, u32)> {
+        let mut specs = Vec::new();
+        for page in REQUIRED_UI_PAGES {
+            for theme in REQUIRED_UI_THEMES {
+                for &(width, height) in REQUIRED_UI_SIZES {
+                    specs.push((*page, *theme, width, height));
+                }
+            }
+        }
+        specs
+    }
+
+    fn write_full_matrix_pngs(store: &TaskStore) -> Vec<Value> {
+        let ui_dir = store.task_dir.join("ui");
+        fs::create_dir_all(&ui_dir).expect("create ui dir");
+        required_shot_specs()
+            .into_iter()
+            .map(|(page, theme, width, height)| {
+                let name = format!("{page}-{theme}-{width}x{height}.png");
+                fs::write(ui_dir.join(&name), b"png").expect("write screenshot");
+                json!({
+                    "page": page,
+                    "theme": theme,
+                    "window": { "width": width, "height": height, "scale": 1.0 },
+                    "screenshot": name,
+                })
+            })
+            .collect()
+    }
+
+    fn write_manifest_shots_with_capture(
         store: &TaskStore,
-        screenshots: &[&str],
+        shots: Vec<Value>,
         git_head: &str,
         fingerprint: &str,
         content_fingerprint: &str,
     ) {
-        let shots: Vec<Value> = screenshots
-            .iter()
-            .map(|name| json!({ "screenshot": name }))
-            .collect();
         let manifest = json!({
             "taskId": store.id,
             "pass": true,
@@ -685,26 +816,28 @@ mod tests {
         .expect("write manifest");
     }
 
-    fn write_manifest(store: &TaskStore, screenshots: &[&str]) {
+    fn write_full_manifest_with_capture(
+        store: &TaskStore,
+        git_head: &str,
+        fingerprint: &str,
+        content_fingerprint: &str,
+    ) {
+        let shots = write_full_matrix_pngs(store);
+        write_manifest_shots_with_capture(store, shots, git_head, fingerprint, content_fingerprint);
+    }
+
+    fn write_full_manifest(store: &TaskStore) {
         let (git_head, fingerprint) =
             crate::git::workspace_fingerprint(&store.repo_root).expect("workspace fingerprint");
         let content_fingerprint = crate::git::worktree_content_fingerprint(&store.repo_root)
             .expect("content fingerprint");
-        write_manifest_with_capture(
-            store,
-            screenshots,
-            &git_head,
-            &fingerprint,
-            &content_fingerprint,
-        );
+        write_full_manifest_with_capture(store, &git_head, &fingerprint, &content_fingerprint);
     }
 
     fn evidence_fixture(name: &str) -> (TaskStore, TaskState) {
         let store = temp_store(name);
         let (git_head, fingerprint) = init_git_fixture(&store);
-        fs::write(store.task_dir.join("ui/market-dark-960x760.png"), b"png")
-            .expect("write screenshot");
-        write_manifest(&store, &["market-dark-960x760.png"]);
+        write_full_manifest(&store);
         let mut state: TaskState = serde_json::from_value(json!({
             "taskId": "feature-ui",
             "type": "feature",
@@ -868,7 +1001,7 @@ mod tests {
         fs::remove_file(store.task_dir.join("ui/manifest.json")).expect("remove manifest");
         let errors = verify_product_review_evidence(&store, &state, report).expect("verify");
         assert!(errors.iter().any(|error| error.contains("manifest.json")));
-        write_manifest(&store, &["market-dark-960x760.png"]);
+        write_full_manifest(&store);
 
         // 门禁未通过
         let mut failed_state = state.clone();
@@ -889,9 +1022,8 @@ mod tests {
         let report = "结论：通过\n- 证据：ui/market-dark-960x760.png（960x760、1280x800）\n";
         // 模拟：manifest 仍来自旧代码/旧捕获，但普通 gate run 已将 ui-aesthetic 门禁
         // 记录刷新为当前 HEAD/工作区指纹。
-        write_manifest_with_capture(
+        write_full_manifest_with_capture(
             &store,
-            &["market-dark-960x760.png"],
             "old-head",
             "old-fingerprint",
             "old-content-fingerprint",
@@ -922,10 +1054,11 @@ mod tests {
     fn rejects_manifest_without_capture_metadata() {
         let (store, state) = evidence_fixture("legacy-manifest");
         let report = "结论：通过\n- 证据：ui/market-dark-960x760.png（960x760、1280x800）\n";
+        let shots = write_full_matrix_pngs(&store);
         let manifest = json!({
             "taskId": store.id,
             "pass": true,
-            "shots": [{ "screenshot": "market-dark-960x760.png" }],
+            "shots": shots,
             "failures": [],
         });
         fs::write(
@@ -937,6 +1070,135 @@ mod tests {
         assert!(
             errors.iter().any(|error| error.contains("捕获指纹元数据")),
             "旧 schema manifest 缺少捕获指纹时必须拒绝: {errors:#?}"
+        );
+        let _ = fs::remove_dir_all(&store.repo_root);
+    }
+
+    #[test]
+    fn rejects_partial_capture_manifest_matrix() {
+        let (store, state) = evidence_fixture("partial-matrix");
+        let report = "结论：通过\n- 证据：ui/strategy-dark-1440x900.png（960x760、1280x800）\n";
+        // 原绕过示例：仅捕获 --sizes 1440x900 --pages strategy，再在报告里写 960x760。
+        let partial_name = "strategy-dark-1440x900.png";
+        fs::write(store.task_dir.join("ui").join(partial_name), b"png")
+            .expect("write partial screenshot");
+        let full_manifest: Value = serde_json::from_str(
+            &fs::read_to_string(store.task_dir.join("ui/manifest.json")).expect("read manifest"),
+        )
+        .expect("parse manifest");
+        let capture = full_manifest
+            .get("capture")
+            .cloned()
+            .expect("manifest capture");
+        write_manifest_shots_with_capture(
+            &store,
+            vec![json!({
+                "page": "strategy",
+                "theme": "dark",
+                "window": { "width": 1440, "height": 900, "scale": 1.0 },
+                "screenshot": partial_name,
+            })],
+            capture["gitHead"].as_str().expect("gitHead"),
+            capture["fingerprint"].as_str().expect("fingerprint"),
+            capture["contentFingerprint"]
+                .as_str()
+                .expect("contentFingerprint"),
+        );
+
+        let errors = verify_product_review_evidence(&store, &state, report).expect("verify");
+        let matrix_error = errors
+            .iter()
+            .find(|error| error.contains("完整默认矩阵"))
+            .unwrap_or_else(|| panic!("局部捕获必须被拒绝: {errors:#?}"));
+        assert!(
+            matrix_error.contains("market-loading-dark-960x760"),
+            "{matrix_error}"
+        );
+        assert!(
+            matrix_error.contains("account-login-light-1440x900"),
+            "{matrix_error}"
+        );
+        assert!(
+            matrix_error.contains("strategy-template-dark-960x760"),
+            "{matrix_error}"
+        );
+        let _ = fs::remove_dir_all(&store.repo_root);
+    }
+
+    #[test]
+    fn rejects_any_missing_required_shot_or_file_in_manifest_matrix() {
+        let (store, state) = evidence_fixture("missing-shot");
+        let report =
+            "结论：通过\n- 证据：ui/market-dark-960x760.png（960x760、1280x800、1440x900）\n";
+        let manifest_path = store.task_dir.join("ui/manifest.json");
+        let full_manifest: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).expect("read manifest"))
+                .expect("parse manifest");
+
+        // 缺少任一必需 (page, theme, window) shot 都必须拒绝。
+        for (page, theme, width, height) in required_shot_specs() {
+            let label = format!("{page}-{theme}-{width}x{height}");
+            let expected_screenshot = format!("{label}.png");
+            let mut manifest = full_manifest.clone();
+            manifest["shots"]
+                .as_array_mut()
+                .expect("shots array")
+                .retain(|shot| shot["screenshot"].as_str() != Some(expected_screenshot.as_str()));
+            fs::write(
+                &manifest_path,
+                serde_json::to_string_pretty(&manifest).expect("serialize manifest"),
+            )
+            .expect("write manifest");
+            let errors = verify_product_review_evidence(&store, &state, report).expect("verify");
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains(&label) && error.contains("完整默认矩阵")),
+                "缺少必需 shot {label} 时必须拒绝: {errors:#?}"
+            );
+        }
+
+        // 必需画幅存在但对应截图文件缺失时必须拒绝。
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&full_manifest).expect("serialize manifest"),
+        )
+        .expect("restore manifest");
+        let missing_file = store.task_dir.join("ui/account-login-light-1440x900.png");
+        fs::remove_file(&missing_file).expect("remove required png");
+        let errors = verify_product_review_evidence(&store, &state, report).expect("verify");
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("account-login-light-1440x900")
+                    && error.contains("截图文件")
+                    && error.contains("缺失")
+            }),
+            "必需截图文件缺失时必须拒绝: {errors:#?}"
+        );
+        fs::write(&missing_file, b"png").expect("restore required png");
+
+        // shot 的 screenshot 文件名与 (page, theme, window) 不对应时必须拒绝。
+        let mut mismatched = full_manifest;
+        for shot in mismatched["shots"].as_array_mut().expect("shots array") {
+            if shot["page"] == "market"
+                && shot["theme"] == "dark"
+                && shot["window"]["width"] == 960.0
+                && shot["window"]["height"] == 760.0
+            {
+                shot["screenshot"] = json!("account-dark-960x760.png");
+            }
+        }
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&mismatched).expect("serialize manifest"),
+        )
+        .expect("write mismatched manifest");
+        let errors = verify_product_review_evidence(&store, &state, report).expect("verify");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("market-dark-960x760") && error.contains("期望")),
+            "画幅与截图文件名不匹配时必须拒绝: {errors:#?}"
         );
         let _ = fs::remove_dir_all(&store.repo_root);
     }

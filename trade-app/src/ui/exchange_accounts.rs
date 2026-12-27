@@ -3,7 +3,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use chrono::{DateTime, Utc};
-use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
@@ -24,6 +23,7 @@ use crate::account_store::{self, ExchangeProvider, SavedExchangeAccount};
 use crate::app::TradeApp;
 use crate::gateway::MarketGateway;
 use crate::proxy_store;
+use crate::ui::observation::UiObservationExt as _;
 
 impl TradeApp {
     /// 刷新服务端访问交易所当前使用的出口 IP。
@@ -752,7 +752,7 @@ impl TradeApp {
             .role(gpui_kit::Role::Group)
             .aria_label("总资产估值")
             .aria_value(format!("{total_assets_text} USD {today_text}"))
-            .test_support();
+            .observed_ui();
         if empty_hint {
             return card
                 .child(
@@ -948,7 +948,7 @@ impl TradeApp {
                     .aria_label(title.clone())
                     .text_lg()
                     .child(title)
-                    .test_support(),
+                    .observed_ui(),
             )
             .child(
                 div()
@@ -958,7 +958,7 @@ impl TradeApp {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child("填写子账户 API 凭证后加入账户列表。")
-                    .test_support(),
+                    .observed_ui(),
             );
         if provider == ExchangeProvider::Binance {
             let kind_button = |kind: ExchangeAccountKind,
@@ -1063,7 +1063,7 @@ impl TradeApp {
                     .text_sm()
                     .text_color(cx.theme().danger_foreground)
                     .child(error.clone())
-                    .test_support(),
+                    .observed_ui(),
             );
         }
         card = card.child(
@@ -1103,7 +1103,7 @@ impl TradeApp {
             .justify_center()
             .bg(crate::ui::theme::overlay())
             .child(card)
-            .test_support()
+            .observed_ui()
             .into_any_element()
     }
 
@@ -1246,7 +1246,7 @@ fn exchange_dialog_label(id: &'static str, label: &'static str, cx: &App) -> imp
         .text_xs()
         .text_color(cx.theme().muted_foreground)
         .child(label)
-        .test_support()
+        .observed_ui()
 }
 
 fn account_row(

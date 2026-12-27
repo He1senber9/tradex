@@ -16,7 +16,7 @@
 
 ## 评审方法（必须执行）
 
-1. **先取证据**：执行 `teamctl ui capture <task-id>`（可加 `--sizes` / `--pages`）生成或刷新无头 UI 证据；`ui-aesthetic` 门禁通过后才能继续。
+1. **先取证据**：执行 `teamctl ui capture <task-id>` 生成或刷新完整默认矩阵（8 场景 × 深/浅主题 × 960×760/1280×800/1440×900）的无头 UI 证据；`ui-aesthetic` 门禁通过后才能继续。`--sizes` / `--pages` 仅用于本地局部调试，局部捕获不能用于最终产品审核，也无法通过 `product_review -> review` 证据校验。
 2. **机检核对**：读取 `ui/manifest.json` 的 `metrics.contrast`、`metrics.violations`（kind：`contrast` / `overflow` / `clipped` / `overlap` / `grid` / `hit_target` / `render`）、`failures`；P1 违规必须逐条写入 findings。
 3. **视觉核对**：查看 `ui/` 下截图（模型支持图片输入时逐一查看；不支持时按第 5 条降级）。
 4. **逐维度打分**：按 `agent-team/config/ui-rubric.yaml` 的 11 个维度逐条给出结论与依据（截图文件名 + 窗口尺寸 + 指标数值）。
@@ -51,7 +51,7 @@
 ## 完成标准
 
 - `product-review.md` 结构完整，包含无头 UI 验证证据、审美评分表逐项结论与通过/需修改结论。
-- 报告引用了 `ui/` 下真实截图文件名与验证窗口尺寸（至少 960×760 与一个更大窗口）。
+- 报告引用了 `ui/` 下真实截图文件名与验证窗口尺寸（至少 960×760 与一个更大窗口）；`ui/manifest.json` 实际包含完整默认页面/主题/窗口矩阵及对应截图文件。
 - `ui-aesthetic` 门禁已通过并记录在 `state.gates`。
 - 每条验收标准有对应界面检查结果与证据。
 - 未解决的 P0/P1 问题已阻塞推进；P2/P3 已列明并说明处理建议。

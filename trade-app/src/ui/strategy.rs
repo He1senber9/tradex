@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::str::FromStr;
 
 use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
-use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -28,6 +27,7 @@ use trade_domain::models::market::KlineInterval;
 
 use crate::gateway::StrategyGateway;
 use crate::ui::PanelStatus;
+use crate::ui::observation::UiObservationExt as _;
 use crate::ui::table::{PaginationState, paginated_table, pagination_controls};
 
 const PAGE_SIZE: u32 = 10;
@@ -1500,7 +1500,7 @@ impl StrategyPanel {
             .role(gpui_kit::Role::Group)
             .aria_label("空态：尚未连接服务")
             .aria_value("请先登录并连接服务")
-            .test_support()
+            .observed_ui()
             .into_any_element()
     }
 }

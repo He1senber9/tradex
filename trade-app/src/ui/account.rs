@@ -2,7 +2,6 @@
 //!
 //! 视图只读取 [`crate::session::AccountSession`] 状态并触发登录/退出动作，不直接访问网络。
 
-use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -12,6 +11,7 @@ use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::app::TradeApp;
+use crate::ui::observation::UiObservationExt as _;
 
 impl TradeApp {
     /// 未登录时在账户管理页弹出的登录对话框。
@@ -131,7 +131,7 @@ impl TradeApp {
                             ),
                     ),
             )
-            .test_support()
+            .observed_ui()
     }
 
     /// 账户展示名称与说明，用于左上角头像与账户管理页。
@@ -360,5 +360,5 @@ fn info_row(label: &'static str, value: String, cx: &App) -> impl IntoElement {
         .role(gpui_kit::Role::Label)
         .aria_label(label)
         .aria_value(value)
-        .test_support()
+        .observed_ui()
 }
