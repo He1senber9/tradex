@@ -189,10 +189,16 @@ fn decimal_change_percent(close: Decimal, baseline: Decimal) -> f64 {
 
 /// 极值标记文案统一为 `高 <价格>` / `低 <价格>`。
 pub(super) fn format_extreme_label(is_high: bool, price: &str) -> String {
-    if is_high {
-        format!("高 {price}")
-    } else {
-        format!("低 {price}")
+    let prefix = if is_high { "高" } else { "低" };
+    format!("{prefix} {}", normalize_price_precision(price))
+}
+
+/// 价格标签统一至少保留两位小数（如 `439.9` → `439.90`），与主价格精度一致。
+fn normalize_price_precision(price: &str) -> String {
+    match price.split_once('.') {
+        Some((_whole, fraction)) if fraction.len() >= 2 => price.to_owned(),
+        Some((whole, fraction)) => format!("{whole}.{fraction}0"),
+        None => format!("{price}.00"),
     }
 }
 
@@ -2290,7 +2296,9 @@ mod tests {
     #[test]
     fn formats_extreme_and_indicator_labels() {
         assert_eq!(format_extreme_label(true, "44310.99"), "高 44310.99");
-        assert_eq!(format_extreme_label(false, "0.5"), "低 0.5");
+        assert_eq!(format_extreme_label(false, "0.5"), "低 0.50");
+        assert_eq!(format_extreme_label(true, "439.9"), "高 439.90");
+        assert_eq!(format_extreme_label(false, "440"), "低 440.00");
         assert_eq!(format_macd_value(1.23456), "1.2346");
         assert_eq!(format_macd_value(f32::NAN), "0.0000");
         assert_eq!(format_rsi_value(57.126), "57.13");
@@ -3007,7 +3015,7 @@ mod tests {
         );
         assert_eq!(
             format_extreme_label(false, &format_price_decimal(points[0].low_decimal)),
-            "低 44310.5"
+            "低 44310.50"
         );
 
         let intraday =

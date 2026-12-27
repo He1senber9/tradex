@@ -24,7 +24,7 @@ use gpui_kit::component::searchable_list::{
 };
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::table::TableState;
-use gpui_kit::component::{IndexPath, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive as _;
@@ -1400,9 +1400,10 @@ impl MarketPanel {
                     ));
             }
             TickerBanner::Failed => {
+                // 错误态占位符统一为「—」，并保留「更新于」列，避免与正常态排版跳动。
                 let latest_price = stat(
                     "最新价",
-                    "--".to_owned(),
+                    "—".to_owned(),
                     muted,
                     muted,
                     TICKER_LATEST_PRICE_FONT_SIZE,
@@ -1411,19 +1412,29 @@ impl MarketPanel {
                 #[cfg(test)]
                 let latest_price = {
                     let probe = self.chart_layout_probe.clone();
-                    probe.borrow_mut().ticker_latest_price_text = Some("--".to_owned());
+                    probe.borrow_mut().ticker_latest_price_text = Some("—".to_owned());
                     latest_price.on_prepaint(move |bounds, _, _| {
                         probe.borrow_mut().ticker_latest_price_bounds = Some(bounds);
                     })
                 };
-                bar = bar.child(latest_price).child(stat(
-                    "24h 涨跌",
-                    "--".to_owned(),
-                    muted,
-                    muted,
-                    TICKER_OTHER_VALUE_FONT_SIZE,
-                    None,
-                ));
+                bar = bar
+                    .child(latest_price)
+                    .child(stat(
+                        "24h 涨跌",
+                        "—".to_owned(),
+                        muted,
+                        muted,
+                        TICKER_OTHER_VALUE_FONT_SIZE,
+                        None,
+                    ))
+                    .child(stat(
+                        "更新于",
+                        "—".to_owned(),
+                        muted,
+                        muted,
+                        TICKER_OTHER_VALUE_FONT_SIZE,
+                        None,
+                    ));
             }
             TickerBanner::Loading => {
                 bar = bar.child(stat(
@@ -2461,6 +2472,19 @@ impl MarketPanel {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let foreground = cx.theme().foreground;
+        // 行情异常或尚未就绪时禁用比例与买卖按钮，避免误以为可以下单。
+        let market_status = ticker_bar_status(
+            self.ticker.as_ref(),
+            self.ticker_error.as_deref(),
+            self.order_book.as_ref(),
+            self.order_book_error.as_deref(),
+        );
+        let trading_enabled = matches!(market_status, TickerBarStatus::Ready);
+        let trading_hint = match market_status {
+            TickerBarStatus::Error => "行情异常，暂不可下单",
+            TickerBarStatus::Loading => "行情加载中，暂不可下单",
+            TickerBarStatus::Ready => "",
+        };
         let is_market = self.trade_order_type == TradeOrderType::Market;
         let base_asset = self
             .display_symbol
@@ -2621,6 +2645,7 @@ impl MarketPanel {
             } else {
                 button.ghost()
             };
+            button = button.disabled(!trading_enabled);
             percent_controls = percent_controls.child(button.on_click(cx.listener(
                 move |panel, _: &ClickEvent, _: &mut Window, cx| {
                     panel.trade_percent = percent;
@@ -2765,6 +2790,7 @@ impl MarketPanel {
             .label("买入")
             .h(px(36.))
             .w_full()
+            .disabled(!trading_enabled)
             .on_click(
                 cx.listener(|panel, _: &ClickEvent, window: &mut Window, cx| {
                     panel.select_trade_side(TradeSide::Buy, window, cx);
@@ -2775,6 +2801,7 @@ impl MarketPanel {
             .label("卖出")
             .h(px(36.))
             .w_full()
+            .disabled(!trading_enabled)
             .on_click(
                 cx.listener(|panel, _: &ClickEvent, window: &mut Window, cx| {
                     panel.select_trade_side(TradeSide::Sell, window, cx);
@@ -2860,6 +2887,21 @@ impl MarketPanel {
             ))
             .child(trade_check_row("只减仓", border))
             .child(trade_check_row("止盈/止损", border));
+        // 行情未就绪/异常时，信息行改为单行提示，避免在 960 宽度下与占位数值挤在一起被截断。
+        let row_info = if trading_enabled {
+            row_info
+        } else {
+            h_flex()
+                .w_full()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .h(px(14.))
+                .text_xs()
+                .line_height(relative(1.0))
+                .text_color(cx.theme().danger_foreground)
+                .child(trading_hint.to_owned())
+        };
         #[cfg(test)]
         let row_info = {
             let children_probe = self.chart_layout_probe.clone();
@@ -5412,9 +5454,10 @@ mod tests {
             }
         }
 
-        if row_children[5].len() != 7 {
+        // 行情就绪时为基础 7 项信息；未就绪/异常时整行替换为 1 项「暂不可下单」提示。
+        if !matches!(row_children[5].len(), 7 | 1) {
             return Err(format!(
-                "{label} rendered {} info row children instead of 7 (可用余额/可买数量/预估手续费/当前仓位/订单价值/只减仓/止盈止损)",
+                "{label} rendered {} info row children instead of 7 (enabled: 可用余额/可买数量/预估手续费/当前仓位/订单价值/只减仓/止盈止损) or 1 (disabled 提示)",
                 row_children[5].len()
             ));
         }
@@ -6439,7 +6482,8 @@ mod tests {
             app.update(cx, |_, cx| cx.notify());
             draw_window_frame(window, cx)?;
         }
-        require_ticker_bar_layout(&market, cx, "failed", 5, true, 960.0, 760.0)?;
+        // 失败态现保留「更新于 —」列，与就绪态列结构一致（6 个子项）。
+        require_ticker_bar_layout(&market, cx, "failed", 6, true, 960.0, 760.0)?;
         {
             let (order_book_bounds, rows, price_row) = market.read_with(cx, |panel, _| {
                 let probe = panel.chart_layout_probe.borrow();
