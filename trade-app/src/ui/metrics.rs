@@ -227,12 +227,21 @@ pub(crate) fn check_hit_targets(elements: &[ElementBox]) -> Vec<Violation> {
 /// 规则：
 /// - 标题栏（组件库 34px chrome）豁免；
 /// - 纵坐标以内容区原点（[`TITLE_BAR_CHROME_HEIGHT`]）为基准，避免标题栏高度级联放大误差；
-/// - 只约束位置（x、y），内容自适应控件的宽高由文本度量决定，不做网格要求。
+/// - 只约束位置（x、y），内容自适应控件的宽高由文本度量决定，不做网格要求；
+/// - 组件内部文本字段/开关（`textinput`/`passwordinput`/`switch`）含组件内边距，不参与约束。
 pub(crate) fn check_grid(elements: &[ElementBox], content_origin_y: f32) -> Vec<Violation> {
     let mut violations = Vec::new();
     for element in elements.iter().filter(|element| element.visible) {
         let bottom = element.y + element.height;
         if bottom <= content_origin_y + EDGE_TOLERANCE {
+            continue;
+        }
+        // 组件内部输入/开关的 a11y 边界含组件内边距（如 Input 的 1px 边框 + 8px 内边距），
+        // 外层容器已按网格摆放，内部文本字段不参与网格约束。
+        if matches!(
+            element.role.as_deref(),
+            Some("textinput" | "passwordinput" | "switch")
+        ) {
             continue;
         }
         let relative_y = element.y - content_origin_y;
