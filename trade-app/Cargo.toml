@@ -28,3 +28,5 @@ uuid.workspace = true
 gpui-kit = { version = "1", features = ["test-support", "driver"] }
 # 启用 GPUI 场景快照（rendered_scene），用于采集元素实际渲染的前景/背景色。
 gpui = { version = "0.3.0", features = ["bench-support"] }
+# 与 GPUI 同版本，仅用于实现离屏渲染器透明包装的返回类型。
+image = { version = "0.25", default-features = false }

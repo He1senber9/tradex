@@ -8140,6 +8140,7 @@ dependencies = [
  "chrono",
  "gpui",
  "gpui-kit",
+ "image",
  "reqwest",
  "rust_decimal",
  "serde",

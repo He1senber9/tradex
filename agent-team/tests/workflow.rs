@@ -440,6 +440,7 @@ if (args[0] === 'issue' && args[1] === 'create') {
                 "theme": theme,
                 "window": { "width": width, "height": height, "scale": 1.0 },
                 "screenshot": name,
+                "metrics": { "blocking": false, "violations": [] },
             })
         })
         .collect();

@@ -36,7 +36,7 @@ pub struct UiCaptureOptions {
 /// 捕获结果摘要。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiCaptureSummary {
-    /// 是否通过（manifest `pass == true`）。
+    /// 是否通过（进程成功且共享 manifest 判定通过）。
     pub passed: bool,
     /// 截图数量。
     pub shots: usize,
@@ -272,61 +272,107 @@ pub fn summarize_manifest(
             vec!["缺少 ui/manifest.json（无头快照未产出结果）".to_owned()],
         );
     };
-    let shots = manifest
-        .get("shots")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    let pass = manifest
-        .get("pass")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mut failures: Vec<String> = manifest
-        .get("failures")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    if let Some(shot_list) = manifest.get("shots").and_then(Value::as_array) {
-        for shot in shot_list {
-            let page = shot.get("page").and_then(Value::as_str).unwrap_or("");
-            let theme = shot.get("theme").and_then(Value::as_str).unwrap_or("");
-            let Some(violations) = shot
-                .get("metrics")
-                .and_then(|metrics| metrics.get("violations"))
-                .and_then(Value::as_array)
-            else {
-                continue;
-            };
-            for violation in violations {
-                if violation.get("severity").and_then(Value::as_str) != Some("P1") {
-                    continue;
-                }
-                failures.push(format!(
-                    "[{page}][{theme}] {} {}: {}",
-                    violation.get("kind").and_then(Value::as_str).unwrap_or(""),
-                    violation
-                        .get("element")
-                        .and_then(Value::as_str)
-                        .unwrap_or(""),
-                    violation
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                ));
-            }
-        }
-    }
+    let audit = audit_manifest(manifest);
+    let passed = audit.passed();
+    let shots = audit.shots;
+    let mut failures = audit.failures;
     if !result.success && failures.is_empty() {
         failures.push(format!(
             "无头快照测试进程失败（exit={:?}, timed_out={}）",
             result.exit_code, result.timed_out
         ));
     }
-    (pass && result.success && shots > 0, shots, failures)
+    (passed && result.success, shots, failures)
+}
+
+#[derive(Debug)]
+struct ManifestAudit {
+    pass_flag: bool,
+    shots: usize,
+    failures: Vec<String>,
+}
+
+impl ManifestAudit {
+    /// 共享的 manifest 通过判定：不能只信任顶层 `pass`，还要独立检查
+    /// `failures`、每个 shot 的 P1 违规与 `metrics.blocking`。
+    fn passed(&self) -> bool {
+        self.pass_flag && self.shots > 0 && self.failures.is_empty()
+    }
+}
+
+fn audit_manifest(manifest: &Value) -> ManifestAudit {
+    let shots = manifest
+        .get("shots")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let pass_flag = manifest
+        .get("pass")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut failures = Vec::new();
+    match manifest.get("failures") {
+        Some(Value::Array(items)) if items.is_empty() => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(line) = item.as_str() {
+                    failures.push(line.to_owned());
+                } else {
+                    failures.push("manifest.failures 包含非字符串项".to_owned());
+                }
+            }
+        }
+        Some(_) => failures.push("manifest.failures 不是数组".to_owned()),
+        None => failures.push("manifest.failures 缺失".to_owned()),
+    }
+    if let Some(shot_list) = manifest.get("shots").and_then(Value::as_array) {
+        for shot in shot_list {
+            let page = shot.get("page").and_then(Value::as_str).unwrap_or("");
+            let theme = shot.get("theme").and_then(Value::as_str).unwrap_or("");
+            let metrics = shot.get("metrics");
+            let violations = metrics
+                .and_then(|metrics| metrics.get("violations"))
+                .and_then(Value::as_array);
+            let mut has_p1 = false;
+            if let Some(violations) = violations {
+                for violation in violations {
+                    if violation.get("severity").and_then(Value::as_str) != Some("P1") {
+                        continue;
+                    }
+                    has_p1 = true;
+                    failures.push(format!(
+                        "[{page}][{theme}] {} {}: {}",
+                        violation.get("kind").and_then(Value::as_str).unwrap_or(""),
+                        violation
+                            .get("element")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        violation
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                    ));
+                }
+            }
+            match metrics
+                .and_then(|metrics| metrics.get("blocking"))
+                .and_then(Value::as_bool)
+            {
+                Some(false) => {}
+                Some(true) if !has_p1 => {
+                    failures.push(format!("[{page}][{theme}] metrics.blocking 为 true"));
+                }
+                Some(true) => {}
+                _ => failures.push(format!(
+                    "[{page}][{theme}] metrics.blocking 缺失或不是布尔值"
+                )),
+            }
+        }
+    }
+    ManifestAudit {
+        pass_flag,
+        shots,
+        failures,
+    }
 }
 
 /// 读取当前 `ui/manifest.json`；缺失返回 `None`。
@@ -505,8 +551,10 @@ fn manifest_capture(manifest: &Value) -> Option<ManifestCapture> {
 /// 1. `state.gates["ui-aesthetic"]` 已执行、通过且绑定到当前证据捕获（记录指纹与当前
 ///    worktree 一致，或与该 manifest 捕获元数据一致）；普通 `teamctl gate run` 刷新门禁
 ///    记录不能绕过 manifest 指纹校验；
-/// 2. 存在当前 `ui/manifest.json` 且 `pass == true`，其 `capture` 元数据存在且捕获内容
-///    指纹与当前任务 worktree 一致（代码或工作区内容变化后旧 manifest/截图失效）；
+/// 2. 存在当前 `ui/manifest.json` 且共享 manifest 判定通过（`pass == true`、顶层
+///    `failures` 为空、每个 shot 无 P1 且 `metrics.blocking == false`），其 `capture`
+///    元数据存在且捕获内容指纹与当前任务 worktree 一致（代码或工作区内容变化后旧
+///    manifest/截图失效）；
 /// 3. manifest 实际包含全部必需页面（含加载态、应用登录弹窗、策略模板空态等）、
 ///    深/浅主题与 960×760 / 1280×800 / 1440×900 三档窗口，且对应截图文件存在；
 /// 4. 截图清单与文件来自该 manifest，且报告引用其中至少一个存在的截图文件名；
@@ -526,11 +574,21 @@ pub fn verify_product_review_evidence(
     let mut manifest_capture_metadata = None;
     match read_manifest(store) {
         Ok(Some(manifest)) => {
-            if manifest.get("pass").and_then(Value::as_bool) != Some(true) {
-                errors.push(format!(
-                    "当前 ui/manifest.json 未标记通过（pass != true），请重新执行 teamctl ui capture {}",
-                    state.task_id
-                ));
+            let audit = audit_manifest(&manifest);
+            if !audit.passed() {
+                if !audit.pass_flag {
+                    errors.push(format!(
+                        "当前 ui/manifest.json 未标记通过（pass != true），请重新执行 teamctl ui capture {}",
+                        state.task_id
+                    ));
+                }
+                if !audit.failures.is_empty() {
+                    errors.push(format!(
+                        "当前 ui/manifest.json 未通过独立失败校验（存在 failures、P1 违规或 blocking），请重新执行 teamctl ui capture {}: {}",
+                        state.task_id,
+                        audit.failures.join("; ")
+                    ));
+                }
             }
             match manifest_capture(&manifest) {
                 Some(capture) => {
@@ -785,6 +843,7 @@ mod tests {
                     "theme": theme,
                     "window": { "width": width, "height": height, "scale": 1.0 },
                     "screenshot": name,
+                    "metrics": { "blocking": false, "violations": [] },
                 })
             })
             .collect()
@@ -862,7 +921,7 @@ mod tests {
     fn summarizes_manifest_pass_and_p1_failures() {
         let manifest = json!({
             "pass": true,
-            "shots": [{ "page": "market", "theme": "dark", "metrics": { "violations": [] } }],
+            "shots": [{ "page": "market", "theme": "dark", "metrics": { "blocking": false, "violations": [] } }],
             "failures": []
         });
         let (pass, shots, failures) = summarize_manifest(Some(&manifest), &ok_process());
@@ -878,7 +937,7 @@ mod tests {
                 "metrics": { "violations": [
                     { "kind": "contrast", "severity": "P1", "element": "light: foreground/panel", "message": "2.1:1" },
                     { "kind": "grid", "severity": "P2", "element": "button", "message": "off grid" }
-                ] }
+                ], "blocking": true }
             }],
             "failures": ["存在阻断级(P1)审美指标违规"]
         });
@@ -892,6 +951,57 @@ mod tests {
         );
         assert!(failures.iter().any(|line| line.contains("contrast")));
         assert!(!failures.iter().any(|line| line.contains("grid")));
+
+        let contradictory_failures = json!({
+            "pass": true,
+            "shots": [{
+                "page": "market",
+                "theme": "dark",
+                "metrics": { "blocking": false, "violations": [] }
+            }],
+            "failures": ["manifest 仍声明失败"]
+        });
+        let (pass, _, failures) = summarize_manifest(Some(&contradictory_failures), &ok_process());
+        assert!(!pass, "pass=true 与顶层 failures 不能同时通过");
+        assert!(
+            failures
+                .iter()
+                .any(|line| line.contains("manifest 仍声明失败"))
+        );
+
+        let contradictory_p1 = json!({
+            "pass": true,
+            "shots": [{
+                "page": "account",
+                "theme": "light",
+                "metrics": {
+                    "blocking": true,
+                    "violations": [{
+                        "kind": "contrast",
+                        "severity": "P1",
+                        "element": "account: text",
+                        "message": "2.0:1"
+                    }]
+                }
+            }],
+            "failures": []
+        });
+        let (pass, _, failures) = summarize_manifest(Some(&contradictory_p1), &ok_process());
+        assert!(!pass, "pass=true 与 P1/blocking 不能同时通过");
+        assert!(failures.iter().any(|line| line.contains("contrast")));
+
+        let contradictory_blocking = json!({
+            "pass": true,
+            "shots": [{
+                "page": "strategy",
+                "theme": "dark",
+                "metrics": { "blocking": true, "violations": [] }
+            }],
+            "failures": []
+        });
+        let (pass, _, failures) = summarize_manifest(Some(&contradictory_blocking), &ok_process());
+        assert!(!pass, "pass=true 与 metrics.blocking=true 不能同时通过");
+        assert!(failures.iter().any(|line| line.contains("blocking")));
     }
 
     #[test]
@@ -1070,6 +1180,73 @@ mod tests {
         assert!(
             errors.iter().any(|error| error.contains("捕获指纹元数据")),
             "旧 schema manifest 缺少捕获指纹时必须拒绝: {errors:#?}"
+        );
+        let _ = fs::remove_dir_all(&store.repo_root);
+    }
+
+    #[test]
+    fn product_review_rejects_manifest_claiming_pass_with_failures_or_p1() {
+        let (store, state) = evidence_fixture("contradictory-manifest");
+        let report = "结论：通过\n- 证据：ui/market-dark-960x760.png（960x760、1280x800）\n";
+        let manifest_path = store.task_dir.join("ui/manifest.json");
+        let full_manifest: Value =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).expect("read manifest"))
+                .expect("parse manifest");
+
+        let mut with_failures = full_manifest.clone();
+        with_failures["failures"] = json!(["阻断失败仍未清除"]);
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&with_failures).expect("serialize manifest"),
+        )
+        .expect("write contradictory failures manifest");
+        let errors = verify_product_review_evidence(&store, &state, report).expect("verify");
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("独立失败校验") && error.contains("阻断失败仍未清除")
+            }),
+            "pass=true 但含 failures 的 manifest 必须被拒绝: {errors:#?}"
+        );
+
+        let mut with_p1 = full_manifest.clone();
+        with_p1["shots"][0]["metrics"] = json!({
+            "blocking": true,
+            "violations": [{
+                "kind": "contrast",
+                "severity": "P1",
+                "element": "market: text",
+                "message": "2.0:1"
+            }]
+        });
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&with_p1).expect("serialize manifest"),
+        )
+        .expect("write contradictory P1 manifest");
+        let errors = verify_product_review_evidence(&store, &state, report).expect("verify");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("独立失败校验") && error.contains("contrast")),
+            "pass=true 但含 P1 violation 的 manifest 必须被拒绝: {errors:#?}"
+        );
+
+        let mut with_blocking = full_manifest;
+        with_blocking["shots"][0]["metrics"] = json!({
+            "blocking": true,
+            "violations": []
+        });
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&with_blocking).expect("serialize manifest"),
+        )
+        .expect("write contradictory blocking manifest");
+        let errors = verify_product_review_evidence(&store, &state, report).expect("verify");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("独立失败校验") && error.contains("blocking")),
+            "pass=true 但 blocking=true 的 manifest 必须被拒绝: {errors:#?}"
         );
         let _ = fs::remove_dir_all(&store.repo_root);
     }

@@ -16,6 +16,7 @@
 #![cfg(test)]
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
@@ -25,7 +26,10 @@ use std::{
 use gpui_kit::component::ThemeMode;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Context, Entity, Hsla, Render, ScaledPixels, Scene,
+    AnyWindowHandle, AppContext as _, AtlasKey, AtlasTextureId, Bounds, Context, DevicePixels,
+    Entity, Font, FontId, FontMetrics, FontRun, FontWeight, GlyphId, GpuStats, HeadlessAppContext,
+    Hsla, LineLayout, MissingGlyphSink, PlatformAtlas, PlatformHeadlessRenderer,
+    PlatformTextSystem, Render, RenderGlyphParams, ScaledPixels, Scene, Size, TextRenderingMode,
     Window, px, size,
 };
 use serde_json::{Value, json};
@@ -52,6 +56,29 @@ const DEFAULT_SCENARIOS: &[&str] = &[
 
 /// 主题矩阵：深色与浅色。
 const THEMES: &[ThemeMode] = &[ThemeMode::Dark, ThemeMode::Light];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct GlyphTileKey {
+    texture_id: AtlasTextureId,
+    tile_id: u32,
+}
+
+impl GlyphTileKey {
+    fn from_tile(tile: &gpui_kit::AtlasTile) -> Self {
+        Self {
+            texture_id: tile.texture_id,
+            tile_id: tile.tile_id.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GlyphStyle {
+    font_size: f32,
+    font_weight: f32,
+}
+
+type GlyphStyleMap = Arc<Mutex<HashMap<GlyphTileKey, GlyphStyle>>>;
 
 /// 每个场景必须出现的可交互元素路径（缺失即视为渲染缺陷）。
 const REQUIRED_ELEMENTS: &[(&str, &str)] = &[
@@ -190,7 +217,7 @@ fn normalize_role(role: gpui_kit::Role) -> String {
         .collect()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct RectF {
     x: f32,
     y: f32,
@@ -386,6 +413,8 @@ struct ElementColors {
     contrast: Option<f32>,
     contrast_pass: Option<bool>,
     has_text: bool,
+    font_size: Option<f32>,
+    font_weight: Option<f32>,
 }
 
 struct ElementMeta {
@@ -416,58 +445,80 @@ struct OwnedSprite {
     color: Hsla,
     owner_path: String,
     owner_disabled: bool,
+    font_size: Option<f32>,
+    font_weight: Option<f32>,
 }
 
-fn collect_owned_sprites(scene: &Scene, elements: &[ElementMeta]) -> Vec<OwnedSprite> {
-    let mut sprites = Vec::new();
-    let mut push =
-        |order: u32, bounds: &Bounds<ScaledPixels>, mask: &Bounds<ScaledPixels>, color: Hsla| {
-            let cx = bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0;
-            let cy = bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0;
-            let mut owner: Option<&ElementMeta> = None;
-            for element in elements {
-                // 模态遮罩的 Dialog 容器覆盖全窗口，仅作为容器不抢占其下文字归属。
-                if element.role.as_deref() == Some("dialog") {
-                    continue;
+fn smallest_containing_element(
+    elements: &[ElementMeta],
+    x: f32,
+    y: f32,
+    skip_dialog: bool,
+) -> Option<&ElementMeta> {
+    let mut owner: Option<&ElementMeta> = None;
+    for element in elements {
+        if skip_dialog && element.role.as_deref() == Some("dialog") {
+            continue;
+        }
+        if !element.visible || !element.rect.contains(x, y) {
+            continue;
+        }
+        let better = match owner {
+            None => true,
+            Some(current) => {
+                let area = element.area();
+                let current_area = current.area();
+                if (area - current_area).abs() > f32::EPSILON {
+                    area < current_area
+                } else {
+                    element.path.len() > current.path.len()
                 }
-                if !element.visible || !element.rect.contains(cx, cy) {
-                    continue;
-                }
-                let better = match owner {
-                    None => true,
-                    Some(current) => {
-                        let area = element.area();
-                        let current_area = current.area();
-                        if (area - current_area).abs() > f32::EPSILON {
-                            area < current_area
-                        } else {
-                            element.path.len() > current.path.len()
-                        }
-                    }
-                };
-                if better {
-                    owner = Some(element);
-                }
-            }
-            if let Some(owner) = owner {
-                sprites.push(OwnedSprite {
-                    order,
-                    cx,
-                    cy,
-                    bounds: *bounds,
-                    mask: *mask,
-                    color,
-                    owner_path: owner.path.clone(),
-                    owner_disabled: owner.disabled,
-                });
             }
         };
+        if better {
+            owner = Some(element);
+        }
+    }
+    owner
+}
+
+fn collect_owned_sprites(
+    scene: &Scene,
+    elements: &[ElementMeta],
+    glyph_styles: &HashMap<GlyphTileKey, GlyphStyle>,
+) -> Vec<OwnedSprite> {
+    let mut sprites = Vec::new();
+    let mut push = |order: u32,
+                    bounds: &Bounds<ScaledPixels>,
+                    mask: &Bounds<ScaledPixels>,
+                    color: Hsla,
+                    tile: gpui_kit::AtlasTile| {
+        let cx = bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0;
+        let cy = bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0;
+        // 模态遮罩的 Dialog 容器覆盖全窗口，仅作为容器不抢占其下文字归属。
+        if let Some(owner) = smallest_containing_element(elements, cx, cy, true) {
+            let style = glyph_styles.get(&GlyphTileKey::from_tile(&tile));
+            sprites.push(OwnedSprite {
+                order,
+                cx,
+                cy,
+                bounds: *bounds,
+                mask: *mask,
+                color,
+                owner_path: owner.path.clone(),
+                owner_disabled: owner.disabled,
+                font_size: style.map(|style| style.font_size),
+                font_weight: style.map(|style| style.font_weight),
+            });
+        }
+    };
     for sprite in &scene.monochrome_sprites {
         push(
             sprite.order,
             &sprite.bounds,
             &sprite.content_mask.bounds,
             sprite.color,
+            sprite.tile,
         );
     }
     for sprite in &scene.subpixel_sprites {
@@ -476,9 +527,226 @@ fn collect_owned_sprites(scene: &Scene, elements: &[ElementMeta]) -> Vec<OwnedSp
             &sprite.bounds,
             &sprite.content_mask.bounds,
             sprite.color,
+            sprite.tile,
         );
     }
     sprites
+}
+
+fn scaled_clip_bounds(bounds: &Bounds<ScaledPixels>, scale: f32) -> ClipBounds {
+    let scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    ClipBounds {
+        x: bounds.origin.x.as_f32() / scale,
+        y: bounds.origin.y.as_f32() / scale,
+        width: bounds.size.width.as_f32() / scale,
+        height: bounds.size.height.as_f32() / scale,
+    }
+}
+
+fn clip_area(clip: ClipBounds) -> f32 {
+    clip.width * clip.height
+}
+
+fn scaled_bounds_within_rect(bounds: &Bounds<ScaledPixels>, rect: RectF) -> bool {
+    const TOLERANCE: f32 = 2.0;
+    let left = bounds.origin.x.as_f32();
+    let top = bounds.origin.y.as_f32();
+    let right = left + bounds.size.width.as_f32();
+    let bottom = top + bounds.size.height.as_f32();
+    left >= rect.x - TOLERANCE
+        && top >= rect.y - TOLERANCE
+        && right <= rect.x + rect.width + TOLERANCE
+        && bottom <= rect.y + rect.height + TOLERANCE
+}
+
+fn scaled_bounds_match_rect(bounds: &Bounds<ScaledPixels>, rect: RectF) -> bool {
+    const TOLERANCE: f32 = 2.0;
+    (bounds.origin.x.as_f32() - rect.x).abs() <= TOLERANCE
+        && (bounds.origin.y.as_f32() - rect.y).abs() <= TOLERANCE
+        && (bounds.size.width.as_f32() - rect.width).abs() <= TOLERANCE
+        && (bounds.size.height.as_f32() - rect.height).abs() <= TOLERANCE
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClipMaskOrigin {
+    ExactQuad,
+    OwnedPrimitive,
+}
+
+/// 从 Scene primitive 的最终 content mask 反查每个元素实际受到的祖先裁剪。
+///
+/// Scene 中 quad/sprite 的 `content_mask` 已经由 GPUI 在绘制时与所有真实父容器
+/// 合并，包括未调用 `observed_ui()` 的滚动容器。因此无需给每个父容器手工加包装。
+fn collect_scene_clip_masks(
+    scene: &Scene,
+    elements: &[ElementMeta],
+    scale: f32,
+) -> HashMap<String, Vec<(ClipMaskOrigin, ClipBounds)>> {
+    let mut masks_by_owner: HashMap<String, Vec<(ClipMaskOrigin, ClipBounds)>> = HashMap::new();
+    // 背景/边框 quad 与元素边界精确匹配时，能直接给出该元素自身的祖先 mask。
+    // 仅按中心归属会把未观察的父容器背景误算给更大的子元素，因此单列此规则。
+    for quad in &scene.quads {
+        let clip = scaled_clip_bounds(&quad.content_mask.bounds, scale);
+        for element in elements.iter().filter(|element| {
+            element.visible && scaled_bounds_match_rect(&quad.bounds, element.rect)
+        }) {
+            masks_by_owner
+                .entry(element.path.clone())
+                .or_default()
+                .push((ClipMaskOrigin::ExactQuad, clip));
+        }
+    }
+    let mut push_owned = |bounds: &Bounds<ScaledPixels>, mask: &Bounds<ScaledPixels>| {
+        let cx = bounds.origin.x.as_f32() + bounds.size.width.as_f32() / 2.0;
+        let cy = bounds.origin.y.as_f32() + bounds.size.height.as_f32() / 2.0;
+        if let Some(owner) = smallest_containing_element(elements, cx, cy, false)
+            && scaled_bounds_within_rect(bounds, owner.rect)
+        {
+            masks_by_owner.entry(owner.path.clone()).or_default().push((
+                ClipMaskOrigin::OwnedPrimitive,
+                scaled_clip_bounds(mask, scale),
+            ));
+        }
+    };
+    for underline in &scene.underlines {
+        push_owned(&underline.bounds, &underline.content_mask.bounds);
+    }
+    for sprite in &scene.monochrome_sprites {
+        push_owned(&sprite.bounds, &sprite.content_mask.bounds);
+    }
+    for sprite in &scene.subpixel_sprites {
+        push_owned(&sprite.bounds, &sprite.content_mask.bounds);
+    }
+    for sprite in &scene.polychrome_sprites {
+        push_owned(&sprite.bounds, &sprite.content_mask.bounds);
+    }
+    masks_by_owner
+}
+
+fn inferred_clip_bounds(
+    path: &str,
+    rect: RectF,
+    masks_by_owner: &HashMap<String, Vec<(ClipMaskOrigin, ClipBounds)>>,
+) -> Option<ClipBounds> {
+    if let Some(masks) = masks_by_owner.get(path) {
+        // 元素自身背景（含 GPUI 为圆角拆分的 quad 分片）优先；圆角分片的
+        // 并集边界恢复元素几何与祖先 mask 的交集，避免被内部内容容器的更窄
+        // mask 误判为外层控件裁剪。
+        let exact_quads: Vec<ClipBounds> = masks
+            .iter()
+            .filter(|(origin, _)| *origin == ClipMaskOrigin::ExactQuad)
+            .map(|(_, clip)| *clip)
+            .collect();
+        if let Some(combined) = union_clip_bounds(&exact_quads) {
+            return Some(combined);
+        }
+        let owned: Vec<ClipBounds> = masks
+            .iter()
+            .filter(|(origin, _)| *origin == ClipMaskOrigin::OwnedPrimitive)
+            .map(|(_, clip)| *clip)
+            .collect();
+        if let Some(owned) = union_clip_bounds(&owned) {
+            // 无背景控件（如 ghost button）只留下内部 padding/overflow 容器的 mask；
+            // 其几何在元素左右或上下两侧同时内缩，不能当成祖先滚动裁剪。
+            if !clip_is_internal_inset(owned, rect) {
+                return Some(owned);
+            }
+        }
+    }
+    let mut best: Option<ClipBounds> = None;
+    for (owner, masks) in masks_by_owner {
+        if owner == path || !path_is_within(owner, path) {
+            continue;
+        }
+        for (_, mask) in masks {
+            if best.is_none_or(|current| clip_area(*mask) > clip_area(current)) {
+                best = Some(*mask);
+            }
+        }
+    }
+    best
+}
+
+fn clip_is_internal_inset(clip: ClipBounds, rect: RectF) -> bool {
+    const TOLERANCE: f32 = 2.0;
+    let left_inset = clip.x > rect.x + TOLERANCE;
+    let right_inset = clip.x + clip.width < rect.x + rect.width - TOLERANCE;
+    let top_inset = clip.y > rect.y + TOLERANCE;
+    let bottom_inset = clip.y + clip.height < rect.y + rect.height - TOLERANCE;
+    (left_inset && right_inset) || (top_inset && bottom_inset)
+}
+
+fn clip_covers_rect(clip: ClipBounds, rect: RectF) -> bool {
+    const TOLERANCE: f32 = 2.0;
+    clip.x <= rect.x + TOLERANCE
+        && clip.y <= rect.y + TOLERANCE
+        && clip.x + clip.width >= rect.x + rect.width - TOLERANCE
+        && clip.y + clip.height >= rect.y + rect.height - TOLERANCE
+}
+
+fn union_clip_bounds(masks: &[ClipBounds]) -> Option<ClipBounds> {
+    let non_empty: Vec<ClipBounds> = masks
+        .iter()
+        .copied()
+        .filter(|clip| clip_area(*clip) > 0.0)
+        .collect();
+    let masks = if non_empty.is_empty() {
+        masks
+    } else {
+        non_empty.as_slice()
+    };
+    let first = *masks.first()?;
+    let mut left = first.x;
+    let mut top = first.y;
+    let mut right = first.x + first.width;
+    let mut bottom = first.y + first.height;
+    for clip in &masks[1..] {
+        left = left.min(clip.x);
+        top = top.min(clip.y);
+        right = right.max(clip.x + clip.width);
+        bottom = bottom.max(clip.y + clip.height);
+    }
+    Some(ClipBounds {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    })
+}
+
+fn apply_scene_clip_masks(
+    metas: &mut [ElementMeta],
+    observations: &HashMap<String, ElementObservation>,
+    scene: &Scene,
+    scale: f32,
+    window_clip: ClipBounds,
+) {
+    let masks_by_owner = collect_scene_clip_masks(scene, metas, scale);
+    for meta in metas {
+        // 精确观察到的元素在 paint 时读取到的 content_mask 已包含所有真实祖先。
+        // 仅有间接观察祖先时仍须与 Scene 推导结果相交，以免漏掉中间未包装的滚动容器。
+        if observations.contains_key(&meta.path) {
+            continue;
+        }
+        let Some(scene_clip) = inferred_clip_bounds(&meta.path, meta.rect, &masks_by_owner) else {
+            if meta.clip_bounds.is_none() {
+                meta.clip_bounds = Some(window_clip);
+            }
+            continue;
+        };
+        if let Some(observed_clip) = meta.clip_bounds {
+            // 只是元素几何本身的圆角/背景 mask 不会增加额外裁剪约束。
+            if !clip_covers_rect(scene_clip, meta.rect) {
+                meta.clip_bounds = Some(observed_clip.intersect(scene_clip));
+            }
+        } else {
+            meta.clip_bounds = Some(scene_clip);
+        }
+    }
 }
 
 fn path_is_within(path: &str, ancestor: &str) -> bool {
@@ -488,11 +756,29 @@ fn path_is_within(path: &str, ancestor: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+struct ScannedSprite {
+    ratio: f32,
+    foreground: u32,
+    background: u32,
+    threshold: f32,
+    font_size: Option<f32>,
+    font_weight: Option<f32>,
+}
+
 struct SpriteScan {
     /// 该元素（含后代元素）是否存在适用的文本字形候选。
     has_text: bool,
-    /// 通过截图像素校验且对比度最低的候选颜色。
-    lowest: Option<(f32, u32, u32)>,
+    /// 通过截图像素校验且相对 WCAG 阈值最危险的候选。
+    lowest: Option<ScannedSprite>,
+}
+
+#[derive(Clone, Copy)]
+enum ContrastMode {
+    PerSprite {
+        fallback_font_size: Option<f32>,
+        fallback_font_weight: Option<f32>,
+    },
+    Fixed(f32),
 }
 
 fn scan_element_sprites(
@@ -501,7 +787,15 @@ fn scan_element_sprites(
     element_path: &str,
     sprites: &[OwnedSprite],
     pixels: &PixelBuffer<'_>,
+    contrast_mode: ContrastMode,
 ) -> SpriteScan {
+    let (fixed_threshold, fallback_font_size, fallback_font_weight) = match contrast_mode {
+        ContrastMode::PerSprite {
+            fallback_font_size,
+            fallback_font_weight,
+        } => (None, fallback_font_size, fallback_font_weight),
+        ContrastMode::Fixed(threshold) => (Some(threshold), None, None),
+    };
     let mut scan = SpriteScan {
         has_text: false,
         lowest: None,
@@ -542,12 +836,33 @@ fn scan_element_sprites(
             continue;
         }
         let ratio = metrics::contrast_ratio(foreground_rgb, background_rgb);
-        let replace = match scan.lowest {
-            None => true,
-            Some((current, _, _)) => ratio < current,
+        let use_exact_observation_style =
+            sprite.owner_path == element_path && fallback_font_size.is_some();
+        let font_size = if use_exact_observation_style {
+            fallback_font_size
+        } else {
+            sprite.font_size.or(fallback_font_size)
         };
+        let font_weight = if use_exact_observation_style {
+            fallback_font_weight
+        } else {
+            sprite.font_weight.or(fallback_font_weight)
+        };
+        let threshold =
+            fixed_threshold.unwrap_or_else(|| metrics::contrast_threshold(font_size, font_weight));
+        let replace = scan
+            .lowest
+            .as_ref()
+            .is_none_or(|current| ratio / threshold < current.ratio / current.threshold);
         if replace {
-            scan.lowest = Some((ratio, foreground_rgb, background_rgb));
+            scan.lowest = Some(ScannedSprite {
+                ratio,
+                foreground: foreground_rgb,
+                background: background_rgb,
+                threshold,
+                font_size,
+                font_weight,
+            });
         }
     }
     scan
@@ -556,10 +871,10 @@ fn scan_element_sprites(
 /// 从渲染场景采集元素实际前景/背景色与逐元素对比度。
 ///
 /// 统计归属到该元素及其子树的文本字形；按绘制顺序合成背景与叠加遮罩，
-/// 并用已渲染截图校验候选颜色确实可见。取可见字形中对比度最低者作为
-/// 元素级对比度（最坏情况）。无文本元素只记录元素中心实际表面背景，
-/// 文本对比度标记为不适用（`has_text = false`）；存在文本候选但截图像素
-/// 校验未命中时保留 `has_text = true` 且不填前景色，由指标检查判为 P1。
+/// 并用已渲染截图校验候选颜色确实可见。取相对 WCAG 阈值最危险的可见字形
+/// 作为元素级对比度。无文本元素只记录元素中心实际表面背景，文本对比度标记为
+/// 不适用（`has_text = false`）；存在文本候选但截图像素校验未命中时保留
+/// `has_text = true` 且不填前景色，由指标检查判为 P1。
 fn collect_element_colors(
     scene: &Scene,
     element: RectF,
@@ -567,13 +882,16 @@ fn collect_element_colors(
     element_path: &str,
     sprites: &[OwnedSprite],
 ) -> ElementColors {
-    collect_element_colors_with_threshold(
+    collect_element_colors_inner(
         scene,
         element,
         pixels,
         element_path,
         sprites,
-        metrics::CONTRAST_THRESHOLD,
+        ContrastMode::PerSprite {
+            fallback_font_size: None,
+            fallback_font_weight: None,
+        },
     )
 }
 
@@ -585,18 +903,74 @@ fn collect_element_colors_with_threshold(
     sprites: &[OwnedSprite],
     contrast_threshold: f32,
 ) -> ElementColors {
-    let scan = scan_element_sprites(scene, &element, element_path, sprites, pixels);
+    collect_element_colors_inner(
+        scene,
+        element,
+        pixels,
+        element_path,
+        sprites,
+        ContrastMode::Fixed(contrast_threshold),
+    )
+}
 
-    if let Some((ratio, foreground, background)) = scan.lowest {
+fn collect_element_colors_for_meta(
+    scene: &Scene,
+    element: RectF,
+    pixels: &PixelBuffer<'_>,
+    element_path: &str,
+    sprites: &[OwnedSprite],
+    font_size: Option<f32>,
+    font_weight: Option<f32>,
+) -> ElementColors {
+    collect_element_colors_inner(
+        scene,
+        element,
+        pixels,
+        element_path,
+        sprites,
+        ContrastMode::PerSprite {
+            fallback_font_size: font_size,
+            fallback_font_weight: font_weight,
+        },
+    )
+}
+
+fn collect_element_colors_inner(
+    scene: &Scene,
+    element: RectF,
+    pixels: &PixelBuffer<'_>,
+    element_path: &str,
+    sprites: &[OwnedSprite],
+    contrast_mode: ContrastMode,
+) -> ElementColors {
+    let (fallback_font_size, fallback_font_weight) = match contrast_mode {
+        ContrastMode::PerSprite {
+            fallback_font_size,
+            fallback_font_weight,
+        } => (fallback_font_size, fallback_font_weight),
+        ContrastMode::Fixed(_) => (None, None),
+    };
+    let scan = scan_element_sprites(
+        scene,
+        &element,
+        element_path,
+        sprites,
+        pixels,
+        contrast_mode,
+    );
+
+    if let Some(candidate) = scan.lowest {
         return ElementColors {
-            foreground: Some(format!("#{foreground:06X}")),
-            background: Some(format!("#{background:06X}")),
-            contrast: Some((ratio * 100.0).round() / 100.0),
+            foreground: Some(format!("#{:06X}", candidate.foreground)),
+            background: Some(format!("#{:06X}", candidate.background)),
+            contrast: Some((candidate.ratio * 100.0).round() / 100.0),
             contrast_pass: Some(metrics::contrast_passes_with_threshold(
-                ratio,
-                contrast_threshold,
+                candidate.ratio,
+                candidate.threshold,
             )),
             has_text: true,
+            font_size: candidate.font_size.or(fallback_font_size),
+            font_weight: candidate.font_weight.or(fallback_font_weight),
         };
     }
 
@@ -609,6 +983,8 @@ fn collect_element_colors_with_threshold(
         contrast: None,
         contrast_pass: None,
         has_text: scan.has_text,
+        font_size: fallback_font_size,
+        font_weight: fallback_font_weight,
     }
 }
 
@@ -661,8 +1037,7 @@ fn to_element_box(
     let y = f32::from(bounds.origin.y);
     let width = f32::from(bounds.size.width);
     let height = f32::from(bounds.size.height);
-    let contrast_threshold = metrics::contrast_threshold(meta.font_size, meta.font_weight);
-    let colors = collect_element_colors_with_threshold(
+    let colors = collect_element_colors_for_meta(
         scene,
         RectF {
             x: x * scale,
@@ -673,7 +1048,8 @@ fn to_element_box(
         pixels,
         &path,
         sprites,
-        contrast_threshold,
+        meta.font_size,
+        meta.font_weight,
     );
     ElementBox {
         path,
@@ -683,8 +1059,8 @@ fn to_element_box(
         y,
         width,
         height,
-        font_size: meta.font_size,
-        font_weight: meta.font_weight,
+        font_size: colors.font_size,
+        font_weight: colors.font_weight,
         clip_bounds: meta.clip_bounds,
         visible: snapshot.visible(),
         disabled: snapshot.disabled().unwrap_or(false),
@@ -696,14 +1072,455 @@ fn to_element_box(
     }
 }
 
-fn context() -> gpui_kit::HeadlessAppContext {
-    let mut cx = gpui_kit::HeadlessAppContext::with_platform(
-        gpui_kit::platform::current_platform(true).text_system(),
+fn collect_element_boxes(
+    snapshots: &[gpui_kit::test::ElementSnapshot],
+    observations: &HashMap<String, ElementObservation>,
+    glyph_styles: &HashMap<GlyphTileKey, GlyphStyle>,
+    scene: &Scene,
+    scale: f32,
+    viewport: (f32, f32),
+    pixels: &PixelBuffer<'_>,
+) -> Vec<ElementBox> {
+    let mut metas: Vec<ElementMeta> = snapshots
+        .iter()
+        .map(|snapshot| {
+            let bounds = snapshot.bounds();
+            let x = f32::from(bounds.origin.x);
+            let y = f32::from(bounds.origin.y);
+            let path = element_path(snapshot);
+            let observation = effective_element_observation(&path, observations);
+            ElementMeta {
+                path,
+                role: snapshot.role().map(normalize_role),
+                rect: RectF {
+                    x: x * scale,
+                    y: y * scale,
+                    width: f32::from(bounds.size.width) * scale,
+                    height: f32::from(bounds.size.height) * scale,
+                },
+                font_size: observation.font_size,
+                font_weight: observation.font_weight,
+                clip_bounds: observation.clip_bounds,
+                visible: snapshot.visible(),
+                disabled: snapshot.disabled().unwrap_or(false),
+            }
+        })
+        .collect();
+    apply_scene_clip_masks(
+        &mut metas,
+        observations,
+        scene,
+        scale,
+        ClipBounds {
+            x: 0.0,
+            y: 0.0,
+            width: viewport.0,
+            height: viewport.1,
+        },
+    );
+    let sprites = collect_owned_sprites(scene, &metas, glyph_styles);
+    snapshots
+        .iter()
+        .zip(metas.iter())
+        .map(|(snapshot, meta)| to_element_box(snapshot, meta, scene, scale, pixels, &sprites))
+        .collect()
+}
+
+struct FontIdState {
+    next_proxy: usize,
+    proxies_by_font: HashMap<Font, FontId>,
+    inner_by_proxy: HashMap<FontId, FontId>,
+    proxy_by_inner: HashMap<FontId, FontId>,
+}
+
+impl Default for FontIdState {
+    fn default() -> Self {
+        Self {
+            next_proxy: 1_000_000,
+            proxies_by_font: HashMap::new(),
+            inner_by_proxy: HashMap::new(),
+            proxy_by_inner: HashMap::new(),
+        }
+    }
+}
+
+struct GlyphStyleTextSystem {
+    inner: Arc<dyn PlatformTextSystem>,
+    font_ids: Mutex<FontIdState>,
+    font_weights: Arc<Mutex<HashMap<FontId, f32>>>,
+}
+
+impl GlyphStyleTextSystem {
+    fn inner_font_id(&self, proxy: FontId) -> FontId {
+        self.font_ids
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .inner_by_proxy
+            .get(&proxy)
+            .copied()
+            .unwrap_or(proxy)
+    }
+
+    fn inner_glyph_params(&self, params: &RenderGlyphParams) -> RenderGlyphParams {
+        RenderGlyphParams {
+            font_id: self.inner_font_id(params.font_id),
+            ..params.clone()
+        }
+    }
+}
+
+impl PlatformTextSystem for GlyphStyleTextSystem {
+    fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> gpui_kit::Result<()> {
+        self.inner.add_fonts(fonts)?;
+        *self
+            .font_ids
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = FontIdState::default();
+        self.font_weights
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        Ok(())
+    }
+
+    fn set_missing_glyph_sink(&self, sink: Option<Arc<dyn MissingGlyphSink>>) {
+        self.inner.set_missing_glyph_sink(sink);
+    }
+
+    fn all_font_names(&self) -> Vec<String> {
+        self.inner.all_font_names()
+    }
+
+    fn font_id(&self, descriptor: &Font) -> gpui_kit::Result<FontId> {
+        let proxy = {
+            let mut state = self
+                .font_ids
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if let Some(proxy) = state.proxies_by_font.get(descriptor) {
+                return Ok(*proxy);
+            }
+            // 无头环境的系统字体不保证存在真实 bold 字重。若原字重解析失败，
+            // 仍保留请求的 Font 描述对应的独立 proxy id，使后续 glyph 元数据
+            // 能按计算样式判定 700，而栅格化使用可用的正常字重回退字体。
+            let inner_font_id = match self.inner.font_id(descriptor) {
+                Ok(font_id) => font_id,
+                Err(error) => {
+                    let mut families = Vec::new();
+                    for preferred in [
+                        ".SystemUIFont",
+                        "Arial",
+                        "DejaVu Sans",
+                        "Noto Sans",
+                        "Ubuntu",
+                        "Helvetica",
+                        "Segoe UI",
+                    ] {
+                        families.push(preferred.to_owned());
+                    }
+                    families.extend(self.inner.all_font_names());
+                    families.sort_by_key(|family| {
+                        if family == descriptor.family.as_ref() {
+                            0
+                        } else {
+                            1
+                        }
+                    });
+                    families.dedup();
+                    families
+                        .into_iter()
+                        .find_map(|family| {
+                            [descriptor.weight, FontWeight::NORMAL]
+                                .into_iter()
+                                .find_map(|weight| {
+                                    self.inner
+                                        .font_id(&Font {
+                                            family: family.clone().into(),
+                                            features: descriptor.features.clone(),
+                                            fallbacks: None,
+                                            weight,
+                                            style: descriptor.style,
+                                        })
+                                        .ok()
+                                })
+                        })
+                        .ok_or(error)?
+                }
+            };
+            let proxy = FontId(state.next_proxy);
+            state.next_proxy += 1;
+            state.proxies_by_font.insert(descriptor.clone(), proxy);
+            state.inner_by_proxy.insert(proxy, inner_font_id);
+            state.proxy_by_inner.entry(inner_font_id).or_insert(proxy);
+            proxy
+        };
+        self.font_weights
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(proxy, descriptor.weight.0);
+        Ok(proxy)
+    }
+
+    fn prewarm_fonts(&self, font_ids: &[FontId]) {
+        let inner_ids: Vec<FontId> = font_ids
+            .iter()
+            .map(|font_id| self.inner_font_id(*font_id))
+            .collect();
+        self.inner.prewarm_fonts(&inner_ids);
+    }
+
+    fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+        self.inner.font_metrics(self.inner_font_id(font_id))
+    }
+
+    fn typographic_bounds(
+        &self,
+        font_id: FontId,
+        glyph_id: GlyphId,
+    ) -> gpui_kit::Result<Bounds<f32>> {
+        self.inner
+            .typographic_bounds(self.inner_font_id(font_id), glyph_id)
+    }
+
+    fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> gpui_kit::Result<Size<f32>> {
+        self.inner.advance(self.inner_font_id(font_id), glyph_id)
+    }
+
+    fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+        self.inner.glyph_for_char(self.inner_font_id(font_id), ch)
+    }
+
+    fn glyph_raster_bounds(
+        &self,
+        params: &RenderGlyphParams,
+    ) -> gpui_kit::Result<Bounds<DevicePixels>> {
+        self.inner
+            .glyph_raster_bounds(&self.inner_glyph_params(params))
+    }
+
+    fn rasterize_glyph(
+        &self,
+        params: &RenderGlyphParams,
+        raster_bounds: Bounds<DevicePixels>,
+    ) -> gpui_kit::Result<(Size<DevicePixels>, Vec<u8>)> {
+        self.inner
+            .rasterize_glyph(&self.inner_glyph_params(params), raster_bounds)
+    }
+
+    fn layout_line(&self, text: &str, font_size: gpui_kit::Pixels, runs: &[FontRun]) -> LineLayout {
+        let default_weight = runs
+            .first()
+            .and_then(|run| {
+                self.font_weights
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .get(&run.font_id)
+                    .copied()
+            })
+            .unwrap_or(400.0);
+        let (inner_runs, inner_to_proxy) = {
+            let state = self
+                .font_ids
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut inner_to_proxy = HashMap::new();
+            let mut inner_runs = Vec::with_capacity(runs.len());
+            for run in runs {
+                let inner = state
+                    .inner_by_proxy
+                    .get(&run.font_id)
+                    .copied()
+                    .unwrap_or(run.font_id);
+                inner_to_proxy.entry(inner).or_insert(run.font_id);
+                inner_runs.push(FontRun {
+                    len: run.len,
+                    font_id: inner,
+                });
+            }
+            (inner_runs, inner_to_proxy)
+        };
+        let mut layout = self.inner.layout_line(text, font_size, &inner_runs);
+        let mut added_weights = Vec::new();
+        {
+            let mut state = self
+                .font_ids
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for run in &mut layout.runs {
+                if let Some(proxy) = inner_to_proxy
+                    .get(&run.font_id)
+                    .or_else(|| state.proxy_by_inner.get(&run.font_id))
+                    .copied()
+                {
+                    run.font_id = proxy;
+                } else {
+                    let proxy = FontId(state.next_proxy);
+                    state.next_proxy += 1;
+                    state.inner_by_proxy.insert(proxy, run.font_id);
+                    state.proxy_by_inner.insert(run.font_id, proxy);
+                    run.font_id = proxy;
+                    added_weights.push((proxy, default_weight));
+                }
+            }
+        }
+        if !added_weights.is_empty() {
+            let mut weights = self
+                .font_weights
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for (proxy, weight) in added_weights {
+                weights.insert(proxy, weight);
+            }
+        }
+        layout
+    }
+
+    fn recommended_rendering_mode(
+        &self,
+        font_id: FontId,
+        font_size: gpui_kit::Pixels,
+    ) -> TextRenderingMode {
+        self.inner
+            .recommended_rendering_mode(self.inner_font_id(font_id), font_size)
+    }
+
+    fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
+        self.inner.glyph_dilation_for_color(color)
+    }
+}
+
+struct GlyphStyleAtlas {
+    inner: Arc<dyn PlatformAtlas>,
+    font_weights: Arc<Mutex<HashMap<FontId, f32>>>,
+    glyph_styles: GlyphStyleMap,
+}
+
+impl PlatformAtlas for GlyphStyleAtlas {
+    fn get_or_insert_with<'a>(
+        &self,
+        key: AtlasKey,
+        build: &mut dyn FnMut() -> gpui_kit::Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
+    ) -> gpui_kit::Result<Option<gpui_kit::AtlasTile>> {
+        let glyph = match &key {
+            AtlasKey::Glyph(params) => Some((params.font_id, params.font_size.as_f32())),
+            _ => None,
+        };
+        let tile = self.inner.get_or_insert_with(key, build)?;
+        if let (Some((font_id, font_size)), Some(tile)) = (glyph, tile) {
+            let font_weight = self
+                .font_weights
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&font_id)
+                .copied()
+                .unwrap_or(400.0);
+            self.glyph_styles
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(
+                    GlyphTileKey::from_tile(&tile),
+                    GlyphStyle {
+                        font_size,
+                        font_weight,
+                    },
+                );
+        }
+        Ok(tile)
+    }
+
+    fn remove(&self, key: &AtlasKey) {
+        self.inner.remove(key);
+    }
+
+    fn remove_where(&self, predicate: &mut dyn FnMut(&AtlasKey) -> bool) {
+        self.inner.remove_where(predicate);
+    }
+
+    fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
+        self.inner.texture_bytes(texture_id)
+    }
+
+    fn take_glyphs_invalidated(&self) -> bool {
+        self.inner.take_glyphs_invalidated()
+    }
+
+    fn contains(&self, key: &AtlasKey) -> bool {
+        self.inner.contains(key)
+    }
+}
+
+struct GlyphStyleRenderer {
+    inner: Box<dyn PlatformHeadlessRenderer>,
+    atlas: Arc<GlyphStyleAtlas>,
+}
+
+impl GlyphStyleRenderer {
+    #[allow(
+        clippy::arc_with_non_send_sync,
+        reason = "PlatformHeadlessRenderer::sprite_atlas 的公开返回类型就是 Arc<dyn PlatformAtlas>"
+    )]
+    fn new(
+        inner: Box<dyn PlatformHeadlessRenderer>,
+        font_weights: Arc<Mutex<HashMap<FontId, f32>>>,
+        glyph_styles: GlyphStyleMap,
+    ) -> Self {
+        let atlas = Arc::new(GlyphStyleAtlas {
+            inner: inner.sprite_atlas(),
+            font_weights,
+            glyph_styles,
+        });
+        Self { inner, atlas }
+    }
+}
+
+impl PlatformHeadlessRenderer for GlyphStyleRenderer {
+    fn render_scene_to_image(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> gpui_kit::Result<image::RgbaImage> {
+        self.inner.render_scene_to_image(scene, size)
+    }
+
+    fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> gpui_kit::Result<()> {
+        self.inner.render_scene(scene, size)
+    }
+
+    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+        self.atlas.clone()
+    }
+
+    fn take_gpu_stats(&mut self) -> gpui_kit::Result<GpuStats> {
+        self.inner.take_gpu_stats()
+    }
+}
+
+fn context() -> (HeadlessAppContext, GlyphStyleMap) {
+    let font_weights = Arc::new(Mutex::new(HashMap::new()));
+    let glyph_styles = Arc::new(Mutex::new(HashMap::new()));
+    let text_system: Arc<dyn PlatformTextSystem> = Arc::new(GlyphStyleTextSystem {
+        inner: gpui_kit::platform::current_platform(true).text_system(),
+        font_ids: Mutex::default(),
+        font_weights: font_weights.clone(),
+    });
+    let renderer_font_weights = font_weights;
+    let renderer_glyph_styles = glyph_styles.clone();
+    let mut cx = HeadlessAppContext::with_platform(
+        text_system,
         Arc::new(gpui_kit::assets::Assets),
-        gpui_kit::platform::current_headless_renderer,
+        move || {
+            let Some(inner) = gpui_kit::platform::current_headless_renderer()? else {
+                return Ok(None);
+            };
+            Ok(Some(Box::new(GlyphStyleRenderer::new(
+                inner,
+                renderer_font_weights.clone(),
+                renderer_glyph_styles.clone(),
+            ))))
+        },
     );
     cx.update(gpui_kit::init);
-    cx
+    (cx, glyph_styles)
 }
 
 struct Shell {
@@ -810,7 +1627,7 @@ fn capture() -> Value {
     for (width, height) in &sizes {
         // 每个窗口尺寸使用独立上下文与新窗口：离屏渲染目标尺寸在窗口创建时确定，
         // 运行时 resize 不会扩展渲染区域（会产生未渲染的黑边）。
-        let mut cx = context();
+        let (mut cx, glyph_style_map) = context();
         cx.update(|cx| theme::apply_theme(ThemeMode::Dark, cx));
         let app_slot: std::rc::Rc<std::cell::RefCell<Option<Entity<TradeApp>>>> =
             std::rc::Rc::new(std::cell::RefCell::new(None));
@@ -857,53 +1674,25 @@ fn capture() -> Value {
                     width: image.width(),
                     height: image.height(),
                 };
+                let glyph_styles = glyph_style_map
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone();
                 let elements: Vec<ElementBox> = cx
                     .update_window(handle, |_, window, _| {
                         let scale = window.scale_factor();
                         let scene = window.rendered_scene();
                         let snapshots = window.elements();
                         let observations = observation::snapshot_element_observations();
-                        let metas: Vec<ElementMeta> = snapshots
-                            .iter()
-                            .map(|snapshot| {
-                                let bounds = snapshot.bounds();
-                                let x = f32::from(bounds.origin.x);
-                                let y = f32::from(bounds.origin.y);
-                                let path = element_path(snapshot);
-                                let observation =
-                                    effective_element_observation(&path, &observations);
-                                ElementMeta {
-                                    path,
-                                    role: snapshot.role().map(normalize_role),
-                                    rect: RectF {
-                                        x: x * scale,
-                                        y: y * scale,
-                                        width: f32::from(bounds.size.width) * scale,
-                                        height: f32::from(bounds.size.height) * scale,
-                                    },
-                                    font_size: observation.font_size,
-                                    font_weight: observation.font_weight,
-                                    clip_bounds: observation.clip_bounds,
-                                    visible: snapshot.visible(),
-                                    disabled: snapshot.disabled().unwrap_or(false),
-                                }
-                            })
-                            .collect();
-                        let sprites = collect_owned_sprites(scene, &metas);
-                        snapshots
-                            .iter()
-                            .zip(metas.iter())
-                            .map(|(snapshot, meta)| {
-                                to_element_box(
-                                    snapshot,
-                                    meta,
-                                    scene,
-                                    scale,
-                                    &pixel_buffer,
-                                    &sprites,
-                                )
-                            })
-                            .collect()
+                        collect_element_boxes(
+                            &snapshots,
+                            &observations,
+                            &glyph_styles,
+                            scene,
+                            scale,
+                            (*width, *height),
+                            &pixel_buffer,
+                        )
                     })
                     .expect("collect elements");
                 let file_name = format!("{scenario}-{}-{width:.0}x{height:.0}.png", palette.name);
@@ -1346,6 +2135,66 @@ fn ui_snapshot_renders_matrix() {
         found_strategy_template_shot,
         "manifest 缺少 strategy-template 场景截图"
     );
+
+    // 未包装滚动容器内的控件也必须从 Scene 最终 content mask 得到裁剪边界。
+    let mut found_scroll_controls = false;
+    for shot in manifest
+        .get("shots")
+        .and_then(Value::as_array)
+        .expect("manifest shots")
+    {
+        if shot.get("page").and_then(Value::as_str) != Some("account") {
+            continue;
+        }
+        let elements = shot
+            .get("elements")
+            .and_then(Value::as_array)
+            .expect("shot elements");
+        for id in ["login-binance-subaccount", "save-exchange-proxy"] {
+            let element = elements
+                .iter()
+                .find(|element| {
+                    element
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(|path| path.ends_with(id))
+                })
+                .unwrap_or_else(|| panic!("账户滚动区缺少控件 `{id}`"));
+            assert!(
+                element
+                    .get("clip_bounds")
+                    .is_some_and(|clip| !clip.is_null()),
+                "未包装滚动容器控件 `{id}` 缺少实际裁剪边界：{element:#}"
+            );
+            found_scroll_controls = true;
+        }
+    }
+    assert!(found_scroll_controls, "manifest 缺少 account 滚动区场景");
+
+    // 真实 manifest 中必须有由实际 glyph 样式命中的 WCAG 大字号 3:1 分支。
+    let large_text_3_to_1 = manifest
+        .get("shots")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|shot| {
+            shot.pointer("/metrics/contrast")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .any(|entry| {
+            let threshold = entry.get("threshold").and_then(Value::as_f64);
+            let font_size = entry.get("fontSize").and_then(Value::as_f64);
+            let font_weight = entry.get("fontWeight").and_then(Value::as_f64);
+            threshold == Some(3.0)
+                && font_size.is_some_and(|size| size >= 18.66)
+                && font_weight.is_some_and(|weight| weight >= 700.0)
+        });
+    assert!(
+        large_text_3_to_1,
+        "真实 manifest 未发现使用实际字号/字重命中 WCAG 3:1 阈值的大字号元素"
+    );
 }
 
 #[cfg_attr(
@@ -1398,7 +2247,7 @@ fn labeled_text_elements_are_observed() {
                 .observed_ui()
         }
     }
-    let mut cx = context();
+    let (mut cx, _) = context();
     let window = cx
         .open_window(size(px(300.), px(200.)), |_, cx| cx.new(|_| Probe))
         .expect("open");
@@ -1431,6 +2280,200 @@ fn labeled_text_elements_are_observed() {
             height: 200.0,
         })
     );
+}
+
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "gpui_platform_windows 无头模式无图形/文本后端与离屏渲染器，无法生成截图"
+)]
+#[test]
+fn unwrapped_scroll_container_clip_is_collected_from_scene() {
+    use gpui_kit::base::TestSupportExt as _;
+    use gpui_kit::{
+        InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+        black, div, white,
+    };
+
+    struct Probe;
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+            div().size_full().p(px(20.)).child(
+                div()
+                    .id("unwrapped-scroll")
+                    .w(px(120.))
+                    .h(px(60.))
+                    .overflow_hidden()
+                    .bg(black())
+                    .child(
+                        div()
+                            .id("clipped-child")
+                            .role(gpui_kit::Role::Button)
+                            .aria_label("滚动裁切子元素")
+                            .w(px(160.))
+                            .h(px(100.))
+                            .rounded_md()
+                            .bg(white())
+                            .test_support(),
+                    ),
+            )
+        }
+    }
+
+    let (mut cx, glyph_styles) = context();
+    let window = cx
+        .open_window(size(px(300.), px(200.)), |_, cx| cx.new(|_| Probe))
+        .expect("open");
+    let handle: AnyWindowHandle = window.into();
+    cx.simulate_window_scale_factor_change(handle, 1.0);
+    cx.update_window(handle, |_, window, cx| {
+        observation::reset_element_observations();
+        window.refresh();
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .expect("render probe");
+    let image = cx.capture_screenshot(handle).expect("capture screenshot");
+    let pixels = PixelBuffer {
+        data: image.as_raw(),
+        width: image.width(),
+        height: image.height(),
+    };
+    let glyph_styles = glyph_styles
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let boxes = cx
+        .update_window(handle, |_, window, _| {
+            let scene = window.rendered_scene();
+            let snapshots = window.elements();
+            let observations = observation::snapshot_element_observations();
+            let boxes = collect_element_boxes(
+                &snapshots,
+                &observations,
+                &glyph_styles,
+                scene,
+                window.scale_factor(),
+                (300.0, 200.0),
+                &pixels,
+            );
+            let child = boxes
+                .iter()
+                .find(|element| element.path.contains("clipped-child"))
+                .expect("clipped child snapshot");
+            assert!(
+                !observations.contains_key(&child.path),
+                "探针子元素必须保持未包装，才能验证 Scene 自动采集"
+            );
+            assert_eq!(
+                child.clip_bounds,
+                Some(ClipBounds {
+                    x: 20.0,
+                    y: 20.0,
+                    width: 120.0,
+                    height: 60.0,
+                })
+            );
+            let violations = metrics::check_overflow(&boxes, 300.0, 200.0);
+            assert!(
+                violations.iter().any(|violation| {
+                    violation.kind == "clipped" && violation.element.contains("滚动裁切子元素")
+                }),
+                "应检测到未包装滚动容器对子元素的真实裁切：{violations:#?}"
+            );
+            boxes
+        })
+        .expect("collect probe elements");
+    assert!(!boxes.is_empty());
+}
+
+#[cfg_attr(
+    target_os = "windows",
+    ignore = "gpui_platform_windows 无头模式无图形/文本后端与离屏渲染器，无法生成截图"
+)]
+#[test]
+fn unobserved_large_text_style_is_collected_from_glyph_scene() {
+    use gpui_kit::base::TestSupportExt as _;
+    use gpui_kit::{
+        InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+        black, div, white,
+    };
+
+    struct Probe;
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl gpui_kit::IntoElement {
+            div().size_full().p(px(20.)).bg(white()).child(
+                div()
+                    .id("unobserved-large-text")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label("大字号 3:1")
+                    .w(px(200.))
+                    .h(px(40.))
+                    .bg(white())
+                    .text_size(px(20.))
+                    .font_weight(gpui_kit::FontWeight::BOLD)
+                    .text_color(black())
+                    .child("大字号")
+                    .test_support(),
+            )
+        }
+    }
+
+    let (mut cx, glyph_styles) = context();
+    let window = cx
+        .open_window(size(px(300.), px(200.)), |_, cx| cx.new(|_| Probe))
+        .expect("open");
+    let handle: AnyWindowHandle = window.into();
+    cx.simulate_window_scale_factor_change(handle, 1.0);
+    cx.update_window(handle, |_, window, cx| {
+        observation::reset_element_observations();
+        window.refresh();
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .expect("render probe");
+    let image = cx.capture_screenshot(handle).expect("capture screenshot");
+    let pixels = PixelBuffer {
+        data: image.as_raw(),
+        width: image.width(),
+        height: image.height(),
+    };
+    let glyph_styles = glyph_styles
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    let boxes = cx
+        .update_window(handle, |_, window, _| {
+            let scene = window.rendered_scene();
+            let snapshots = window.elements();
+            let observations = observation::snapshot_element_observations();
+            let boxes = collect_element_boxes(
+                &snapshots,
+                &observations,
+                &glyph_styles,
+                scene,
+                window.scale_factor(),
+                (300.0, 200.0),
+                &pixels,
+            );
+            let label = boxes
+                .iter()
+                .find(|element| element.path.contains("unobserved-large-text"))
+                .expect("large text snapshot");
+            assert!(
+                !observations.contains_key(&label.path),
+                "探针文本必须不使用 observed_ui 包装"
+            );
+            assert_eq!(label.font_size, Some(20.0));
+            assert_eq!(label.font_weight, Some(700.0));
+            assert_eq!(
+                metrics::contrast_threshold(label.font_size, label.font_weight),
+                metrics::LARGE_TEXT_CONTRAST_THRESHOLD
+            );
+            assert_eq!(label.contrast_pass, Some(true), "{label:#?}");
+            boxes
+        })
+        .expect("collect probe elements");
+    assert!(!boxes.is_empty());
 }
 
 fn synthetic_bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<ScaledPixels> {
@@ -1474,6 +2517,8 @@ fn synthetic_sprite(color: u32, x: f32, y: f32, owner_path: &str) -> OwnedSprite
         color: gpui_kit::rgb(color).into(),
         owner_path: owner_path.to_owned(),
         owner_disabled: false,
+        font_size: None,
+        font_weight: None,
     }
 }
 
@@ -1486,8 +2531,8 @@ fn colored_box(path: &str, role: &str, colors: ElementColors) -> crate::ui::metr
         y: 0.0,
         width: 64.0,
         height: 64.0,
-        font_size: None,
-        font_weight: None,
+        font_size: colors.font_size,
+        font_weight: colors.font_weight,
         clip_bounds: None,
         visible: true,
         disabled: false,
@@ -1642,6 +2687,8 @@ fn low_contrast_dialog_label_collected_from_pixels_triggers_p1() {
                 contrast: None,
                 contrast_pass: None,
                 has_text: false,
+                font_size: None,
+                font_weight: None,
             },
         )
     };

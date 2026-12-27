@@ -103,7 +103,8 @@ teamctl agents assign 456 --agent Mira
   `gitHead`/工作区指纹与当前任务 worktree 一致、当前 `ui/manifest.json` 通过且带有
   `ui capture` 写入的捕获指纹元数据（`capture.gitHead` / `fingerprint` /
   `contentFingerprint`；`contentFingerprint` 绑定工作区文件内容，普通 `teamctl gate run`
-  刷新门禁记录或旧 schema manifest 无法绕过）、manifest 实际包含上述 8 场景 × 深浅主题 ×
+  刷新门禁记录或旧 schema manifest 无法绕过；通过判定独立要求顶层 `pass == true`、
+  `failures` 为空、所有 shot 无 P1 且 `metrics.blocking == false`）、manifest 实际包含上述 8 场景 × 深浅主题 ×
   三档窗口的完整画幅且对应截图文件存在（`--sizes`/`--pages` 局部捕获不能推进）、
   `product-review.md` 引用当前 manifest 中的真实截图文件名并记录 `960×760` 与至少一个更大
   窗口尺寸（`1280x800`/`1440x900`）；不满足则拒绝推进并提示 `teamctl ui capture <task-id>`。

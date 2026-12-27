@@ -4045,7 +4045,13 @@ fn market_stat_with_value_decorator(
             .text_color(label_color)
             .child(label),
     )
-    .child(decorate_value(value))
+    .child(
+        decorate_value(value)
+            .id(gpui_kit::ElementId::Name(
+                format!("market-stat-{label}").into(),
+            ))
+            .observed_ui(),
+    )
 }
 
 fn placeholder_text(message: String, color: Hsla) -> AnyElement {
