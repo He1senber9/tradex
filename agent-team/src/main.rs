@@ -13,6 +13,7 @@ mod requirement;
 mod review;
 mod state;
 mod task;
+mod ui;
 
 fn main() {
     if let Err(error) = cli::run() {

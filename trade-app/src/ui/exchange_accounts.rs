@@ -23,6 +23,7 @@ use crate::account_store::{self, ExchangeProvider, SavedExchangeAccount};
 use crate::app::TradeApp;
 use crate::gateway::MarketGateway;
 use crate::proxy_store;
+use crate::ui::observation::UiObservationExt as _;
 
 impl TradeApp {
     /// 刷新服务端访问交易所当前使用的出口 IP。
@@ -367,7 +368,7 @@ impl TradeApp {
             card = card.child(
                 div()
                     .text_sm()
-                    .text_color(cx.theme().danger)
+                    .text_color(cx.theme().danger_foreground)
                     .child(error.clone()),
             );
         } else if let Some(overview) = self.exchange_overviews.get(&account.id) {
@@ -645,10 +646,11 @@ impl TradeApp {
         } else {
             cx.theme().chart_bullish
         };
-        let today_color = if today_profit.is_some_and(|value| value.is_sign_negative()) {
-            cx.theme().chart_bearish
-        } else {
-            cx.theme().chart_bullish
+        // 无今日收益数据时使用中性次要文字色，避免空值被误读为盈利。
+        let today_color = match today_profit {
+            Some(value) if value.is_sign_negative() => cx.theme().chart_bearish,
+            Some(_) => cx.theme().chart_bullish,
+            None => cx.theme().muted_foreground,
         };
         let today_text = match today_profit {
             Some(value) => {
@@ -711,28 +713,51 @@ impl TradeApp {
         } else {
             format_amount(total_assets)
         };
+        let empty_hint = total_accounts == 0;
+        // 概览卡在 960×760 首屏内为一屏布局服务：横向排布资产与今日收益，压缩纵向占用。
         let mut card = v_flex()
             .w_full()
-            .gap_2()
-            .p_4()
+            .gap_1()
+            .p_3()
             .border_1()
             .rounded_md()
             .border_color(border)
-            .child(div().text_xs().text_color(muted).child("总资产估值"))
             .child(
                 h_flex()
-                    .gap_2()
+                    .w_full()
                     .items_end()
-                    .child(div().text_2xl().child(total_assets_text))
-                    .child(div().text_sm().text_color(muted).child("USD")),
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted).child("总资产估值"))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_end()
+                                    .child(div().text_xl().child(total_assets_text.clone()))
+                                    .child(div().text_sm().text_color(muted).child("USD")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(today_color)
+                            .child(today_text.clone()),
+                    ),
             )
-            .child(div().text_sm().text_color(today_color).child(today_text));
-
-        if total_accounts == 0 {
+            // 资产概览卡进入可访问元素树，参与越界/重叠/网格机检。
+            .id("account-profit-card")
+            .role(gpui_kit::Role::Group)
+            .aria_label("总资产估值")
+            .aria_value(format!("{total_assets_text} USD {today_text}"))
+            .observed_ui();
+        if empty_hint {
             return card
                 .child(
                     div()
-                        .text_sm()
+                        .text_xs()
                         .text_color(muted)
                         .child("暂无交易所子账户，请先登录币安 / OKX 子账户。"),
                 )
@@ -743,7 +768,7 @@ impl TradeApp {
                 card = card.child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().danger)
+                        .text_color(cx.theme().danger_foreground)
                         .child(error.clone()),
                 );
             } else if self.profit_history_loading.is_empty() {
@@ -896,7 +921,7 @@ impl TradeApp {
             card = card.child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().danger)
+                    .text_color(cx.theme().danger_foreground)
                     .child(format!("另有 {failed} 个子账户收益历史获取失败")),
             );
         }
@@ -916,12 +941,24 @@ impl TradeApp {
             .border_1()
             .border_color(cx.theme().border)
             .bg(cx.theme().background)
-            .child(div().text_lg().child(title))
             .child(
                 div()
+                    .id("exchange-dialog-title")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(title.clone())
+                    .text_lg()
+                    .child(title)
+                    .observed_ui(),
+            )
+            .child(
+                div()
+                    .id("exchange-dialog-description")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label("填写子账户 API 凭证后加入账户列表。")
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("填写子账户 API 凭证后加入账户列表。"),
+                    .child("填写子账户 API 凭证后加入账户列表。")
+                    .observed_ui(),
             );
         if provider == ExchangeProvider::Binance {
             let kind_button = |kind: ExchangeAccountKind,
@@ -945,12 +982,11 @@ impl TradeApp {
             card = card.child(
                 v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("账户类型"),
-                    )
+                    .child(exchange_dialog_label(
+                        "exchange-dialog-account-kind-label",
+                        "账户类型",
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .gap_2()
@@ -963,12 +999,11 @@ impl TradeApp {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("子账户名称"),
-                    )
+                    .child(exchange_dialog_label(
+                        "exchange-dialog-account-name-label",
+                        "子账户名称",
+                        cx,
+                    ))
                     .child(
                         Input::new(&self.exchange_account_name)
                             .small()
@@ -978,12 +1013,11 @@ impl TradeApp {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("API Key"),
-                    )
+                    .child(exchange_dialog_label(
+                        "exchange-dialog-api-key-label",
+                        "API Key",
+                        cx,
+                    ))
                     .child(
                         Input::new(&self.exchange_api_key)
                             .small()
@@ -993,12 +1027,11 @@ impl TradeApp {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("API Secret"),
-                    )
+                    .child(exchange_dialog_label(
+                        "exchange-dialog-api-secret-label",
+                        "API Secret",
+                        cx,
+                    ))
                     .child(
                         Input::new(&self.exchange_api_secret)
                             .small()
@@ -1009,12 +1042,11 @@ impl TradeApp {
             card = card.child(
                 v_flex()
                     .gap_1()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Passphrase"),
-                    )
+                    .child(exchange_dialog_label(
+                        "exchange-dialog-passphrase-label",
+                        "Passphrase",
+                        cx,
+                    ))
                     .child(
                         Input::new(&self.exchange_passphrase)
                             .small()
@@ -1025,9 +1057,13 @@ impl TradeApp {
         if let Some(error) = &self.exchange_dialog_error {
             card = card.child(
                 div()
+                    .id("exchange-dialog-error")
+                    .role(gpui_kit::Role::Label)
+                    .aria_label(error.clone())
                     .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(error.clone()),
+                    .text_color(cx.theme().danger_foreground)
+                    .child(error.clone())
+                    .observed_ui(),
             );
         }
         card = card.child(
@@ -1056,14 +1092,18 @@ impl TradeApp {
                 ),
         );
         div()
+            .id("exchange-dialog-overlay")
+            .role(gpui_kit::Role::Dialog)
+            .aria_label("添加交易所子账户")
             .absolute()
             .inset_0()
             .occlude()
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000066))
+            .bg(crate::ui::theme::overlay())
             .child(card)
+            .observed_ui()
             .into_any_element()
     }
 
@@ -1196,6 +1236,17 @@ impl TradeApp {
             .child(card)
             .child(self.exchange_overview_section(cx))
     }
+}
+
+fn exchange_dialog_label(id: &'static str, label: &'static str, cx: &App) -> impl IntoElement {
+    div()
+        .id(id)
+        .role(gpui_kit::Role::Label)
+        .aria_label(label)
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(label)
+        .observed_ui()
 }
 
 fn account_row(

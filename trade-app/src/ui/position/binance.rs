@@ -75,9 +75,9 @@ impl TableDelegate for BinancePositionRows {
         if col == 6 {
             let pnl = self.rows[row].unrealized_pnl;
             let color = if pnl < Decimal::ZERO {
-                rgb(0xF6465D).into()
+                cx.theme().chart_bearish
             } else if pnl > Decimal::ZERO {
-                rgb(0x2EBD85).into()
+                cx.theme().chart_bullish
             } else {
                 cx.theme().muted_foreground
             };
@@ -274,16 +274,21 @@ impl BinancePositionPanel {
         bar
     }
 
-    fn summary_bar(&self) -> impl IntoElement {
+    fn summary_bar(&self, cx: &App) -> impl IntoElement {
         h_flex()
             .gap_3()
             .items_center()
             .child(div().text_sm().child("币安合约账户已连接"))
-            .child(div().text_sm().text_color(rgb(0x8A8F98)).child(format!(
-                "总名义价值 {} USDT · 未实现盈亏 {} USDT",
-                decimal_text(self.total_notional),
-                decimal_text(self.total_unrealized_pnl)
-            )))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "总名义价值 {} USDT · 未实现盈亏 {} USDT",
+                        decimal_text(self.total_notional),
+                        decimal_text(self.total_unrealized_pnl)
+                    )),
+            )
     }
 }
 
@@ -301,7 +306,7 @@ impl Render for BinancePositionPanel {
             .gap_3()
             .child(self.form_bar(cx));
         if self.connected {
-            root = root.child(self.summary_bar());
+            root = root.child(self.summary_bar(cx));
         }
         if !service_connected {
             root = root.child(
@@ -336,7 +341,7 @@ impl Render for BinancePositionPanel {
             div()
                 .text_sm()
                 .text_color(if is_error {
-                    cx.theme().danger
+                    cx.theme().danger_foreground
                 } else {
                     cx.theme().muted_foreground
                 })

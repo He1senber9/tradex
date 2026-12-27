@@ -48,18 +48,11 @@ pub(super) const CHART_CARD_GAP: f32 = 8.0;
 pub(super) const MIN_MAIN_CHART_HEIGHT: f32 = 40.0;
 /// 受限主体高度下各副图的最小可绘制高度（标题行 + 画布）。
 pub(super) const COMPACT_SECTION_MIN_HEIGHT: f32 = 36.0;
-/// 主流交易所 MACD 配色：DIF 使用黄色，DEA 使用紫色。
-pub(super) const MACD_DIF_COLOR: u32 = 0xF0B90B;
-pub(super) const MACD_DEA_COLOR: u32 = 0xB15DFF;
-/// RSI 曲线颜色。
-pub(super) const RSI_COLOR: u32 = 0x4FA8FF;
-/// 分时均价线颜色。
-pub(super) const INTRADAY_AVERAGE_COLOR: u32 = 0xF0B90B;
 /// RSI 超买 / 超卖参考线。
 pub(super) const RSI_OVERBOUGHT: f32 = 70.0;
 pub(super) const RSI_OVERSOLD: f32 = 30.0;
 /// 右侧价格轴极值标签高度。
-const EXTREME_TAG_HEIGHT: f32 = 14.0;
+const EXTREME_TAG_HEIGHT: f32 = 16.0;
 /// 时间轴标签之间的最小间距。
 const AXIS_LABEL_GAP: f32 = 6.0;
 
@@ -196,10 +189,16 @@ fn decimal_change_percent(close: Decimal, baseline: Decimal) -> f64 {
 
 /// 极值标记文案统一为 `高 <价格>` / `低 <价格>`。
 pub(super) fn format_extreme_label(is_high: bool, price: &str) -> String {
-    if is_high {
-        format!("高 {price}")
-    } else {
-        format!("低 {price}")
+    let prefix = if is_high { "高" } else { "低" };
+    format!("{prefix} {}", normalize_price_precision(price))
+}
+
+/// 价格标签统一至少保留两位小数（如 `439.9` → `439.90`），与主价格精度一致。
+fn normalize_price_precision(price: &str) -> String {
+    match price.split_once('.') {
+        Some((_whole, fraction)) if fraction.len() >= 2 => price.to_owned(),
+        Some((whole, fraction)) => format!("{whole}.{fraction}0"),
+        None => format!("{price}.00"),
     }
 }
 
@@ -799,9 +798,9 @@ pub(super) fn paint_time_axis(
         return;
     };
     let right = left + geometry.plot_width;
-    let font_size = px(10.0);
-    let line_height = px(12.0);
-    let text_y = top + ((height - 12.0) / 2.0).max(0.0);
+    let font_size = px(crate::ui::theme::FONT_MIN);
+    let line_height = px(crate::ui::theme::FONT_SM);
+    let text_y = top + ((height - crate::ui::theme::FONT_SM) / 2.0).max(0.0);
     let mut shaped = Vec::with_capacity(geometry.ticks.len());
     for tick in &geometry.ticks {
         let label: SharedString = tick.label.clone().into();
@@ -1166,6 +1165,8 @@ pub(super) struct CandlePalette {
     pub(super) bearish: Hsla,
     pub(super) grid: Hsla,
     pub(super) crosshair: Hsla,
+    /// 价格轴刻度文字颜色。
+    pub(super) axis: Hsla,
     pub(super) dif: Hsla,
     pub(super) dea: Hsla,
     pub(super) rsi: Hsla,
@@ -1314,6 +1315,20 @@ pub(super) fn paint_candles(
         }
     }
 
+    let axis_skip: Vec<f32> =
+        axis_skip_positions(high_index.map(|_| high_tag_y), low_index.map(|_| low_tag_y));
+    paint_price_axis(
+        bounds,
+        plot_width,
+        min_price,
+        max_price,
+        &y_of,
+        &axis_skip,
+        palette.axis,
+        window,
+        cx,
+    );
+
     if let Some(index) = hover_index
         && let Some(center) = mapping.x_of(index)
     {
@@ -1413,7 +1428,7 @@ pub(super) fn paint_intraday(
     } else {
         palette.bearish
     };
-    let average_color: Hsla = rgb(INTRADAY_AVERAGE_COLOR).into();
+    let average_color: Hsla = rgb(crate::ui::theme::current_palette().intraday_average).into();
 
     paint_polyline(
         points.iter().map(|point| point.average),
@@ -1495,6 +1510,20 @@ pub(super) fn paint_intraday(
             cx,
         );
     }
+
+    let axis_skip: Vec<f32> =
+        axis_skip_positions(high_index.map(|_| high_tag_y), low_index.map(|_| low_tag_y));
+    paint_price_axis(
+        bounds,
+        plot_width,
+        min_price,
+        max_price,
+        &y_of,
+        &axis_skip,
+        palette.axis,
+        window,
+        cx,
+    );
 
     if let Some(index) = hover_index
         && let Some(x) = mapping.x_of(index)
@@ -1764,6 +1793,88 @@ pub(super) fn extreme_label_text_x(tag_x: f32, tag_width: f32, text_width: f32) 
     Some(tag_x + ((tag_width - text_width) / 2.0).max(0.0))
 }
 
+/// 极值标签（高/低）占据的纵向位置，价格轴刻度需避开这些位置。
+fn axis_skip_positions(high_tag_y: Option<f32>, low_tag_y: Option<f32>) -> Vec<f32> {
+    let mut skip = Vec::new();
+    if let Some(y) = high_tag_y {
+        skip.push(y);
+    }
+    if let Some(y) = low_tag_y {
+        skip.push(y);
+    }
+    skip
+}
+
+/// 在图表右侧留白区绘制价格刻度标签（最高价到最低价 4 等分），
+/// 与极值标签或彼此过近时自动跳过，避免遮挡。
+#[allow(clippy::too_many_arguments)]
+fn paint_price_axis(
+    bounds: &Bounds<Pixels>,
+    plot_width: f32,
+    min_price: f32,
+    max_price: f32,
+    y_of: &impl Fn(f32) -> f32,
+    skip_y: &[f32],
+    color: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let left = bounds.origin.x.as_f32();
+    let width = bounds.size.width.as_f32();
+    let top = bounds.origin.y.as_f32();
+    let height = bounds.size.height.as_f32();
+    let right = left + width;
+    let gutter = width - plot_width;
+    if gutter < 28.0
+        || height <= 0.0
+        || !min_price.is_finite()
+        || !max_price.is_finite()
+        || max_price <= min_price
+    {
+        return;
+    }
+    let font_size = px(crate::ui::theme::FONT_MIN);
+    let line_height = px(crate::ui::theme::FONT_SM);
+    let mut placed: Vec<f32> = Vec::new();
+    for step in 0..=4 {
+        let ratio = step as f32 / 4.0;
+        let price = max_price - (max_price - min_price) * ratio;
+        let y = y_of(price);
+        if !y.is_finite() || y < top + 6.0 || y > top + height - 6.0 {
+            continue;
+        }
+        if skip_y.iter().any(|skip| (skip - y).abs() < 14.0) {
+            continue;
+        }
+        if placed.iter().any(|existing| (existing - y).abs() < 16.0) {
+            continue;
+        }
+        placed.push(y);
+        let label: SharedString = format!("{price:.2}").into();
+        let run = TextRun {
+            len: label.len(),
+            font: Font::default(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window
+            .text_system()
+            .shape_line(label, font_size, &[run], None);
+        let text_width = line.width().as_f32();
+        let x = (right - text_width - 4.0).max(left + plot_width + 2.0);
+        let _ = line.paint(
+            point(px(x), px(y - 7.0)),
+            line_height,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    }
+}
+
 /// 绘制成熟交易所风格的极值标记：
 /// 绘图区细参考线 + 极值位置小三角指示 + 右侧价格轴上的实心价格标签。
 #[allow(clippy::too_many_arguments)]
@@ -1822,8 +1933,8 @@ fn paint_extreme_marker(
         },
         color,
     ));
-    let font_size = px(9.);
-    let text_color: Hsla = rgb(0xFFFFFF).into();
+    let font_size = px(crate::ui::theme::FONT_MIN);
+    let text_color: Hsla = rgb(crate::ui::theme::current_palette().chart_tag_foreground).into();
     let measure_width = |value: &str| {
         let label: SharedString = value.to_owned().into();
         let run = TextRun {
@@ -1861,7 +1972,7 @@ fn paint_extreme_marker(
         return;
     };
     let _ = line.paint(
-        point(px(text_x), px(tag_y + 1.5)),
+        point(px(text_x), px(tag_y + 1.0)),
         px(11.0),
         TextAlign::Left,
         None,
@@ -2297,7 +2408,9 @@ mod tests {
     #[test]
     fn formats_extreme_and_indicator_labels() {
         assert_eq!(format_extreme_label(true, "44310.99"), "高 44310.99");
-        assert_eq!(format_extreme_label(false, "0.5"), "低 0.5");
+        assert_eq!(format_extreme_label(false, "0.5"), "低 0.50");
+        assert_eq!(format_extreme_label(true, "439.9"), "高 439.90");
+        assert_eq!(format_extreme_label(false, "440"), "低 440.00");
         assert_eq!(format_macd_value(1.23456), "1.2346");
         assert_eq!(format_macd_value(f32::NAN), "0.0000");
         assert_eq!(format_rsi_value(57.126), "57.13");
@@ -3014,7 +3127,7 @@ mod tests {
         );
         assert_eq!(
             format_extreme_label(false, &format_price_decimal(points[0].low_decimal)),
-            "低 44310.5"
+            "低 44310.50"
         );
 
         let intraday =

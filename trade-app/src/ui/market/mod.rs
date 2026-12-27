@@ -24,7 +24,7 @@ use gpui_kit::component::searchable_list::{
 };
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::table::TableState;
-use gpui_kit::component::{IndexPath, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, IndexPath, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive as _;
@@ -45,14 +45,15 @@ use trade_domain::models::{
 
 use crate::gateway::{GatewayError, MarketGateway, OrderGateway, PositionGateway};
 use crate::ui::PanelStatus;
+use crate::ui::observation::UiObservationExt as _;
 use crate::ui::table::{PaginationState, paginated_table, pagination_controls};
 use chart::{
     CHART_CARD_BORDER, CHART_CARD_GAP, CHART_CARD_PADDING, CandlePalette, CandlePlot,
     ChartDataState, ChartDerivedData, ChartHeaderModel, ChartMappingMode, DATA_ROW_HEIGHT,
-    HEADER_HEIGHT, HEADER_TOP_ROW_HEIGHT, HeaderField, HeaderTone, MACD_DEA_COLOR, MACD_DIF_COLOR,
-    RSI_COLOR, SECTION_TITLE_HEIGHT, STATUS_SLOT_HEIGHT, chart_data_state,
-    chart_layout_with_indicators, format_display_volume, kline_price, paint_candles,
-    paint_intraday, paint_intraday_volume, paint_macd, paint_rsi, paint_time_axis, paint_volume,
+    HEADER_HEIGHT, HEADER_TOP_ROW_HEIGHT, HeaderField, HeaderTone, SECTION_TITLE_HEIGHT,
+    STATUS_SLOT_HEIGHT, chart_data_state, chart_layout_with_indicators, format_display_volume,
+    kline_price, paint_candles, paint_intraday, paint_intraday_volume, paint_macd, paint_rsi,
+    paint_time_axis, paint_volume,
 };
 use table::MarketRows;
 
@@ -124,6 +125,8 @@ const TICKER_LATEST_PRICE_WIDTH: f32 = 144.0;
 /// 字体/控件度量差异所需的纵向余量。参数组保持分隔线 + 双侧 6px 间距，
 /// 买卖按钮保持 36px，信息行保持 14px。
 const TRADE_PANEL_HEIGHT: f32 = 208.0;
+/// 下单面板最大内容宽度：宽屏下避免输入框与买卖按钮被无限拉宽（960 不受影响）。
+const TRADE_PANEL_MAX_WIDTH: f32 = 760.0;
 /// 设计允许的交易面板最终高度区间（含边界）。
 #[cfg(test)]
 const TRADE_PANEL_MIN_HEIGHT: f32 = 204.0;
@@ -157,6 +160,19 @@ const COMPACT_TOOLBAR_MAX_VIEWPORT_WIDTH: f32 = 1200.0;
 /// 底部仓位/委托列表每页条数。
 const BOTTOM_LIST_PAGE_SIZE: u32 = 20;
 
+/// 底部信息区最小高度：标签行 24 + 内容区 ≥ 52（表头 28 + 可见一行）+ 内边距余量 8。
+///
+/// 960×760 最小窗口下底部「仓位 / 当前委托 / 行情报价」面板必须保留该高度，
+/// 否则列表只剩表头甚至被压成细条（见 Issue #55）。
+const MARKET_BOTTOM_PANEL_MIN_HEIGHT: f32 = 84.0;
+/// 交易所错误横幅占用高度（含与相邻区块的间距）。
+const EXCHANGE_ALERT_RESERVE_HEIGHT: f32 = 36.0;
+/// 最小窗口下「图表工作区 + 底部信息区」之外不参与分配的固定纵向占用：
+/// 标题栏 34 + 页面标签区 48 + 面板内边距/间距/行情条 63 + 交易面板 208 = 353。
+const MARKET_FIXED_VERTICAL_CHROME: f32 = 353.0;
+/// 布局预算下的图表工作区绝对下限（仍保证主图 40 + 成交量 + 时间轴可绘制）。
+const MARKET_WORKSPACE_MIN_HEIGHT: f32 = 240.0;
+
 /// 按窗口视口高度计算图表工作区高度：约占内容区一半，并保证最小可用高度。
 pub(super) fn market_chart_height(viewport_height: f32) -> f32 {
     if !viewport_height.is_finite() || viewport_height <= 0.0 {
@@ -164,6 +180,28 @@ pub(super) fn market_chart_height(viewport_height: f32) -> f32 {
     }
     ((viewport_height - MARKET_CHART_CHROME_HEIGHT) * MARKET_CHART_HEIGHT_RATIO)
         .max(MARKET_CHART_MIN_HEIGHT)
+}
+
+/// 计算实际渲染使用的图表工作区高度。
+///
+/// 在按视口比例取值（[`market_chart_height`]）的基础上，为底部信息区保留
+/// [`MARKET_BOTTOM_PANEL_MIN_HEIGHT`]，并在交易所错误横幅出现时预留
+/// [`EXCHANGE_ALERT_RESERVE_HEIGHT`]：最小窗口下由图表工作区让出空间，
+/// 而不是把底部列表挤成细条。≥ 900px 视口不受影响。
+pub(super) fn market_workspace_height(viewport_height: f32, alert_visible: bool) -> f32 {
+    if !viewport_height.is_finite() || viewport_height <= 0.0 {
+        return MARKET_CHART_MIN_HEIGHT;
+    }
+    let reserve = if alert_visible {
+        EXCHANGE_ALERT_RESERVE_HEIGHT
+    } else {
+        0.0
+    };
+    let available_for_workspace =
+        viewport_height - MARKET_FIXED_VERTICAL_CHROME - MARKET_BOTTOM_PANEL_MIN_HEIGHT - reserve;
+    market_chart_height(viewport_height)
+        .min(available_for_workspace)
+        .max(MARKET_WORKSPACE_MIN_HEIGHT)
 }
 
 /// 按订单簿面板可用高度计算每侧可见档位数，避免半高工作区下盘口被裁剪。
@@ -1174,7 +1212,7 @@ impl MarketPanel {
 
     /// 渲染页眉交易所错误通知条：单行截断并可手动关闭。
     fn exchange_alert_banner(&self, message: String, cx: &mut Context<Self>) -> impl IntoElement {
-        let danger = cx.theme().danger;
+        let danger = cx.theme().danger_foreground;
         let close_message = message.clone();
         let close_button = div().flex_none().child(
             Button::new("market-exchange-alert-close")
@@ -1363,9 +1401,10 @@ impl MarketPanel {
                     ));
             }
             TickerBanner::Failed => {
+                // 错误态占位符统一为「—」，并保留「更新于」列，避免与正常态排版跳动。
                 let latest_price = stat(
                     "最新价",
-                    "--".to_owned(),
+                    "—".to_owned(),
                     muted,
                     muted,
                     TICKER_LATEST_PRICE_FONT_SIZE,
@@ -1374,19 +1413,29 @@ impl MarketPanel {
                 #[cfg(test)]
                 let latest_price = {
                     let probe = self.chart_layout_probe.clone();
-                    probe.borrow_mut().ticker_latest_price_text = Some("--".to_owned());
+                    probe.borrow_mut().ticker_latest_price_text = Some("—".to_owned());
                     latest_price.on_prepaint(move |bounds, _, _| {
                         probe.borrow_mut().ticker_latest_price_bounds = Some(bounds);
                     })
                 };
-                bar = bar.child(latest_price).child(stat(
-                    "24h 涨跌",
-                    "--".to_owned(),
-                    muted,
-                    muted,
-                    TICKER_OTHER_VALUE_FONT_SIZE,
-                    None,
-                ));
+                bar = bar
+                    .child(latest_price)
+                    .child(stat(
+                        "24h 涨跌",
+                        "—".to_owned(),
+                        muted,
+                        muted,
+                        TICKER_OTHER_VALUE_FONT_SIZE,
+                        None,
+                    ))
+                    .child(stat(
+                        "更新于",
+                        "—".to_owned(),
+                        muted,
+                        muted,
+                        TICKER_OTHER_VALUE_FONT_SIZE,
+                        None,
+                    ));
             }
             TickerBanner::Loading => {
                 bar = bar.child(stat(
@@ -1673,14 +1722,16 @@ impl MarketPanel {
                 crosshair.a = 0.45;
                 let axis_color = cx.theme().muted_foreground;
                 let border = cx.theme().border;
+                let tokens = crate::ui::theme::current_palette();
                 let palette = CandlePalette {
                     bullish: cx.theme().chart_bullish,
                     bearish: cx.theme().chart_bearish,
                     grid,
                     crosshair,
-                    dif: rgb(MACD_DIF_COLOR).into(),
-                    dea: rgb(MACD_DEA_COLOR).into(),
-                    rsi: rgb(RSI_COLOR).into(),
+                    dif: rgb(tokens.macd_dif).into(),
+                    dea: rgb(tokens.macd_dea).into(),
+                    rsi: rgb(tokens.rsi).into(),
+                    axis: axis_color,
                 };
                 let histogram_color = if indicator.histogram >= 0.0 {
                     palette.bullish
@@ -1953,9 +2004,10 @@ impl MarketPanel {
                     cx.theme().muted_foreground,
                 )
             }
-            (ChartDataState::Ready, Some(_), _, None) => {
-                placeholder_text("窗口高度不足，无法显示图表".to_owned(), cx.theme().danger)
-            }
+            (ChartDataState::Ready, Some(_), _, None) => placeholder_text(
+                "窗口高度不足，无法显示图表".to_owned(),
+                cx.theme().danger_foreground,
+            ),
             (ChartDataState::Empty | ChartDataState::Failed, ..) => {
                 placeholder_text("暂无行情数据".to_owned(), cx.theme().muted_foreground)
             }
@@ -2018,8 +2070,13 @@ impl MarketPanel {
     }
 
     /// 行情工作区：左侧 K 线大图与右侧订单簿等高并排，占总内容区约一半高度。
-    fn market_workspace(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let height = market_chart_height(window.viewport_size().height.as_f32());
+    fn market_workspace(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        height: f32,
+    ) -> impl IntoElement {
+        let _ = window;
         let row = h_flex()
             .w_full()
             .h(px(height))
@@ -2039,7 +2096,16 @@ impl MarketPanel {
 
     /// 渲染盘口卡片：卖盘在上、最新价居中、买盘在下；档位数随工作区高度自适应。
     fn order_book_panel(&self, cx: &mut Context<Self>, workspace_height: f32) -> impl IntoElement {
-        let visible_levels = order_book_visible_levels(workspace_height);
+        let capacity_levels = order_book_visible_levels(workspace_height);
+        let visible_levels = capacity_levels;
+        // 标题档位数必须与买卖两侧实际渲染行数一致，避免文案与实际列表矛盾。
+        let rendered_levels = match &self.order_book {
+            Some(book) => (
+                capacity_levels.min(book.bids.len()),
+                capacity_levels.min(book.asks.len()),
+            ),
+            None => (0, 0),
+        };
         #[cfg(test)]
         {
             let mut probe = self.chart_layout_probe.borrow_mut();
@@ -2056,7 +2122,7 @@ impl MarketPanel {
         let live_color =
             match order_book_live_state(self.order_book.as_ref(), self.order_book_error.as_deref())
             {
-                OrderBookLiveState::Error => cx.theme().danger,
+                OrderBookLiveState::Error => cx.theme().danger_foreground,
                 OrderBookLiveState::Loading => cx.theme().muted_foreground,
                 OrderBookLiveState::Ready => cx.theme().chart_bullish,
             };
@@ -2087,7 +2153,11 @@ impl MarketPanel {
                         div()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(format!("买/卖 {visible_levels} 档")),
+                            .child(if self.order_book.is_some() {
+                                format!("买 {} / 卖 {} 档", rendered_levels.0, rendered_levels.1)
+                            } else {
+                                "买/卖 — 档".to_owned()
+                            }),
                     ),
             )
             .child(
@@ -2110,7 +2180,7 @@ impl MarketPanel {
                 Some(_) => ("暂无盘口数据".to_owned(), cx.theme().muted_foreground),
                 None => ("正在获取盘口...".to_owned(), cx.theme().muted_foreground),
             };
-            card = card.child(placeholder_text(message, color));
+            card = card.child(placeholder_text(message.clone(), color));
             #[cfg(test)]
             let card = {
                 let probe = self.chart_layout_probe.clone();
@@ -2118,7 +2188,12 @@ impl MarketPanel {
                     probe.borrow_mut().order_book_bounds = Some(bounds);
                 })
             };
-            return card;
+            return card
+                .id("order-book-card")
+                .role(gpui_kit::Role::Group)
+                .aria_label("订单簿")
+                .aria_value(message)
+                .observed_ui();
         };
 
         let ask_color = cx.theme().chart_bearish;
@@ -2309,7 +2384,17 @@ impl MarketPanel {
                 probe.borrow_mut().order_book_bounds = Some(bounds);
             })
         };
-        card
+        let book_summary = if self.order_book.is_some() {
+            format!("买 {} / 卖 {} 档", rendered_levels.0, rendered_levels.1)
+        } else {
+            "暂无盘口数据".to_owned()
+        };
+        // 订单簿卡片进入可访问元素树，参与越界/重叠机检。
+        card.id("order-book-card")
+            .role(gpui_kit::Role::Group)
+            .aria_label("订单簿")
+            .aria_value(book_summary)
+            .observed_ui()
     }
 
     /// 将价格输入重置为当前方向的默认价（买一/卖一/最新价/空），并清除手动编辑标记。
@@ -2404,6 +2489,19 @@ impl MarketPanel {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let foreground = cx.theme().foreground;
+        // 行情异常或尚未就绪时禁用比例与买卖按钮，避免误以为可以下单。
+        let market_status = ticker_bar_status(
+            self.ticker.as_ref(),
+            self.ticker_error.as_deref(),
+            self.order_book.as_ref(),
+            self.order_book_error.as_deref(),
+        );
+        let trading_enabled = matches!(market_status, TickerBarStatus::Ready);
+        let trading_hint = match market_status {
+            TickerBarStatus::Error => "行情异常，暂不可下单",
+            TickerBarStatus::Loading => "行情加载中，暂不可下单",
+            TickerBarStatus::Ready => "",
+        };
         let is_market = self.trade_order_type == TradeOrderType::Market;
         let base_asset = self
             .display_symbol
@@ -2564,6 +2662,7 @@ impl MarketPanel {
             } else {
                 button.ghost()
             };
+            button = button.disabled(!trading_enabled);
             percent_controls = percent_controls.child(button.on_click(cx.listener(
                 move |panel, _: &ClickEvent, _: &mut Window, cx| {
                     panel.trade_percent = percent;
@@ -2708,6 +2807,7 @@ impl MarketPanel {
             .label("买入")
             .h(px(36.))
             .w_full()
+            .disabled(!trading_enabled)
             .on_click(
                 cx.listener(|panel, _: &ClickEvent, window: &mut Window, cx| {
                     panel.select_trade_side(TradeSide::Buy, window, cx);
@@ -2718,6 +2818,7 @@ impl MarketPanel {
             .label("卖出")
             .h(px(36.))
             .w_full()
+            .disabled(!trading_enabled)
             .on_click(
                 cx.listener(|panel, _: &ClickEvent, window: &mut Window, cx| {
                     panel.select_trade_side(TradeSide::Sell, window, cx);
@@ -2802,14 +2903,22 @@ impl MarketPanel {
                 foreground,
             ))
             .child(trade_check_row("只减仓", border))
-            .child(trade_check_row("止盈/止损", border))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child("仅界面展示，不提交委托"),
-            );
+            .child(trade_check_row("止盈/止损", border));
+        // 行情未就绪/异常时，信息行改为单行提示，避免在 960 宽度下与占位数值挤在一起被截断。
+        let row_info = if trading_enabled {
+            row_info
+        } else {
+            h_flex()
+                .w_full()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .h(px(14.))
+                .text_xs()
+                .line_height(relative(1.0))
+                .text_color(cx.theme().danger_foreground)
+                .child(trading_hint.to_owned())
+        };
         #[cfg(test)]
         let row_info = {
             let children_probe = self.chart_layout_probe.clone();
@@ -2827,6 +2936,8 @@ impl MarketPanel {
 
         let card = v_flex()
             .w_full()
+            // 宽屏下限制下单表单最大内容宽度，避免输入框与买卖按钮被无限拉宽。
+            .max_w(px(TRADE_PANEL_MAX_WIDTH))
             .flex_none()
             .h(px(TRADE_PANEL_HEIGHT))
             .justify_center()
@@ -2848,14 +2959,24 @@ impl MarketPanel {
                 probe.borrow_mut().trade_panel_bounds = Some(bounds);
             })
         };
-        card
+        let panel_summary = if trading_enabled {
+            "可下单".to_owned()
+        } else {
+            trading_hint.to_owned()
+        };
+        // 下单面板进入可访问元素树，参与越界/重叠/网格机检。
+        card.id("trade-panel")
+            .role(gpui_kit::Role::Group)
+            .aria_label("下单面板")
+            .aria_value(panel_summary)
+            .observed_ui()
     }
 
     /// 底部多标签信息区：仓位 / 当前委托 / 行情报价（仅现货）。
     fn market_bottom_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
-        let danger = cx.theme().danger;
+        let danger = cx.theme().danger_foreground;
         let foreground = cx.theme().foreground;
         let connected = self.gateway.is_some();
         let is_quote_error = self.status.is_error();
@@ -2899,6 +3020,7 @@ impl MarketPanel {
             .on_click(cx.listener(|panel, _: &ClickEvent, _: &mut Window, cx| {
                 panel.refresh_bottom_tab(cx);
             }));
+        let status_label = status_text.clone();
         let tab_bar = h_flex()
             .w_full()
             .flex_none()
@@ -3122,7 +3244,13 @@ impl MarketPanel {
                 probe.borrow_mut().bottom_panel_bounds = Some(bounds);
             })
         };
+        // 底部信息区进入可访问元素树，参与越界/重叠/网格机检。
         panel
+            .id("market-bottom-panel")
+            .role(gpui_kit::Role::Group)
+            .aria_label("底部信息区")
+            .aria_value(status_label)
+            .observed_ui()
     }
 
     fn load_page(&mut self, page: u32, cx: &mut Context<Self>) {
@@ -3632,7 +3760,7 @@ fn order_book_row_with_text_decorator(
                 .right(px(0.))
                 .w(relative(depth_ratio))
                 .rounded_sm()
-                .bg(depth_color.opacity(0.18)),
+                .bg(depth_color.opacity(0.12)),
         )
         .child(decorate_text(
             div()
@@ -3805,6 +3933,14 @@ fn kline_stat_field(field: &HeaderField, cx: &App) -> impl IntoElement {
                 .child(field.label),
         )
         .child(value)
+        // 图表头部数据字段进入可访问元素树，参与机检。
+        .id(gpui_kit::ElementId::Name(
+            format!("kline-field-{}", field.label).into(),
+        ))
+        .role(gpui_kit::Role::Label)
+        .aria_label(field.label)
+        .aria_value(field.value.clone())
+        .observed_ui()
 }
 
 fn compact_number(value: Decimal) -> String {
@@ -3909,7 +4045,13 @@ fn market_stat_with_value_decorator(
             .text_color(label_color)
             .child(label),
     )
-    .child(decorate_value(value))
+    .child(
+        decorate_value(value)
+            .id(gpui_kit::ElementId::Name(
+                format!("market-stat-{label}").into(),
+            ))
+            .observed_ui(),
+    )
 }
 
 fn placeholder_text(message: String, color: Hsla) -> AnyElement {
@@ -3935,9 +4077,14 @@ impl Render for MarketPanel {
                 .map(str::to_owned);
 
         // 纵向内边距与根间距为 960×760 下的整体布局预算服务：
-        // 在保留 336px 工作区、底部面板 ≥64px/告警 ≥32px 与 208px 交易面板
-        // （设计允许区间 204–216px）的前提下，将面板内纵向余量留给内容。
+        // 图表工作区由 market_workspace_height 统一分配，保证底部信息区
+        // （≥ MARKET_BOTTOM_PANEL_MIN_HEIGHT）与错误横幅（EXCHANGE_ALERT_RESERVE_HEIGHT）
+        // 始终有可用高度，交易面板固定 208px（设计允许区间 204–216px）。
         let mut root = v_flex().size_full().px_4().py(px(6.)).gap(px(3.));
+        let workspace_height = market_workspace_height(
+            window.viewport_size().height.as_f32(),
+            alert_visible.is_some(),
+        );
         if has_exchange {
             // 实时行情与 K 线依赖服务端代理外部行情源；未登录时也可通过公开
             // 接口默认展示 BTC/USDT 行情图。
@@ -3946,7 +4093,7 @@ impl Render for MarketPanel {
             }
             root = root
                 .child(self.ticker_bar(cx))
-                .child(self.market_workspace(window, cx))
+                .child(self.market_workspace(window, cx, workspace_height))
                 .child(self.trade_panel(cx))
                 .child(self.market_bottom_panel(cx));
         } else if self.show_quote_management {
@@ -3960,6 +4107,129 @@ impl Render for MarketPanel {
             })
         };
         root
+    }
+}
+
+/// 无头产品 UI 快照（`ui_snapshot`）使用的确定性界面夹具。
+///
+/// 仅测试构建可见：注入固定行情、K 线、盘口与仓位/委托数据，不读取本机凭证、
+/// 不发网络请求、不包含任何真实密钥。
+#[cfg(test)]
+impl MarketPanel {
+    /// 注入“数据就绪”界面夹具。
+    pub(crate) fn apply_ui_fixture(&mut self) {
+        self.reset_ui_fixture();
+        self.install_ui_exchange_gateway();
+        self.status = PanelStatus::Ready;
+        self.ticker = Some(
+            serde_json::from_str(
+                r#"{"exchange":"binance","symbol":"BTC-USDT","price":"44310.99","change_percent":"-2.752","updated_at":"2026-12-18T08:00:00Z"}"#,
+            )
+            .expect("fixture ticker"),
+        );
+        self.order_book = Some(
+            serde_json::from_str(
+                r#"{"exchange":"binance","symbol":"BTC-USDT","last_update_id":1,"bids":[{"price":"44300.00","quantity":"1.5"},{"price":"44290.00","quantity":"1.6"},{"price":"44280.00","quantity":"1.7"},{"price":"44270.00","quantity":"1.8"},{"price":"44260.00","quantity":"1.9"}],"asks":[{"price":"44310.00","quantity":"2.0"},{"price":"44320.00","quantity":"2.2"},{"price":"44330.00","quantity":"2.4"},{"price":"44340.00","quantity":"2.6"},{"price":"44350.00","quantity":"2.8"}],"updated_at":"2026-12-18T08:00:00Z"}"#,
+            )
+            .expect("fixture order book"),
+        );
+        self.klines[0].series = Some(sample_ui_kline_series());
+        self.positions = serde_json::from_str(
+            r#"[{"id":"018f2f9e-4f8a-7b1c-9d2e-3a4b5c6d7e8f","user_id":"00000000-0000-0000-0000-000000000000","symbol":"BTC-USDT","quantity":2,"avg_cost":"44000.00","market_price":"44310.99","market_value":"88621.98","unrealized_pnl":"621.98","created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]"#,
+        )
+        .expect("fixture positions");
+        self.orders = serde_json::from_str(
+            r#"[{"id":"018f2f9e-4f8a-7b1c-9d2e-3a4b5c6d7e8f","user_id":"00000000-0000-0000-0000-000000000000","symbol":"BTC-USDT","side":"buy","quantity":2,"price":"44310.99","status":"pending","created_at":"2026-01-01T08:30:00Z","updated_at":"2026-01-01T08:30:00Z"}]"#,
+        )
+        .expect("fixture orders");
+        self.positions_status = PanelStatus::Ready;
+        self.orders_status = PanelStatus::Ready;
+    }
+
+    /// 安装只指向本地地址的交易所网关占位（不发起任何请求），使行情工作区按
+    /// 已连接交易所的布局渲染。
+    fn install_ui_exchange_gateway(&mut self) {
+        if self.exchange_gateway.is_some() {
+            return;
+        }
+        if let Ok(gateway) =
+            crate::gateway::HttpGateway::new("http://127.0.0.1:3000".to_owned(), String::new())
+        {
+            self.exchange_gateway = Some(std::sync::Arc::new(gateway));
+        }
+    }
+
+    /// 重置行情夹具到“无数据”初始态，避免场景之间互相污染。
+    pub(crate) fn reset_ui_fixture(&mut self) {
+        self.status = PanelStatus::Disconnected;
+        self.ticker = None;
+        self.ticker_error = None;
+        self.order_book = None;
+        self.order_book_error = None;
+        self.positions.clear();
+        self.orders.clear();
+        self.positions_status = PanelStatus::Disconnected;
+        self.orders_status = PanelStatus::Disconnected;
+        for kline in &mut self.klines {
+            kline.series = None;
+            kline.error = None;
+        }
+    }
+
+    /// 注入“行情拉取失败”界面夹具（错误态）：清空行情与图表数据，仅保留错误反馈。
+    pub(crate) fn apply_ui_error_fixture(&mut self) {
+        self.reset_ui_fixture();
+        self.install_ui_exchange_gateway();
+        self.status = PanelStatus::Error("行情服务暂时不可用".to_owned());
+        self.ticker_error = Some("行情拉取失败：连接超时".to_owned());
+        self.order_book_error = Some("盘口拉取失败：连接超时".to_owned());
+        for kline in &mut self.klines {
+            kline.error = Some("K 线拉取失败：连接超时".to_owned());
+        }
+    }
+
+    /// 注入“数据加载中”界面夹具（加载态）：保留行情工作区布局，但行情、
+    /// 盘口、图表与底部列表均处于 Loading，买卖按钮禁用并展示加载提示。
+    pub(crate) fn apply_ui_loading_fixture(&mut self) {
+        self.reset_ui_fixture();
+        self.install_ui_exchange_gateway();
+        self.status = PanelStatus::Loading;
+        self.positions_status = PanelStatus::Loading;
+        self.orders_status = PanelStatus::Loading;
+    }
+}
+
+/// 生成确定性的 K 线夹具序列（44 根一分钟 K 线）。
+#[cfg(test)]
+fn sample_ui_kline_series() -> trade_contract::models::market::ExchangeKlineSeries {
+    use chrono::{DateTime, Utc};
+    use trade_contract::models::market::ExchangeKlineSeries;
+    use trade_domain::models::market::{ExchangeKline, KlineInterval};
+
+    let step = 60;
+    let items = (0..44)
+        .map(|index| {
+            let base = 44_000 + index as i64 * 3;
+            let open = Decimal::new(base, 2);
+            let close = Decimal::new(base + if index % 2 == 0 { 5 } else { -5 }, 2);
+            ExchangeKline {
+                open_time: DateTime::from_timestamp(1_766_044_800 + index as i64 * step, 0)
+                    .expect("fixture kline timestamp"),
+                open,
+                high: Decimal::new(base + 10, 2),
+                low: Decimal::new(base - 10, 2),
+                close,
+                volume: Decimal::new(10_000 + index as i64, 2),
+            }
+        })
+        .collect();
+    ExchangeKlineSeries {
+        exchange: "binance".to_owned(),
+        symbol: "BTC-USDT".to_owned(),
+        interval: KlineInterval::OneMinute,
+        items,
+        updated_at: DateTime::<Utc>::from_timestamp(1_766_100_000, 0)
+            .expect("fixture update timestamp"),
     }
 }
 
@@ -3994,19 +4264,20 @@ mod tests {
         chart_layout_with_indicators, chart_plot_width, paint_probe,
     };
     use super::{
-        BottomTab, ChangeTone, MARKET_CHART_MIN_HEIGHT, MarketPanel, ORDER_BOOK_LEVEL_FONT_SIZE,
-        ORDER_BOOK_MAX_VISIBLE_LEVELS, ORDER_BOOK_PRICE_FONT_SIZE, ORDER_BOOK_PRICE_ROW_HEIGHT,
-        ORDER_BOOK_SPREAD_FONT_SIZE, OrderBookLiveState, TICKER_LATEST_PRICE_FONT_SIZE,
-        TICKER_LATEST_PRICE_WIDTH, TICKER_OTHER_VALUE_FONT_SIZE, TRADE_PANEL_HEIGHT,
-        TRADE_PANEL_MAX_HEIGHT, TRADE_PANEL_MIN_HEIGHT, TRADE_PANEL_PADDING_Y,
-        TRADE_PARAM_GROUP_GAP, TRADE_PERCENT_BUTTON_WIDTH, TickerBanner, TickerBarStatus,
-        TradeOrderType, TradeSide, compact_number, compact_quantity, cumulative_depths,
-        current_position_text, default_trade_price, depth_ratio, exchange_alert_message,
-        fetch_all_pending_orders, fetch_all_positions, format_change_percent, market_chart_height,
-        order_book_live_state, order_book_visible_levels, order_side_label, order_status_label,
-        position_direction, should_apply_listing_response, ticker_banner, ticker_bar_status,
-        trade_estimated_fee_text, trade_max_buy_quantity, trade_order_price,
-        trade_order_value_text, visible_exchange_alert,
+        BottomTab, ChangeTone, MARKET_BOTTOM_PANEL_MIN_HEIGHT, MARKET_CHART_MIN_HEIGHT,
+        MARKET_FIXED_VERTICAL_CHROME, MARKET_WORKSPACE_MIN_HEIGHT, MarketPanel,
+        ORDER_BOOK_LEVEL_FONT_SIZE, ORDER_BOOK_MAX_VISIBLE_LEVELS, ORDER_BOOK_PRICE_FONT_SIZE,
+        ORDER_BOOK_PRICE_ROW_HEIGHT, ORDER_BOOK_SPREAD_FONT_SIZE, OrderBookLiveState,
+        TICKER_LATEST_PRICE_FONT_SIZE, TICKER_LATEST_PRICE_WIDTH, TICKER_OTHER_VALUE_FONT_SIZE,
+        TRADE_PANEL_HEIGHT, TRADE_PANEL_MAX_HEIGHT, TRADE_PANEL_MAX_WIDTH, TRADE_PANEL_MIN_HEIGHT,
+        TRADE_PANEL_PADDING_Y, TRADE_PARAM_GROUP_GAP, TRADE_PERCENT_BUTTON_WIDTH, TickerBanner,
+        TickerBarStatus, TradeOrderType, TradeSide, compact_number, compact_quantity,
+        cumulative_depths, current_position_text, default_trade_price, depth_ratio,
+        exchange_alert_message, fetch_all_pending_orders, fetch_all_positions,
+        format_change_percent, market_chart_height, market_workspace_height, order_book_live_state,
+        order_book_visible_levels, order_side_label, order_status_label, position_direction,
+        should_apply_listing_response, ticker_banner, ticker_bar_status, trade_estimated_fee_text,
+        trade_max_buy_quantity, trade_order_price, trade_order_value_text, visible_exchange_alert,
     };
     use crate::app::{MarketTab, Page, TradeApp};
     use crate::gateway::{HttpGateway, OrderGateway, PositionGateway};
@@ -4588,6 +4859,12 @@ mod tests {
     fn expected_body_for_viewport(viewport_height: f32) -> f32 {
         chart_body_height(market_chart_height(viewport_height))
             .expect("viewport height produced invalid chart body height")
+    }
+
+    /// 按布局预算计算指定视口与告警状态下的图表主体高度。
+    fn expected_body_for(viewport_height: f32, alert_visible: bool) -> f32 {
+        chart_body_height(market_workspace_height(viewport_height, alert_visible))
+            .expect("layout budget produced invalid chart body height")
     }
 
     fn expected_standard_body() -> f32 {
@@ -5235,9 +5512,10 @@ mod tests {
             }
         }
 
-        if row_children[5].len() != 8 {
+        // 行情就绪时为基础 7 项信息；未就绪/异常时整行替换为 1 项「暂不可下单」提示。
+        if !matches!(row_children[5].len(), 7 | 1) {
             return Err(format!(
-                "{label} rendered {} info row children instead of 8 (可用余额/可买数量/预估手续费/当前仓位/订单价值/只减仓/止盈止损/提示)",
+                "{label} rendered {} info row children instead of 7 (enabled: 可用余额/可买数量/预估手续费/当前仓位/订单价值/只减仓/止盈止损) or 1 (disabled 提示)",
                 row_children[5].len()
             ));
         }
@@ -5328,10 +5606,13 @@ mod tests {
         let workspace_right = workspace_left + workspace.size.width.as_f32();
         let trade_left = trade_panel.origin.x.as_f32();
         let trade_right = trade_left + trade_panel.size.width.as_f32();
-        if (trade_left - workspace_left).abs() > 2.5 || (trade_right - workspace_right).abs() > 2.5
+        // 宽屏下单区限制最大内容宽度（TRADE_PANEL_MAX_WIDTH），窄屏仍与工作区等宽对齐。
+        let expected_trade_right = (workspace_left + TRADE_PANEL_MAX_WIDTH).min(workspace_right);
+        if (trade_left - workspace_left).abs() > 2.5
+            || (trade_right - expected_trade_right).abs() > 2.5
         {
             return Err(format!(
-                "{label} trade panel x span {trade_left:.1}..={trade_right:.1} did not match workspace {workspace_left:.1}..={workspace_right:.1}"
+                "{label} trade panel x span {trade_left:.1}..={trade_right:.1} did not match expected {workspace_left:.1}..={expected_trade_right:.1} (workspace right {workspace_right:.1})"
             ));
         }
         Ok(())
@@ -5793,7 +6074,7 @@ mod tests {
                 workspace_bounds.size.height.as_f32()
             ));
         }
-        let expected_narrow_workspace = market_chart_height(760.0);
+        let expected_narrow_workspace = market_workspace_height(760.0, false);
         if (workspace_bounds.size.height.as_f32() - expected_narrow_workspace).abs() > 0.5 {
             return Err(format!(
                 "workspace height {:.1}px did not match expected {expected_narrow_workspace:.1}px at 960x760",
@@ -5908,7 +6189,7 @@ mod tests {
         let bottom_panel_bounds =
             bottom_panel_bounds.ok_or("trade app did not expose bottom panel bounds at 960px")?;
         require_bounds_inside_window(bottom_panel_bounds, 960.0, 760.0, "narrow bottom panel")?;
-        if bottom_panel_bounds.size.height.as_f32() < 64.0 {
+        if bottom_panel_bounds.size.height.as_f32() < MARKET_BOTTOM_PANEL_MIN_HEIGHT - 0.5 {
             return Err(format!(
                 "narrow bottom panel height {:.1}px left too little room for tabs and list rows at 960x760",
                 bottom_panel_bounds.size.height.as_f32()
@@ -5958,7 +6239,7 @@ mod tests {
         }
         let narrow_indicators_body =
             require_chart_body(narrow_indicators_body, "960x760 indicators enabled")?;
-        let expected_narrow_body = expected_body_for_viewport(760.0);
+        let expected_narrow_body = expected_body_for(760.0, false);
         if (narrow_indicators_body - expected_narrow_body).abs() > 0.5 {
             return Err(format!(
                 "960x760 indicators-on chart body {narrow_indicators_body:.1}px did not match expected {expected_narrow_body:.1}px"
@@ -6259,7 +6540,8 @@ mod tests {
             app.update(cx, |_, cx| cx.notify());
             draw_window_frame(window, cx)?;
         }
-        require_ticker_bar_layout(&market, cx, "failed", 5, true, 960.0, 760.0)?;
+        // 失败态现保留「更新于 —」列，与就绪态列结构一致（6 个子项）。
+        require_ticker_bar_layout(&market, cx, "failed", 6, true, 960.0, 760.0)?;
         {
             let (order_book_bounds, rows, price_row) = market.read_with(cx, |panel, _| {
                 let probe = panel.chart_layout_probe.borrow();
@@ -6336,7 +6618,7 @@ mod tests {
                 "exchange alert at 960x760 pushed chart body to {app_body_height:.1}px and triggered insufficient-height placeholder"
             ));
         }
-        let expected_alert_body = expected_body_for_viewport(760.0);
+        let expected_alert_body = expected_body_for(760.0, true);
         if (app_body_height - expected_alert_body).abs() > 0.5 {
             return Err(format!(
                 "exchange alert at 960x760 measured chart body {app_body_height:.1}px instead of {expected_alert_body:.1}px"
@@ -6379,9 +6661,9 @@ mod tests {
             .last()
             .map(|bounds| bounds.size.height.as_f32())
             .unwrap_or_default();
-        if alert_bottom_panel_height < 32.0 {
+        if alert_bottom_panel_height < MARKET_BOTTOM_PANEL_MIN_HEIGHT - 0.5 {
             return Err(format!(
-                "exchange alert at 960x760 shrank bottom panel to {alert_bottom_panel_height:.1}px, collapsing its tab bar"
+                "exchange alert at 960x760 shrank bottom panel to {alert_bottom_panel_height:.1}px, below the {MARKET_BOTTOM_PANEL_MIN_HEIGHT:.0}px budget (tab bar + one content row)"
             ));
         }
 
@@ -7443,7 +7725,7 @@ mod tests {
         });
         draw_frames(window, &panel, cx).await?;
         let alert_body = require_chart_body(chart_body(&panel, cx), "alert banner")?;
-        let expected_alert_body = expected_body_for_viewport(760.0);
+        let expected_alert_body = expected_body_for(760.0, true);
         if (alert_body - expected_alert_body).abs() > 0.5 {
             return Err(format!(
                 "alert banner at 960x760 changed chart body to {alert_body:.1}px instead of {expected_alert_body:.1}px"
@@ -7554,6 +7836,44 @@ mod tests {
             state_count
         );
         Ok(())
+    }
+
+    #[test]
+    fn market_workspace_height_reserves_bottom_panel_and_alert_budget() {
+        // 960×760：无告警时 760-353-84 = 323；告警时再让出 36px 横幅 → 287。
+        assert_eq!(market_workspace_height(760.0, false), 323.0);
+        assert_eq!(market_workspace_height(760.0, true), 287.0);
+        // 960×760 两种状态下底部信息区都保留最小高度 92px。
+        for alert in [false, true] {
+            let workspace = market_workspace_height(760.0, alert);
+            let reserve = if alert { 36.0 } else { 0.0 };
+            let bottom = 760.0 - MARKET_FIXED_VERTICAL_CHROME - workspace - reserve + 0.0;
+            assert!(
+                (bottom - MARKET_BOTTOM_PANEL_MIN_HEIGHT).abs() < 0.5,
+                "bottom panel should keep {MARKET_BOTTOM_PANEL_MIN_HEIGHT}px (alert={alert}, got {bottom})"
+            );
+        }
+        // 图表主体在最小窗口两种状态下仍可绘制（含开启 MACD/RSI 副图的紧凑布局）。
+        for alert in [false, true] {
+            let body = expected_body_for(760.0, alert);
+            for show_indicators in [false, true] {
+                assert!(
+                    chart_layout_with_indicators(body, show_indicators).is_some(),
+                    "chart body {body} must stay drawable (alert={alert}, indicators={show_indicators})"
+                );
+            }
+        }
+        // ≥ 900px 视口不受预算影响，保持既有按比例取值。
+        for (viewport, expected) in [(900.0, 380.0), (1000.0, 430.0), (1200.0, 530.0)] {
+            assert_eq!(market_workspace_height(viewport, false), expected);
+            assert_eq!(market_workspace_height(viewport, true), expected);
+        }
+        // 异常视口退化为最小工作区，且工作区不低于设计下限。
+        assert_eq!(
+            market_workspace_height(f32::NAN, false),
+            MARKET_CHART_MIN_HEIGHT
+        );
+        assert!(market_workspace_height(500.0, true) >= MARKET_WORKSPACE_MIN_HEIGHT);
     }
 
     #[test]

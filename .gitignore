@@ -11,6 +11,9 @@ logs/
 # PR 自动评审控制面产物（保留本地审计，不纳入 PR）
 docs/tasks/pr-*-review/
 
+# 无头 UI 证据产物（teamctl ui capture 生成，不纳入 PR 或阻塞工作区指纹）
+docs/tasks/*/ui/
+
 # 本地应用配置（包含数据库连接和 API Token）
 config.yml
 

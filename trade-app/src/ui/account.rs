@@ -6,28 +6,33 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::avatar::Avatar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::app::TradeApp;
+use crate::ui::observation::UiObservationExt as _;
 
 impl TradeApp {
     /// 未登录时在账户管理页弹出的登录对话框。
     pub(crate) fn login_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let status_color = if self.session.is_error() {
-            cx.theme().danger
+            cx.theme().danger_foreground
         } else {
             cx.theme().muted_foreground
         };
 
         div()
+            .id("login-dialog-overlay")
+            .role(gpui_kit::Role::Dialog)
+            .aria_label("登录账户")
             .absolute()
             .inset_0()
             .occlude()
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000066))
+            .bg(crate::ui::theme::overlay())
             .child(
                 v_flex()
                     .w(px(460.))
@@ -126,6 +131,7 @@ impl TradeApp {
                             ),
                     ),
             )
+            .observed_ui()
     }
 
     /// 账户展示名称与说明，用于左上角头像与账户管理页。
@@ -149,7 +155,7 @@ impl TradeApp {
         let mode = self.session.mode_label();
         let base_url = self.base_url.read(cx).value().trim().to_owned();
         let status_color = if self.session.is_error() {
-            cx.theme().danger
+            cx.theme().danger_foreground
         } else {
             cx.theme().muted_foreground
         };
@@ -163,17 +169,20 @@ impl TradeApp {
             "—".to_owned()
         };
 
+        // 首屏优先级：资产概览 → 账户列表（主内容）→ 账户与连接信息 → 代理配置。
+        // 960×760 下账户列表进入首屏，不再被上方卡片推到视口外。
         v_flex()
             .id("account-management-scroll")
             .size_full()
-            .p_4()
-            .gap_3()
+            .p_3()
+            .gap_2()
             .overflow_y_scroll()
             .child(self.profit_chart_card(cx))
+            .child(self.exchange_account_list(cx))
             .child(
                 v_flex()
-                    .gap_4()
-                    .p_4()
+                    .gap_3()
+                    .p_3()
                     .border_1()
                     .rounded_md()
                     .border_color(cx.theme().border)
@@ -181,7 +190,7 @@ impl TradeApp {
                         h_flex()
                             .gap_3()
                             .items_center()
-                            .child(self.account_avatar(56.))
+                            .child(self.account_avatar(40.))
                             .child(
                                 v_flex().gap_1().child(div().text_lg().child(title)).child(
                                     div()
@@ -192,13 +201,38 @@ impl TradeApp {
                             ),
                     )
                     .child(div().h(px(1.)).w_full().bg(cx.theme().border))
-                    .child(info_row("服务地址", base_url, cx))
-                    .child(info_row("当前出口 IP", egress_ip, cx))
-                    .child(info_row("连接方式", mode.to_owned(), cx))
-                    .child(info_row("连接状态", self.session.status().to_owned(), cx)),
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_4()
+                            .child(div().flex_1().min_w_0().child(info_row(
+                                "服务地址",
+                                base_url,
+                                cx,
+                            )))
+                            .child(div().flex_1().min_w_0().child(info_row(
+                                "当前出口 IP",
+                                egress_ip,
+                                cx,
+                            ))),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_4()
+                            .child(div().flex_1().min_w_0().child(info_row(
+                                "连接方式",
+                                mode.to_owned(),
+                                cx,
+                            )))
+                            .child(div().flex_1().min_w_0().child(info_row(
+                                "连接状态",
+                                self.session.status().to_owned(),
+                                cx,
+                            ))),
+                    ),
             )
             .child(self.exchange_proxy_config_card(cx))
-            .child(self.exchange_account_list(cx))
             .child(
                 h_flex()
                     .gap_3()
@@ -240,22 +274,18 @@ impl TradeApp {
     pub(crate) fn exchange_proxy_config_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = self.exchange_proxy_enabled;
         let muted = cx.theme().muted_foreground;
-        let mut toggle = Button::new("toggle-exchange-proxy")
-            .small()
-            .label(if enabled {
-                "开关：已开启"
-            } else {
-                "开关：已关闭"
+        let entity = cx.entity();
+        let toggle = Switch::new("toggle-exchange-proxy")
+            .checked(enabled)
+            .label(if enabled { "已开启" } else { "已关闭" })
+            .accessibility_label("交易所请求代理开关")
+            .on_click(move |_checked, _window, cx| {
+                entity.update(cx, |this, cx| this.toggle_exchange_proxy(cx));
             });
-        toggle = if enabled {
-            toggle.primary()
-        } else {
-            toggle.ghost()
-        };
         let mut card = v_flex()
             .w_full()
             .gap_2()
-            .p_4()
+            .p_3()
             .border_1()
             .rounded_md()
             .border_color(cx.theme().border)
@@ -265,17 +295,13 @@ impl TradeApp {
                     .items_center()
                     .justify_between()
                     .child(div().text_lg().child("代理配置"))
-                    .child(toggle.on_click(cx.listener(
-                        |this, _: &ClickEvent, _: &mut Window, cx| {
-                            this.toggle_exchange_proxy(cx);
-                        },
-                    ))),
+                    .child(toggle),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(muted)
-                    .child("默认关闭：关闭时所有外部网络请求一律直连，不走任何代理；开启后行情、账户、延迟探测、出口 IP 与 WebSocket 行情流等所有外部请求统一走下方代理地址。"),
+                    .child("关闭时所有外部请求直连；开启后行情、账户、延迟探测与 WebSocket 统一走下方代理地址。"),
             )
             .child(
                 h_flex()
@@ -307,7 +333,7 @@ impl TradeApp {
             card = card.child(
                 div()
                     .text_xs()
-                    .text_color(cx.theme().danger)
+                    .text_color(cx.theme().danger_foreground)
                     .child(error.clone()),
             );
         }
@@ -315,7 +341,7 @@ impl TradeApp {
     }
 }
 
-/// 账户管理页中的一行信息。
+/// 账户管理页中的一行信息（可被无头快照与机检观察）。
 fn info_row(label: &'static str, value: String, cx: &App) -> impl IntoElement {
     h_flex()
         .gap_3()
@@ -327,5 +353,12 @@ fn info_row(label: &'static str, value: String, cx: &App) -> impl IntoElement {
                 .text_color(cx.theme().muted_foreground)
                 .child(label),
         )
-        .child(div().text_sm().child(value))
+        .child(div().text_sm().child(value.clone()))
+        .id(gpui_kit::ElementId::Name(
+            format!("account-info-{label}").into(),
+        ))
+        .role(gpui_kit::Role::Label)
+        .aria_label(label)
+        .aria_value(value)
+        .observed_ui()
 }

@@ -12,7 +12,7 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
-use gpui_kit::component::{Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive as _;
@@ -27,6 +27,7 @@ use trade_domain::models::market::KlineInterval;
 
 use crate::gateway::StrategyGateway;
 use crate::ui::PanelStatus;
+use crate::ui::observation::UiObservationExt as _;
 use crate::ui::table::{PaginationState, paginated_table, pagination_controls};
 
 const PAGE_SIZE: u32 = 10;
@@ -173,6 +174,8 @@ pub struct StrategyPanel {
     pagination: PaginationState,
     editing: Option<Uuid>,
     status: PanelStatus,
+    /// 空态「前往账户管理」动作（由 TradeApp 注入）。
+    open_account_action: Option<crate::ui::OpenAccountAction>,
 }
 
 impl StrategyPanel {
@@ -263,7 +266,13 @@ impl StrategyPanel {
             pagination: PaginationState::new(),
             editing: None,
             status: PanelStatus::Disconnected,
+            open_account_action: None,
         }
+    }
+
+    /// 注入空态「前往账户管理」动作。
+    pub(crate) fn set_open_account_action(&mut self, action: crate::ui::OpenAccountAction) {
+        self.open_account_action = Some(action);
     }
 
     /// 接收根视图注入的网关连接。
@@ -892,7 +901,7 @@ impl StrategyPanel {
                 card = card.child(
                     div()
                         .text_sm()
-                        .text_color(cx.theme().danger)
+                        .text_color(cx.theme().danger_foreground)
                         .child(error.clone()),
                 );
             }
@@ -1020,7 +1029,7 @@ impl StrategyPanel {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000066))
+            .bg(crate::ui::theme::overlay())
             .child(card)
             .into_any_element()
     }
@@ -1142,7 +1151,7 @@ impl StrategyPanel {
             card = card.child(
                 div()
                     .text_sm()
-                    .text_color(cx.theme().danger)
+                    .text_color(cx.theme().danger_foreground)
                     .child(error.clone()),
             );
         }
@@ -1179,7 +1188,7 @@ impl StrategyPanel {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000066))
+            .bg(crate::ui::theme::overlay())
             .child(card)
             .into_any_element()
     }
@@ -1231,7 +1240,7 @@ impl StrategyPanel {
     fn strategy_edit_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self.status.text();
         let status_color = if self.status.is_error() {
-            cx.theme().danger
+            cx.theme().danger_foreground
         } else {
             cx.theme().muted_foreground
         };
@@ -1243,7 +1252,7 @@ impl StrategyPanel {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(0x00000066))
+            .bg(crate::ui::theme::overlay())
             .child(
                 v_flex()
                     .w(px(620.))
@@ -1426,27 +1435,22 @@ impl Render for StrategyPanel {
                 border,
             ));
         } else {
-            root = root.child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("请先连接服务"),
-            );
+            root = root.child(self.disconnected_empty_state(cx));
         }
 
-        root = root.child(
-            div()
-                .text_sm()
-                .text_color(if is_error {
-                    cx.theme().danger
-                } else {
-                    cx.theme().muted_foreground
-                })
-                .child(status),
-        );
+        // 未连接时空态已说明状态，避免底部重复展示「尚未连接服务」。
+        if connected || is_error {
+            root = root.child(
+                div()
+                    .text_sm()
+                    .text_color(if is_error {
+                        cx.theme().danger_foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .child(status),
+            );
+        }
         if self.editing.is_some() {
             root = root.child(self.strategy_edit_modal(cx));
         }
@@ -1457,6 +1461,47 @@ impl Render for StrategyPanel {
             root = root.child(self.history_modal(cx));
         }
         root
+    }
+}
+
+impl StrategyPanel {
+    /// 未连接时的结构化空态：图标 + 说明 + 前往账户管理的主操作。
+    fn disconnected_empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let action = self.open_account_action.clone();
+        let open_account = Button::new("strategy-open-account")
+            .primary()
+            .small()
+            .label("前往账户管理")
+            .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                if let Some(action) = &action {
+                    action(window, cx);
+                }
+            });
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .child(
+                Icon::new(gpui_kit::component::IconName::Inbox)
+                    .size(px(28.))
+                    .text_color(muted),
+            )
+            .child(div().text_lg().child("尚未连接服务"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child("登录并连接服务后即可创建策略、运行回测与查看历史。"),
+            )
+            .child(open_account)
+            .id("strategy-empty-state")
+            .role(gpui_kit::Role::Group)
+            .aria_label("空态：尚未连接服务")
+            .aria_value("请先登录并连接服务")
+            .observed_ui()
+            .into_any_element()
     }
 }
 

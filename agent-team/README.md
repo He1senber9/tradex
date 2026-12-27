@@ -61,6 +61,11 @@ teamctl review pr 123 --tool codex --task <task-id>
 # 需求讨论后校验标准需求文档
 teamctl requirement check <task-id>
 
+# 无头产品 UI 证据：渲染 trade-app 真实界面 -> PNG + manifest.json + ui-aesthetic 门禁
+teamctl ui capture <task-id>
+# 局部捕获仅用于本地调试，不能用于推进 product_review
+teamctl ui capture <task-id> --sizes 1440x900 --pages strategy
+
 # 自动维护 PR：评审 -> 原分支修复 -> 复评 -> 检查通过后合并
 teamctl pr auto --pr 123 --tool opencode
 teamctl pr auto --all --tool opencode
@@ -74,6 +79,41 @@ teamctl agents assign 456 --agent Mira
 `github.auto_pr_on_complete: true`，`teamctl task advance` 会自动执行 GitHub
 同步：创建/更新 Issue、评论进度、推送任务分支并创建 PR。自动创建失败不影响
 状态推进，修复 `gh`/网络后执行 `teamctl github sync <task-id> --pr` 补建即可。
+
+## 无头产品 UI 测试与审美门禁
+
+`product_review` 阶段由只读 Product Manager（Iris）执行，必须基于**无头渲染证据**评审：
+
+- `teamctl ui capture <task-id>` 在任务 worktree 执行 `cargo test -p trade-app ui_aesthetic_gate`，
+  由 `trade-app` 的无头快照 harness（`gpui::HeadlessAppContext` + WGPU 离屏渲染，不依赖
+  X11/Wayland/Xvfb）渲染真实界面，捕获前清理旧产物，输出到仓库层已忽略的
+  `docs/tasks/<task-id>/ui/`（`--out` 仅允许指向该证据目录）：
+  - `<page>-<theme>-<w>x<h>.png`：8 场景（`market`、`market-loading`、`market-error`、
+    `account`、`account-login`、`account-dialog`、`strategy`、`strategy-template`）×
+    深色/浅色主题 × 960×760/1280×800/1440×900 截图（默认共 48 张）；
+  - `manifest.json`：窗口尺寸、缩放、元素几何、对比度、违规项与 `pass`；
+  - `run.log`：测试进程日志。
+- 门禁 `ui-aesthetic`（`gates.yaml`，含 `ui` profile）校验：WCAG AA 文本对比度（正文 4.5:1、大字号 3:1）、
+  越界/裁剪/重叠、4px 网格、可交互元素命中区（WCAG 2.2 AA 2.5.8，含间距例外）、
+  渲染完整性；P1 违规阻断。
+- 审美评分表 `agent-team/config/ui-rubric.yaml` 定义 11 个维度（布局网格、留白节奏、
+  视觉层级、字体尺度、对比度、token 一致性、交互状态、信息密度、跨尺寸、状态覆盖、
+  主题切换）；`visual_review` 支持视觉模型评审 + 指标/人工抽检降级路径。
+- `product_review -> review` 推进前校验：`state.gates["ui-aesthetic"]` 通过且其
+  `gitHead`/工作区指纹与当前任务 worktree 一致、当前 `ui/manifest.json` 通过且带有
+  `ui capture` 写入的捕获指纹元数据（`capture.gitHead` / `fingerprint` /
+  `contentFingerprint`；`contentFingerprint` 绑定工作区文件内容，普通 `teamctl gate run`
+  刷新门禁记录或旧 schema manifest 无法绕过；通过判定独立要求顶层 `pass == true`、
+  `failures` 为空、所有 shot 无 P1 且 `metrics.blocking == false`）、manifest 实际包含上述 8 场景 × 深浅主题 ×
+  三档窗口的完整画幅且对应截图文件存在（`--sizes`/`--pages` 局部捕获不能推进）、
+  `product-review.md` 引用当前 manifest 中的真实截图文件名并记录 `960×760` 与至少一个更大
+  窗口尺寸（`1280x800`/`1440x900`）；不满足则拒绝推进并提示 `teamctl ui capture <task-id>`。
+- `trade-app` 无头驱动：`--headless` 或 `ZED_HEADLESS=1` 走 headless 平台并跳过单实例锁；
+  `cargo build -p trade-app --features driver` 后可用 `GPUI_KIT_DRIVER=stdin|socket:<path>`
+  执行 `find`/`click`/`key`/`wait` 等协议命令（Linux headless 平台未实现 driver 的
+  `screenshot`，截图由快照 harness 产出）。
+- 平台支持：离屏截图依赖 Linux(WGPU) / macOS(Metal) 的离屏渲染器；Windows 无头模式无图形/文本后端，
+  `ui_snapshot` 相关测试在 Windows 上标记 `ignore`，CI 不产出截图证据。
 
 ## 分支模型与 PR 目标
 

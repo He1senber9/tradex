@@ -1,0 +1,136 @@
+version: 1
+
+# 产品界面审美评分表（Product Manager / Iris 使用）。
+# 每个维度给出可机检指标（manifest.json metrics 字段）与人工/视觉评审要点；
+# severity 为该维度不达标时的默认级别（P0/P1 阻断，P2/P3 可带风险通过）。
+
+visual_review:
+  enabled: true
+  model_required: false
+  fallback: metrics-plus-manual
+
+dimensions:
+  - id: layout-grid-alignment
+    name: 布局网格与对齐
+    automated:
+      - metrics.violations[kind=grid]
+      - metrics.violations[kind=overflow]
+    manual_checks:
+      - 主要区块左边缘、右边缘与标题基线在 960×760 / 1280×800 / 1440×900 三档窗口下保持一致对齐
+      - 侧栏、标题栏、内容区的分割线贯通且无错位
+      - 表格列宽与数字列右对齐一致
+      - 残余 2px 级偏移（1px 边框、18px 数据行、居中/右对齐自适应控件）记录为 P2 建议项，不作为阻断
+    threshold: 元素位置（x 与相对内容区原点的 y）落在 4px 网格（容差 1.5px，P2 建议项）；标题栏 34px chrome、组件内部文本字段/开关（含组件内边距）、内容自适应控件的宽高与居中/右对齐位置不做硬约束；不得有元素越出窗口边界（P1 阻断）
+    severity: P1
+
+  - id: whitespace-rhythm
+    name: 留白节奏与间距
+    automated:
+      - metrics.violations[kind=grid]
+    manual_checks:
+      - 同一层级控件间距一致（8px / 12px / 16px 梯度），不存在忽大忽小的空隙
+      - 面板内边距与卡片圆角统一（radius 4px，radius_lg 6px）
+      - 信息密集区（盘口、委托表）与留白区形成清晰呼吸感，不贴边
+    threshold: 间距遵循 4px 基准梯度，同层级控件间距一致
+    severity: P2
+
+  - id: visual-hierarchy
+    name: 视觉层级与焦点
+    automated: []
+    manual_checks:
+      - 首屏焦点明确（最新价/主操作按钮突出，次级信息弱化），层级不超过 3 级字号对比
+      - 主操作（买入/卖出）与次级操作（刷新/筛选）在体量、色彩、位置上可区分
+      - 标题、标签、数值、单位的主次关系清晰，无同等强调的竞争焦点
+    threshold: 任一界面存在唯一主焦点；同屏强调色不超过 3 种语义
+    severity: P1
+
+  - id: typography-scale
+    name: 字体尺度与可读性
+    automated:
+      - metrics.violations[kind=clipped]
+    manual_checks:
+      - 字号梯度统一：最小 12px（`.text_xs()` = 0.75rem）、正文 14px、标题 18px、指标数字 24px，同层级文本字号一致
+      - 图表轴线/价格刻度/极值标签等绘制文本同样不低于 12px（`theme::FONT_MIN`）
+      - 数字使用等宽对齐，中文与数字混排无挤压或断行异常
+      - 无截断省略导致的语义丢失；单行文本不溢出容器
+    threshold: 同层级文本字号一致，无零尺寸裁剪元素；源码不得出现小于 12px 的字号声明（单测 `no_font_size_below_minimum_in_app_sources` 守护）
+    severity: P2
+
+  - id: color-contrast
+    name: 对比度与色彩可读性
+    automated:
+      - metrics.contrast
+      - metrics.violations[kind=contrast]
+    manual_checks:
+      - 正文、弱化文本、主色按钮文字、涨跌色、错误/成功/警告提示在深色与浅色主题下均清晰可读
+      - 涨跌语义色与主色不混用；错误提示不使用低对比度红色
+      - 浅色主题下背景/面板层次可辨（≥ 4px 色阶差异），无发灰发闷
+    threshold: 正文文本/背景对对比度 ≥ 4.5:1；采集到实际字号/字重的 WCAG 大字号文本（≥24px，或 ≥18.66px 粗体）≥ 3:1（WCAG AA）
+    severity: P1
+
+  - id: design-tokens
+    name: 色彩与组件 token 一致性
+    automated:
+      - metrics.violations[kind=contrast]
+    manual_checks:
+      - 界面颜色全部来自主题语义 token（background/panel/border/foreground/muted_foreground/primary/bullish/bearish/danger 等），无硬编码颜色
+      - 深色与浅色主题共用同一组 token 名，切换后无残留的旧主题色块或不可见文字
+      - 按钮、输入框、表格、标签页、滚动条样式在两套主题下保持一致
+    threshold: 源码无硬编码颜色（rgb(0x...) 仅允许出现在 theme.rs）；两套主题 token 字段齐全
+    severity: P1
+
+  - id: interaction-states
+    name: 交互状态反馈
+    automated:
+      - metrics.violations[kind=hit_target]
+    manual_checks:
+      - 按钮具备默认/悬停/激活/禁用/选中状态，禁用态与可点态可辨
+      - 输入框占位符、聚焦环、错误提示、加载态（loading）清晰可见
+      - 下拉、弹窗、标签切换有明确的当前选中标识，不出现"点了没反应"
+    threshold: 可交互元素命中区满足 WCAG 2.2 AA 2.5.8（24×24 或满足间距例外）
+    severity: P1
+
+  - id: information-density
+    name: 信息密度与可扫读性
+    automated: []
+    manual_checks:
+      - 行情/盘口/仓位等高密度数据区在 960×760 下不出现拥挤重叠，可扫读
+      - 关键数值（价格、涨跌幅、盈亏）在视觉上可快速定位，次要信息可收敛
+      - 空态、加载态、错误态均有明确文案与下一步指引
+    threshold: 最小窗口下无信息丢失、无重叠、无整块空白
+    severity: P2
+
+  - id: responsive-window-sizes
+    name: 跨窗口尺寸表现
+    automated:
+      - metrics.violations[kind=overflow]
+      - metrics.violations[kind=overlap]
+    manual_checks:
+      - 960×760（最小窗口）、1280×800、1440×900 三档窗口均完成截图核对
+      - 窗口放大时内容区域合理扩展，不出现内容挤压至一角或大片空洞
+      - 弹窗在最小窗口下完整可见，不被裁切或遮挡关键操作
+    threshold: 三档窗口均通过机检；最小窗口无裁切、无重叠
+    severity: P1
+
+  - id: state-coverage
+    name: 空态/加载/错误态与弹窗覆盖
+    automated:
+      - failures
+    manual_checks:
+      - 默认 8 场景（市场、市场加载态、市场错误态、账户、应用登录弹窗、交易所弹窗、策略页、策略模板页）× 深/浅主题 × 三档窗口均有截图证据
+      - 数据展示区（行情统计、图表字段、订单簿、下单面板、底部信息区、账户概览与信息行、应用登录弹窗与交易所弹窗遮罩/标签、策略与策略模板空态）均带可访问标签并进入 manifest，供越界/重叠/网格机检
+      - 空态与错误态的文案语气一致，有可执行的下一步提示
+      - 弹窗遮罩、层级、关闭按钮位置一致
+    threshold: ui/manifest.json 中默认 8 场景 × 深/浅主题 × 三档窗口画幅齐全且对应截图存在，failures 为空；局部 --sizes/--pages 捕获不得作为最终评审批次
+    severity: P1
+
+  - id: theme-switching
+    name: 主题切换与持久化
+    automated:
+      - failures
+    manual_checks:
+      - 标题栏提供可发现的主题切换入口，文案随当前主题变化
+      - 切换主题后当前页面、表单输入、选中项保持不变
+      - 重启后保持上次选择的主题；配置文件缺失或损坏时回退默认深色主题
+    threshold: 切换与重启验证命令及结果写入 product-review.md
+    severity: P1

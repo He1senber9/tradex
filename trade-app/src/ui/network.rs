@@ -101,37 +101,34 @@ impl TradeApp {
         .detach();
     }
 
-    /// 右下角网络图标按钮。
+    /// 标题栏网络状态按钮：打开交易所网络延迟面板。
+    ///
+    /// 使用 `Button` 组件以获得可访问角色/标签与一致的命中区，避免遮挡页面内容。
     pub(crate) fn network_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let status_color = match &self.network.latencies {
-            Some(list) if list.items.iter().any(|item| item.reachable) => cx.theme().chart_bullish,
-            Some(_) => cx.theme().chart_bearish,
-            None => cx.theme().muted_foreground,
+        let (status_color, status_text) = match &self.network.latencies {
+            Some(list) if list.items.iter().any(|item| item.reachable) => {
+                (cx.theme().chart_bullish, "交易所网络：可连通")
+            }
+            Some(_) => (cx.theme().chart_bearish, "交易所网络：不可达"),
+            None => (cx.theme().muted_foreground, "交易所网络：尚未检测"),
         };
 
-        div()
-            .id("network-status-button")
-            .absolute()
-            .right(px(20.))
-            .bottom(px(16.))
-            .w(px(40.))
-            .h(px(40.))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(cx.theme().background)
-            .border_1()
-            .border_color(cx.theme().border)
+        Button::new("network-status-button")
+            .ghost()
+            .xsmall()
+            .h(px(24.))
+            .w(px(28.))
+            .icon(
+                Icon::new(gpui_kit::assets::IconName::Globe)
+                    .size(px(14.))
+                    .text_color(status_color),
+            )
+            .tooltip(status_text)
+            .accessibility_label("网络状态")
             .on_click(cx.listener(|this, _: &ClickEvent, _: &mut Window, cx| {
                 this.network.popup_open = !this.network.popup_open;
                 cx.notify();
             }))
-            .child(
-                Icon::new(gpui_kit::assets::IconName::Globe)
-                    .size(px(18.))
-                    .text_color(status_color),
-            )
     }
 
     /// 网络延迟弹窗；仅在打开时返回元素。
@@ -143,7 +140,7 @@ impl TradeApp {
         let mut card = v_flex()
             .absolute()
             .right(px(20.))
-            .bottom(px(64.))
+            .top(px(44.))
             .w(px(300.))
             .p_3()
             .gap_2()
@@ -210,20 +207,20 @@ impl TradeApp {
     }
 }
 
-fn latency_color(latency_ms: u64) -> Hsla {
+fn latency_color(latency_ms: u64, cx: &App) -> Hsla {
     if latency_ms <= 120 {
-        rgb(0x16A34A).into()
+        cx.theme().success
     } else if latency_ms <= 300 {
-        rgb(0xF0B90B).into()
+        cx.theme().warning
     } else {
-        rgb(0xDC2626).into()
+        cx.theme().danger_foreground
     }
 }
 
 fn latency_row(item: &ExchangeLatency, cx: &App) -> impl IntoElement {
     let (dot_color, text, text_color) = if item.reachable {
         let latency = item.latency_ms.unwrap_or_default();
-        let color = latency_color(latency);
+        let color = latency_color(latency, cx);
         (color, format!("{latency} ms"), color)
     } else {
         (

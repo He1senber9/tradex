@@ -17,6 +17,16 @@
 - 兼容性：
 - 分支与 PR 流向：普通任务 -> `dev`；`release/x.y.z`/`hotfix/x.y.z` -> `main`；回合并 `main -> dev`（参考 `docs/branching.md` 与相关检查单）
 
+## UI 规格（涉及界面时必填）
+
+- 主题：深色 / 浅色（`ui/theme.rs` 语义 token，深浅共用 token 名，无硬编码颜色）
+- 布局栅格与间距：4px 基准；关键间距梯度（如 4/8/12/16）
+- 字体尺度：标题 / 正文 / 标签 / 数字字号
+- 组件与状态：按钮、输入框、表格、弹窗的默认/悬停/禁用/加载/错误态
+- 窗口尺寸：最小 960×760、常规 1280×800、宽屏 1440×900 的布局预期
+- 无头 UI 证据：说明如何用 `teamctl ui capture <task-id>` 生成截图与 `manifest.json`
+- 审美评分表对应维度：列出 `agent-team/config/ui-rubric.yaml` 中受影响的维度
+
 ## 实施步骤
 
 1. 

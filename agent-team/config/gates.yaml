@@ -36,6 +36,15 @@ gates:
     args: ["test", "-p", "trade-web", "--test", "repository_contract", "--", "--ignored"]
     timeout_seconds: 600
 
+  # 无头产品 UI 快照与审美指标门禁：渲染 trade-app 真实界面并校验对比度、
+  # 越界/裁剪/重叠、网格与命中区；产物在 TRADE_APP_UI_OUT 指定的目录。
+  ui-aesthetic:
+    program: cargo
+    args: ["test", "-p", "trade-app", "ui_aesthetic_gate", "--", "--nocapture"]
+    env:
+      TRADE_APP_UI_OUT: "target/ui-shots"
+    timeout_seconds: 1800
+
 profiles:
   feature:
     - format
@@ -46,3 +55,10 @@ profiles:
   database:
     - postgres-migration
     - postgres-contract
+  ui:
+    - format
+    - check
+    - clippy
+    - tests
+    - ui-aesthetic
+    - docs

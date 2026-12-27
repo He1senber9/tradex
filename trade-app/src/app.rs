@@ -3,10 +3,10 @@
 //! 业务状态按模块拆分：会话逻辑在 [`crate::session`]，账户界面在
 //! [`crate::ui::account`]，各功能面板在 [`crate::ui`] 下独立维护。
 
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::{ActiveTheme as _, ThemeMode};
 use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
 
@@ -145,6 +145,8 @@ pub struct TradeApp {
     pub(crate) egress_ip_error: Option<String>,
     pub(crate) egress_ip_generation: u64,
     pub(crate) session_generation: u64,
+    /// 当前主题模式（深色 / 浅色），用于标题栏切换按钮与偏好持久化。
+    pub(crate) theme: ThemeMode,
 }
 
 impl TradeApp {
@@ -156,7 +158,19 @@ impl TradeApp {
     /// 测试用离线构造：不读取本地会话/凭证文件，也不启动后台网络请求。
     #[cfg(test)]
     pub(crate) fn new_for_test(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::new_with_remote(window, cx, false)
+        Self::new_offline(window, cx, ThemeMode::Dark)
+    }
+
+    /// 无头/离线构造：不读取本地会话、账户或代理配置，也不创建网络网关
+    /// 或启动任何后台网络请求；主题由调用方传入，避免无头启动读取凭证。
+    pub(crate) fn new_offline(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        theme: ThemeMode,
+    ) -> Self {
+        let mut app = Self::new_with_remote(window, cx, false);
+        app.theme = theme;
+        app
     }
 
     fn new_with_remote(window: &mut Window, cx: &mut Context<Self>, enable_remote: bool) -> Self {
@@ -263,8 +277,33 @@ impl TradeApp {
             egress_ip_error: None,
             egress_ip_generation: 0,
             session_generation: 0,
+            theme: if enable_remote {
+                crate::theme_store::load()
+            } else {
+                crate::theme_store::DEFAULT_THEME
+            },
         };
         app.set_network_gateway(public_gateway.clone(), cx);
+        // 策略/模板面板空态的「前往账户管理」动作：切换页面并在未连接时打开登录对话框。
+        let weak_app = cx.weak_entity();
+        let open_account: crate::ui::OpenAccountAction =
+            Rc::new(move |_window: &mut Window, cx: &mut App| {
+                if let Some(app) = weak_app.upgrade() {
+                    app.update(cx, |app, cx| {
+                        app.page = Page::Account;
+                        app.account_tab = AccountTab::Management;
+                        if !app.session.is_connected() {
+                            app.session.open_login_dialog();
+                        }
+                        cx.notify();
+                    });
+                }
+            });
+        app.strategies.update(cx, |panel, _| {
+            panel.set_open_account_action(open_account.clone());
+        });
+        app.strategy_templates
+            .update(cx, |panel, _| panel.set_open_account_action(open_account));
         if enable_remote && let Some(gateway) = public_gateway {
             app.refresh_egress_ip(gateway, cx);
         }
@@ -272,6 +311,33 @@ impl TradeApp {
             app.restore_saved_session(saved_session, cx);
         }
         app
+    }
+
+    /// 标题栏主题切换按钮：在深色与浅色主题之间切换并持久化偏好。
+    ///
+    /// 只更新主题 token，不重建任何面板，切换后当前页面与表单输入保持不变。
+    fn theme_toggle_button(&self, cx: &mut Context<Self>) -> Button {
+        let next = crate::theme_store::toggle(self.theme);
+        let label = match next {
+            ThemeMode::Light => "切换到浅色主题",
+            _ => "切换到深色主题",
+        };
+        Button::new("theme-toggle")
+            .ghost()
+            .xsmall()
+            .h(px(24.))
+            .label(label)
+            .on_click(
+                cx.listener(move |this, _: &ClickEvent, _: &mut Window, cx| {
+                    let next = crate::theme_store::toggle(this.theme);
+                    this.theme = next;
+                    crate::ui::theme::apply_theme(next, cx);
+                    if let Err(error) = crate::theme_store::save(next) {
+                        eprintln!("保存主题偏好失败: {error}");
+                    }
+                    cx.notify();
+                }),
+            )
     }
 
     /// 策略管理页标签按钮，选中项使用强调样式。
@@ -494,10 +560,13 @@ impl Render for TradeApp {
                             h_flex()
                                 .gap_1()
                                 .items_center()
+                                .child(self.network_button(cx))
+                                .child(self.theme_toggle_button(cx))
                                 .child(
                                     Button::new("window-minimize")
                                         .ghost()
                                         .xsmall()
+                                        .h(px(24.))
                                         .w(px(36.))
                                         .window_control_area(WindowControlArea::Min)
                                         .label("—")
@@ -511,6 +580,7 @@ impl Render for TradeApp {
                                     Button::new("window-maximize")
                                         .ghost()
                                         .xsmall()
+                                        .h(px(24.))
                                         .w(px(36.))
                                         .window_control_area(WindowControlArea::Max)
                                         .label(if maximized { "❐" } else { "□" })
@@ -524,6 +594,7 @@ impl Render for TradeApp {
                                     Button::new("window-close")
                                         .ghost()
                                         .xsmall()
+                                        .h(px(24.))
                                         .w(px(36.))
                                         .window_control_area(WindowControlArea::Close)
                                         .label("✕")
@@ -610,7 +681,6 @@ impl Render for TradeApp {
         if let Some(popup) = self.network_popup(cx) {
             root = root.child(popup);
         }
-        root = root.child(self.network_button(cx));
         if show_login_dialog && self.exchange_dialog.is_none() {
             root = root.child(self.login_dialog(cx));
         }
